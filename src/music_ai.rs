@@ -1043,7 +1043,7 @@ impl MusicAi {
         } else {
             sub_presence
         };
-        let heavy_bass = 0.50 * bass_presence + 0.50 * low_lift.max(sub_lift);
+        let heavy_bass = 0.65 * bass_presence + 0.35 * low_lift.max(sub_lift);
         let loud_ok = if mem_ready && track_spread > 3.5 {
             ((total_vs_med + 1.0) / 4.5).clamp(0.15, 1.0)
         } else {
@@ -1099,20 +1099,29 @@ impl MusicAi {
                 }
             } else {
                 self.breakdown_timer = 0.0;
+                if path_b >= 0.48 && (kick_hit || sf_sub > 0.45) {
+                    self.drop_hold = self.drop_hold.max(0.75);
+                }
                 if self.drop_hold > 0.0 || path_b >= 0.48 {
                     let target = if self.drop_hold > 0.0 {
-                        path_b.max(0.72)
+                        path_b.max(0.74)
                     } else {
                         path_b
                     };
-                    let rate = if target > self.drop_intensity { 9.0 } else { 1.05 };
+                    let rate = if target > self.drop_intensity { 9.0 } else { 0.65 };
                     self.drop_intensity += (target - self.drop_intensity) * (1.0 - (-rate * hop_dt).exp());
                     if self.drop_intensity >= 0.50 {
                         self.drop_peak_low_db +=
                             (self.low_db_fast - self.drop_peak_low_db) * (1.0 - (-hop_dt / 1.4).exp());
                     }
                 } else {
-                    let rate = if path_b > self.drop_intensity { 4.0 } else { 2.0 };
+                    let rate = if path_b > self.drop_intensity {
+                        4.0
+                    } else if self.mood == MusicMood::Drop {
+                        0.65
+                    } else {
+                        2.0
+                    };
                     self.drop_intensity += (path_b - self.drop_intensity) * (1.0 - (-rate * hop_dt).exp());
                 }
             }
@@ -1318,8 +1327,12 @@ impl MusicAi {
             let l = self.mag_buf[best_k - 1].max(1e-6).ln();
             let c = self.mag_buf[best_k].max(1e-6).ln();
             let r = self.mag_buf[best_k + 1].max(1e-6).ln();
-            let denom = (l - 2.0 * c + r).abs().max(1e-5);
-            let off = (0.5 * (l - r) / denom).clamp(-0.5, 0.5);
+            let denom = l - 2.0 * c + r;
+            let off = if denom < -1e-5 {
+                (0.5 * (l - r) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
             let freq = (best_k as f32 + off) * df;
             let midi = 69.0 + 12.0 * (freq / 440.0).log2();
             let pitch_norm = ((midi - 52.0) / 48.0).clamp(0.0, 1.0);
