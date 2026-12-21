@@ -146,8 +146,7 @@ impl SpectrumAnalyzer {
             let end = i1.clamp(start + 1, nyquist_bins);
 
             let mut max_mag = 0.0f32;
-            for k in start..end {
-                let c = self.fft_buf[k];
+            for c in &self.fft_buf[start..end] {
                 let mag = (c.re * c.re + c.im * c.im).sqrt() / (FFT_SIZE as f32 * 0.25);
                 if mag > max_mag {
                     max_mag = mag;

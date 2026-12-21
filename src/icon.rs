@@ -12,9 +12,7 @@ pub fn create_tray_icon() -> HICON {
     let cyan = 0xFF60CDFFu32;
     let purple = 0xFFA855F7u32;
 
-    for px in &mut pixels {
-        *px = bg;
-    }
+    pixels.fill(bg);
 
     // Simple 5-bar waveform icon
     let bars = [(2, 10, cyan), (5, 5, cyan), (8, 2, purple), (11, 6, purple), (14, 9, cyan)];
