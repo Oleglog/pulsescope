@@ -23,15 +23,6 @@ impl VizMode {
             Self::Particles => Self::Bars,
         }
     }
-
-    pub fn label_ru(self) -> &'static str {
-        match self {
-            Self::Bars => "Спектр",
-            Self::Mirror => "Волна",
-            Self::Radial => "Пульс",
-            Self::Particles => "Искры",
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

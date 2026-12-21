@@ -631,14 +631,14 @@ fn draw_particles(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, sca
 
 fn draw_hover_button_bg(
     buf: &mut [u32],
-    w: usize,
-    h: usize,
+    dims: (usize, usize),
     rc: (i32, i32, i32, i32),
     hovered: bool,
     anim: f32,
     pal: Palette,
     scale_f: f32,
 ) -> (f32, f32, (u8, u8, u8)) {
+    let (w, h) = dims;
     let (left, top, right, bottom) = rc;
     let cx = (left + right) as f32 * 0.5;
     let cy = (top + bottom) as f32 * 0.5;
@@ -676,7 +676,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
     // 1. Settings gear button
     let gr = gear_button_rect(w as i32, view.dpi, anim);
     let (gcx, gcy, gcol) =
-        draw_hover_button_bg(buf, w, h, gr, view.gear_hovered, anim, pal, scale_f);
+        draw_hover_button_bg(buf, (w, h), gr, view.gear_hovered, anim, pal, scale_f);
     for y in (gr.1)..=(gr.3) {
         let dy = y as f32 + 0.5 - gcy;
         for x in (gr.0)..=(gr.2) {
@@ -700,7 +700,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
     // 2. Mini-mode toggle button (clean framed rectangle icon)
     let mr = mini_button_rect(w as i32, view.dpi, anim);
     let (mcx, mcy, mcol) =
-        draw_hover_button_bg(buf, w, h, mr, view.mini_hovered, anim, pal, scale_f);
+        draw_hover_button_bg(buf, (w, h), mr, view.mini_hovered, anim, pal, scale_f);
     let (outer_hw, outer_hh) = (6.0 * scale_f, 4.5 * scale_f);
     for y in (mr.1)..=(mr.3) {
         let fy = y as f32 + 0.5;

@@ -19,10 +19,9 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW,
-    RegisterClassW, SetForegroundWindow, ShowWindow, UpdateLayeredWindow, HMENU, IDC_ARROW,
-    SW_HIDE, SW_SHOW, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    RegisterClassW, SetForegroundWindow, ShowWindow, UpdateLayeredWindow, IDC_ARROW, SW_HIDE,
+    SW_SHOW, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
@@ -874,12 +873,13 @@ pub fn tick_and_draw(dt: f32) {
     // Track hover position
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
-        if GetCursorPos(&mut pt) != 0 && ScreenToClient(cur.hwnd, &mut pt) != 0 {
-            if pt.x != cur.hover_x || pt.y != cur.hover_y {
-                cur.hover_x = pt.x;
-                cur.hover_y = pt.y;
-                animating = true;
-            }
+        if GetCursorPos(&mut pt) != 0
+            && ScreenToClient(cur.hwnd, &mut pt) != 0
+            && (pt.x != cur.hover_x || pt.y != cur.hover_y)
+        {
+            cur.hover_x = pt.x;
+            cur.hover_y = pt.y;
+            animating = true;
         }
     }
 
