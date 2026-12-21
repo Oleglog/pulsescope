@@ -6,8 +6,17 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
-  build-and-test:
+  test-and-clippy:
     runs-on: windows-latest
 
     steps:
@@ -19,11 +28,31 @@ jobs:
         with:
           components: clippy
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
+
       - name: Run unit tests
-        run: cargo test --verbose
+        run: cargo test
 
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
+
+  build-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
 
       - name: Build release binary
         run: cargo build --release
@@ -37,7 +66,10 @@ jobs:
           }
           $item = Get-Item $exe
           $sizeKb = [math]::Round($item.Length / 1KB, 1)
-          Write-Host "Built $($item.FullName) ($sizeKb KB)"
+          $sizeMb = [math]::Round($item.Length / 1MB, 2)
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash
+          Write-Host "Built $($item.FullName) ($($item.Length) bytes / $sizeKb KB / $sizeMb MB)"
+          Write-Host "SHA256=$hash"
 
       - name: Upload pulsescope.exe artifact
         uses: actions/upload-artifact@v4

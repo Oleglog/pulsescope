@@ -37,6 +37,15 @@ windows-sys = { version = "0.59", features = [
 
 [profile.release]
 opt-level = 3
-lto = true
+lto = "thin"
 strip = true
-codegen-units = 1
+codegen-units = 16
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.tract-linalg]
+opt-level = 3
+
+[profile.release.package.rustfft]
+opt-level = 3
