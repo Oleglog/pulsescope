@@ -19,9 +19,10 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW,
-    RegisterClassW, SetForegroundWindow, ShowWindow, UpdateLayeredWindow, IDC_ARROW, SW_HIDE,
-    SW_SHOW, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow, IDC_ARROW,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, ULW_ALPHA, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
@@ -40,6 +41,58 @@ const TEXT_MUTED: (u8, u8, u8) = (152, 160, 182);
 const TEXT_DARK: (u8, u8, u8) = (10, 14, 22);
 const EXIT_BG: (u8, u8, u8) = (68, 28, 36);
 const EXIT_BORDER: (u8, u8, u8) = (146, 56, 68);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HoverTarget {
+    None,
+    Close,
+    Mode(usize),
+    Palette(usize),
+    Slider,
+    RandBtn,
+    SourceBox,
+    ExitBtn,
+}
+
+fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32, y: i32) -> HoverTarget {
+    if x < 0 || x >= win_w || y < 0 || y >= win_h {
+        return HoverTarget::None;
+    }
+    if lay.close_btn.contains(x, y) {
+        return HoverTarget::Close;
+    }
+    match active_tab {
+        0 => {
+            for (i, r) in lay.modes.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::Mode(i);
+                }
+            }
+            for (i, r) in lay.pals.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::Palette(i);
+                }
+            }
+            if lay.slider_rect.contains(x, y) {
+                return HoverTarget::Slider;
+            }
+        }
+        1 => {
+            if lay.rand_btn.contains(x, y) {
+                return HoverTarget::RandBtn;
+            }
+        }
+        _ => {
+            if lay.source_box.contains(x, y) {
+                return HoverTarget::SourceBox;
+            }
+            if lay.exit_btn.contains(x, y) {
+                return HoverTarget::ExitBtn;
+            }
+        }
+    }
+    HoverTarget::None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragTarget {
@@ -299,6 +352,7 @@ struct SettingsState {
     dpi: i32,
     visible: bool,
     dirty: bool,
+    pos_dirty: bool,
     font_reg: HFONT,
     font_semi: HFONT,
     font_title: HFONT,
@@ -309,8 +363,7 @@ struct SettingsState {
     hue: f32,
     sat: f32,
     val: f32,
-    hover_x: i32,
-    hover_y: i32,
+    hover: HoverTarget,
     tog_anim: [f32; 4],
     drag: DragTarget,
 }
@@ -326,6 +379,7 @@ impl SettingsState {
             dpi: 96,
             visible: false,
             dirty: false,
+            pos_dirty: false,
             font_reg: ptr::null_mut(),
             font_semi: ptr::null_mut(),
             font_title: ptr::null_mut(),
@@ -336,8 +390,7 @@ impl SettingsState {
             hue: 199.0,
             sat: 0.77,
             val: 0.97,
-            hover_x: -100,
-            hover_y: -100,
+            hover: HoverTarget::None,
             tog_anim: [1.0, 0.0, 1.0, 0.0],
             drag: DragTarget::None,
         }
@@ -474,10 +527,14 @@ fn update_drag(lay: &TabLayout, x: i32, y: i32, persist: bool) {
             unsafe {
                 GetCursorPos(&mut pt);
             }
-            cur.win_x = pt.x - grab_dx;
-            cur.win_y = pt.y - grab_dy;
-            cur.dirty = true;
-            set_st(cur);
+            let new_x = pt.x - grab_dx;
+            let new_y = pt.y - grab_dy;
+            if new_x != cur.win_x || new_y != cur.win_y {
+                cur.win_x = new_x;
+                cur.win_y = new_y;
+                cur.pos_dirty = true;
+                set_st(cur);
+            }
         }
         DragTarget::Opacity => {
             let t = ((x - lay.slider_rect.l) as f32 / lay.slider_rect.w() as f32).clamp(0.0, 1.0);
@@ -570,7 +627,7 @@ unsafe fn present_settings() {
         }
 
         // Close button
-        let close_fill = if lay.close_btn.contains(cur.hover_x, cur.hover_y) { PILL_HOVER } else { CARD_BG };
+        let close_fill = if cur.hover == HoverTarget::Close { PILL_HOVER } else { CARD_BG };
         fill_round(buf, uw, uh, lay.close_btn, close_fill, BORDER, sc(8));
 
         // Segmented tab control with sliding accent pill
@@ -601,7 +658,7 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.mode_card, CARD_BG, BORDER, sc(12));
                 for (i, &m) in mode_vals.iter().enumerate() {
                     let on = settings.mode == m;
-                    let hov = lay.modes[i].contains(cur.hover_x, cur.hover_y);
+                    let hov = cur.hover == HoverTarget::Mode(i);
                     let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
                     let bcol = if on { ACCENT } else { BORDER };
                     fill_round(buf, uw, uh, lay.modes[i], fill, bcol, sc(8));
@@ -611,7 +668,7 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.pal_card, CARD_BG, BORDER, sc(12));
                 for (i, &p) in pal_vals.iter().enumerate() {
                     let on = settings.palette == p;
-                    let hov = lay.pals[i].contains(cur.hover_x, cur.hover_y);
+                    let hov = cur.hover == HoverTarget::Palette(i);
                     let fill = if on { (52, 62, 86) } else if hov { PILL_HOVER } else { PILL_BG };
                     let bcol = if on { ACCENT } else { BORDER };
                     fill_round(buf, uw, uh, lay.pals[i], fill, bcol, sc(8));
@@ -636,7 +693,7 @@ unsafe fn present_settings() {
                 if fill_tr.r > fill_tr.l + 2 {
                     fill_round(buf, uw, uh, fill_tr, ACCENT, ACCENT, th as f32 * 0.5);
                 }
-                let kr = if cur.drag == DragTarget::Opacity || lay.slider_rect.contains(cur.hover_x, cur.hover_y) {
+                let kr = if cur.drag == DragTarget::Opacity || cur.hover == HoverTarget::Slider {
                     sc(9)
                 } else {
                     sc(7)
@@ -691,13 +748,13 @@ unsafe fn present_settings() {
                 let hx = lay.hue_rect.l as f32 + (cur.hue / 360.0).clamp(0.0, 1.0) * lay.hue_rect.w() as f32;
                 fill_circle(buf, uw, uh, (hx, hcy), sc(8), hsv_to_rgb(cur.hue, 0.9, 1.0), TEXT_PRI);
 
-                let rhov = lay.rand_btn.contains(cur.hover_x, cur.hover_y);
+                let rhov = cur.hover == HoverTarget::RandBtn;
                 fill_round(buf, uw, uh, lay.rand_btn, if rhov { PILL_HOVER } else { CARD_BG }, if rhov { ACCENT } else { BORDER }, sc(10));
             }
             _ => {
                 // Source card
                 fill_round(buf, uw, uh, lay.source_card, CARD_BG, BORDER, sc(12));
-                let sh = lay.source_box.contains(cur.hover_x, cur.hover_y);
+                let sh = cur.hover == HoverTarget::SourceBox;
                 fill_round(buf, uw, uh, lay.source_box, if sh { PILL_HOVER } else { PILL_BG }, BORDER, sc(8));
                 draw_toggle_anim(buf, uw, uh, lay.tog_media, cur.tog_anim[0], cur.dpi);
 
@@ -707,15 +764,16 @@ unsafe fn present_settings() {
                 draw_toggle_anim(buf, uw, uh, lay.tog_topmost, cur.tog_anim[2], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_ct, cur.tog_anim[3], cur.dpi);
 
-                let ehov = lay.exit_btn.contains(cur.hover_x, cur.hover_y);
+                let ehov = cur.hover == HoverTarget::ExitBtn;
                 fill_round(buf, uw, uh, lay.exit_btn, if ehov { (98, 36, 44) } else { EXIT_BG }, EXIT_BORDER, sc(10));
             }
         }
 
         // Crisp outer 18px border
         let wr = sc(18).min((w.min(h) as f32) * 0.45);
+        let band = wr.ceil() as i32 + 2;
         for y in 0..h {
-            if y > 20 && y < h - 20 {
+            if y > band && y < h - band {
                 blend_px(buf, uw, uh, 0, y, BORDER, 0.85);
                 blend_px(buf, uw, uh, w - 1, y, BORDER, 0.85);
                 continue;
@@ -845,12 +903,12 @@ pub fn tick_and_draw(dt: f32) {
 
     let (settings, _) = ui::current_settings_and_sources();
     let k = 1.0 - (-18.0 * dt).exp();
-    let mut animating = cur.dirty;
+    let mut needs_paint = cur.dirty;
 
     let tab_target = cur.active_tab as f32;
     if (cur.tab_anim - tab_target).abs() > 0.002 {
         cur.tab_anim += (tab_target - cur.tab_anim) * k;
-        animating = true;
+        needs_paint = true;
     } else {
         cur.tab_anim = tab_target;
     }
@@ -864,30 +922,47 @@ pub fn tick_and_draw(dt: f32) {
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
             *a += (*t - *a) * k;
-            animating = true;
+            needs_paint = true;
         } else {
             *a = *t;
         }
     }
 
-    // Track hover position
-    let mut pt = POINT { x: 0, y: 0 };
-    unsafe {
-        if GetCursorPos(&mut pt) != 0
-            && ScreenToClient(cur.hwnd, &mut pt) != 0
-            && (pt.x != cur.hover_x || pt.y != cur.hover_y)
-        {
-            cur.hover_x = pt.x;
-            cur.hover_y = pt.y;
-            animating = true;
+    // Track hover only when not dragging, and repaint only if the hovered control changed.
+    if cur.drag == DragTarget::None {
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            if GetCursorPos(&mut pt) != 0 && ScreenToClient(cur.hwnd, &mut pt) != 0 {
+                let lay = TabLayout::compute(cur.win_w, cur.win_h, cur.dpi);
+                let next_hover = hit_hover(&lay, cur.active_tab, cur.win_w, cur.win_h, pt.x, pt.y);
+                if next_hover != cur.hover {
+                    cur.hover = next_hover;
+                    needs_paint = true;
+                }
+            }
         }
     }
 
-    if animating {
+    if needs_paint {
         cur.dirty = false;
+        cur.pos_dirty = false;
         set_st(cur);
         unsafe {
             present_settings();
+        }
+    } else if cur.pos_dirty {
+        cur.pos_dirty = false;
+        set_st(cur);
+        unsafe {
+            SetWindowPos(
+                cur.hwnd,
+                ptr::null_mut(),
+                cur.win_x,
+                cur.win_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 }
@@ -1060,13 +1135,21 @@ unsafe extern "system" fn settings_wnd_proc(
             if drag != DragTarget::None {
                 let mut cur = st();
                 cur.drag = DragTarget::None;
-                cur.dirty = true;
+                if !matches!(drag, DragTarget::Header { .. }) {
+                    cur.dirty = true;
+                }
                 set_st(cur);
                 ReleaseCapture();
                 if matches!(drag, DragTarget::Opacity | DragTarget::ColorSv | DragTarget::ColorHue) {
                     ui::save_settings();
                 }
             }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            let mut c = st();
+            c.drag = DragTarget::None;
+            set_st(c);
             0
         }
         WM_KEYDOWN => {
@@ -1188,6 +1271,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
         dpi,
         visible: true,
         dirty: true,
+        pos_dirty: false,
         font_reg,
         font_semi,
         font_title,
@@ -1198,8 +1282,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
         hue: 199.0,
         sat: 0.77,
         val: 0.97,
-        hover_x: -100,
-        hover_y: -100,
+        hover: HoverTarget::None,
         tog_anim: [
             if settings.show_media { 1.0 } else { 0.0 },
             if settings.mini_mode { 1.0 } else { 0.0 },
@@ -1276,6 +1359,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hover_hit_ignores_outside_and_empty_space() {
+        let w = scale(BASE_W, 96);
+        let h = scale(BASE_H, 96);
+        let lay = TabLayout::compute(w, h, 96);
+        let center = |r: BoxRc| ((r.l + r.r) / 2, (r.t + r.b) / 2);
+
+        assert_eq!(hit_hover(&lay, 0, w, h, -10, 20), HoverTarget::None);
+        assert_eq!(hit_hover(&lay, 0, w, h, w + 10, 20), HoverTarget::None);
+        assert_eq!(hit_hover(&lay, 0, w, h, 4, 4), HoverTarget::None);
+
+        let (cx, cy) = center(lay.close_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, cx, cy), HoverTarget::Close);
+        let (mx, my) = center(lay.modes[2]);
+        assert_eq!(hit_hover(&lay, 0, w, h, mx, my), HoverTarget::Mode(2));
+        let (px, py) = center(lay.pals[4]);
+        assert_eq!(hit_hover(&lay, 0, w, h, px, py), HoverTarget::Palette(4));
+        let (sx, sy) = center(lay.slider_rect);
+        assert_eq!(hit_hover(&lay, 0, w, h, sx, sy), HoverTarget::Slider);
+        let (rx, ry) = center(lay.rand_btn);
+        assert_eq!(hit_hover(&lay, 1, w, h, rx, ry), HoverTarget::RandBtn);
+        let (bx, by) = center(lay.source_box);
+        assert_eq!(hit_hover(&lay, 2, w, h, bx, by), HoverTarget::SourceBox);
+        let (ex, ey) = center(lay.exit_btn);
+        assert_eq!(hit_hover(&lay, 2, w, h, ex, ey), HoverTarget::ExitBtn);
     }
 
     #[test]
