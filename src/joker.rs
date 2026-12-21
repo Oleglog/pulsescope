@@ -1,7 +1,11 @@
 use crate::music_ai::{MusicMood, MusicTelemetry};
 use crate::render::blend_px;
 use crate::theme::{lerp_rgb, JokerSwitchConfig, Palette};
+use std::env;
 use std::f32::consts::TAU;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const JOKER_W: usize = 120;
@@ -9,7 +13,11 @@ const JOKER_H: usize = 156;
 static JOKER_MAIN_RGB: &[u8] = include_bytes!("../assets/joker.rgb");
 static JOKER_IDLE_RGB: &[u8] = include_bytes!("../assets/joker_idle.rgb");
 static JOKER_BUILDUP_RGB: &[u8] = include_bytes!("../assets/joker_buildup.rgb");
+static JOKER_PREDROP_RGB: &[u8] = include_bytes!("../assets/joker_predrop.rgb");
 static JOKER_DROP_RGB: &[u8] = include_bytes!("../assets/joker_drop.rgb");
+
+const SLOT_NAMES: [&str; 5] = ["idle", "main", "buildup", "predrop", "drop"];
+const PACK_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];
 
 const JOKER_GREEN: (u8, u8, u8) = (68, 255, 118);
 const JOKER_PURPLE: (u8, u8, u8) = (176, 82, 255);
@@ -19,17 +27,92 @@ pub enum JokerFace {
     Idle,
     Main,
     Buildup,
+    PreDrop,
     Drop,
 }
 
 impl JokerFace {
-    fn rgb(self) -> &'static [u8] {
+    fn index(self) -> usize {
+        match self {
+            Self::Idle => 0,
+            Self::Main => 1,
+            Self::Buildup => 2,
+            Self::PreDrop => 3,
+            Self::Drop => 4,
+        }
+    }
+
+    fn builtin_rgb(self) -> &'static [u8] {
         match self {
             Self::Idle => JOKER_IDLE_RGB,
             Self::Main => JOKER_MAIN_RGB,
             Self::Buildup => JOKER_BUILDUP_RGB,
+            Self::PreDrop => JOKER_PREDROP_RGB,
             Self::Drop => JOKER_DROP_RGB,
         }
+    }
+}
+
+pub fn joker_pack_dir() -> PathBuf {
+    if let Some(appdata) = env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("pulsescope").join("joker_pack")
+    } else {
+        PathBuf::from("joker_pack")
+    }
+}
+
+pub fn ensure_pack_dir_with_readme() -> io::Result<PathBuf> {
+    let dir = joker_pack_dir();
+    fs::create_dir_all(&dir)?;
+    let readme = dir.join("README.txt");
+    if !readme.exists() {
+        let text = concat!(
+            "PulseScope — свой мем-пак для Джокера\r\n",
+            "=====================================\r\n\r\n",
+            "Положите сюда изображения для нужных состояний и нажмите\r\n",
+            "\"Обновить пак\" в настройках (вкладка \"Эффект\").\r\n\r\n",
+            "Поддерживаемые имена файлов (без учёта регистра):\r\n",
+            "  idle     — пауза, тишина или речь\r\n",
+            "  main     — спокойная музыка / грув\r\n",
+            "  buildup  — нарастание перед дропом\r\n",
+            "  predrop  — короткая пауза / напряжение прямо перед взрывом\r\n",
+            "  drop     — дроп\r\n\r\n",
+            "Форматы: .png, .jpg, .jpeg, .webp, .bmp\r\n",
+            "Картинки автоматически обрезаются и подгоняются под 120x156.\r\n",
+            "Если какой-то файл отсутствует, используется встроенный Джокер.\r\n"
+        );
+        fs::write(&readme, text)?;
+    }
+    Ok(dir)
+}
+
+fn load_and_fit_sprite(path: &Path) -> Option<Vec<u8>> {
+    let img = image::open(path).ok()?.to_rgb8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let target_ratio = JOKER_W as f32 / JOKER_H as f32;
+    let src_ratio = w as f32 / h as f32;
+    let (cx, cy, cw, ch) = if src_ratio > target_ratio {
+        let cw = ((h as f32 * target_ratio).round() as u32).clamp(1, w);
+        ((w - cw) / 2, 0, cw, h)
+    } else {
+        let ch = ((w as f32 / target_ratio).round() as u32).clamp(1, h);
+        (0, (h - ch) / 3, w, ch)
+    };
+    let cropped = image::imageops::crop_imm(&img, cx, cy, cw, ch).to_image();
+    let resized = image::imageops::resize(
+        &cropped,
+        JOKER_W as u32,
+        JOKER_H as u32,
+        image::imageops::FilterType::CatmullRom,
+    );
+    let raw = resized.into_raw();
+    if raw.len() == JOKER_W * JOKER_H * 3 {
+        Some(raw)
+    } else {
+        None
     }
 }
 
@@ -54,6 +137,7 @@ struct DeformParams {
     opacity: f32,
     tint: Option<((u8, u8, u8), f32)>,
     flip_x: bool,
+    desaturate: f32,
 }
 
 fn oval_alpha_mask() -> &'static [u8] {
@@ -87,15 +171,20 @@ fn oval_alpha_mask() -> &'static [u8] {
 #[derive(Clone)]
 pub struct JokerState {
     switch_cfg: JokerSwitchConfig,
+    custom_sprites: [Option<Vec<u8>>; 5],
     current_face: JokerFace,
     prev_face: JokerFace,
     face_blend: f32,
     fade_duration: f32,
     idle_timer: f32,
+    idle_sadness: f32,
     buildup_confirm_timer: f32,
     face_hold_timer: f32,
     switch_cooldown: f32,
     last_cycle_bar: u32,
+    cam_zoom: f32,
+    cam_zoom_vel: f32,
+    cam_zoom_cd: f32,
 
     x: f32,
     y: f32,
@@ -158,15 +247,20 @@ impl JokerState {
     pub fn new() -> Self {
         Self {
             switch_cfg: JokerSwitchConfig::default(),
+            custom_sprites: std::array::from_fn(|_| None),
             current_face: JokerFace::Idle,
             prev_face: JokerFace::Idle,
             face_blend: 1.0,
             fade_duration: 0.16,
             idle_timer: 0.0,
+            idle_sadness: 0.0,
             buildup_confirm_timer: 0.0,
             face_hold_timer: 0.0,
             switch_cooldown: 0.0,
             last_cycle_bar: 0,
+            cam_zoom: 0.0,
+            cam_zoom_vel: 0.0,
+            cam_zoom_cd: 0.0,
             x: 0.5,
             y: 0.54,
             vx: 0.78,
@@ -225,6 +319,37 @@ impl JokerState {
         self.switch_cfg = cfg;
     }
 
+    fn face_rgb(&self, face: JokerFace) -> &[u8] {
+        self.custom_sprites[face.index()]
+            .as_deref()
+            .unwrap_or_else(|| face.builtin_rgb())
+    }
+
+    pub fn reload_custom_pack(&mut self) -> usize {
+        self.reload_custom_pack_from(&joker_pack_dir())
+    }
+
+    pub fn reload_custom_pack_from(&mut self, dir: &Path) -> usize {
+        let mut loaded = 0usize;
+        for (idx, name) in SLOT_NAMES.iter().enumerate() {
+            let mut found = None;
+            for ext in PACK_EXTS {
+                let candidate = dir.join(format!("{name}.{ext}"));
+                if candidate.is_file() {
+                    if let Some(rgb) = load_and_fit_sprite(&candidate) {
+                        found = Some(rgb);
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                loaded += 1;
+            }
+            self.custom_sprites[idx] = found;
+        }
+        loaded
+    }
+
     #[cfg(test)]
     pub fn current_face(&self) -> JokerFace {
         self.current_face
@@ -251,13 +376,19 @@ impl JokerState {
         }
 
         let cfg = self.switch_cfg.clone();
+        let is_hard_silence = !active_audio || t.is_silent;
         let is_idle_signal =
-            !active_audio || (t.music_confidence < cfg.idle_exit_confidence && t.energy < 0.14);
+            is_hard_silence || (t.music_confidence < cfg.idle_exit_confidence && t.energy < 0.14);
 
         if is_idle_signal {
             self.idle_timer += dt;
             self.buildup_confirm_timer = 0.0;
-            if self.idle_timer >= cfg.idle_enter_sec && self.current_face != JokerFace::Idle {
+            let enter_wait = if is_hard_silence {
+                (cfg.idle_enter_sec * 0.55).max(0.45)
+            } else {
+                cfg.idle_enter_sec
+            };
+            if self.idle_timer >= enter_wait && self.current_face != JokerFace::Idle {
                 self.switch_face(JokerFace::Idle, cfg.crossfade_sec, t.bar_count);
             }
             return;
@@ -274,14 +405,37 @@ impl JokerState {
             && self.current_face != JokerFace::Drop
         {
             self.buildup_confirm_timer = 0.0;
-            if self.face_hold_timer >= 0.45 || self.current_face == JokerFace::Idle || t.drop_erupted {
+            if self.face_hold_timer >= 0.45
+                || self.current_face == JokerFace::Idle
+                || self.current_face == JokerFace::PreDrop
+                || t.drop_erupted
+            {
                 self.switch_face(JokerFace::Drop, 0.05, t.bar_count);
                 return;
             }
         }
 
+        // Instant PreDrop freeze face right before eruption
+        if active_audio
+            && !t.is_silent
+            && t.pre_drop_armed
+            && !t.drop_erupted
+            && t.drop_intensity < cfg.drop_energy_threshold
+            && self.current_face != JokerFace::PreDrop
+        {
+            self.buildup_confirm_timer = 0.0;
+            self.switch_face(JokerFace::PreDrop, 0.06, t.bar_count);
+            return;
+        }
+
         // Exit Idle smoothly as soon as music is confirmed
         if self.current_face == JokerFace::Idle && music_confident {
+            self.switch_face(JokerFace::Main, cfg.crossfade_sec, t.bar_count);
+            return;
+        }
+
+        // Return cleanly from PreDrop if tension passed without dropping
+        if self.current_face == JokerFace::PreDrop && !t.pre_drop_armed && self.face_hold_timer >= 0.45 {
             self.switch_face(JokerFace::Main, cfg.crossfade_sec, t.bar_count);
             return;
         }
@@ -355,10 +509,30 @@ impl JokerState {
         self.time += dt;
         self.pattern_timer += dt;
         self.flip_cd = (self.flip_cd - dt).max(0.0);
+        self.cam_zoom_cd = (self.cam_zoom_cd - dt).max(0.0);
         self.last_x_bounce += dt;
         self.last_y_bounce += dt;
 
         self.update_face_machine(dt, t, active_audio);
+
+        let is_hard_silence = !active_audio || t.is_silent;
+        let is_idle_signal = is_hard_silence
+            || (t.music_confidence < self.switch_cfg.idle_exit_confidence && t.energy < 0.14);
+        if is_idle_signal {
+            let tau = if is_hard_silence { 0.75 } else { 1.4 };
+            self.idle_sadness += (1.0 - self.idle_sadness) * (1.0 - (-dt / tau).exp());
+        } else if t.music_confidence >= self.switch_cfg.idle_exit_confidence || t.drop_erupted {
+            if self.idle_sadness > 0.35 {
+                self.squash_vel += 6.2;
+                self.micro_vy -= 85.0;
+                self.vy = -0.85;
+                self.idle_sadness = 0.0;
+            } else {
+                self.idle_sadness *= (-16.0 * dt).exp();
+            }
+        } else {
+            self.idle_sadness *= (-8.0 * dt).exp();
+        }
 
         self.beat_pulse *= (-8.5 * dt).exp();
         self.snare_pop *= (-11.0 * dt).exp();
@@ -438,6 +612,13 @@ impl JokerState {
             self.squash_vel += 9.5;
             self.persp_vel += 7.5;
             self.bulge_vel += 8.2;
+            if self.switch_cfg.cam_zoom_enabled {
+                let strength = self.switch_cfg.cam_zoom_strength.clamp(0.0, 1.5);
+                self.cam_zoom_vel += 11.5 * strength;
+                self.cam_zoom = self.cam_zoom.max(0.28 * strength);
+                self.bulge_vel += 6.0 * strength;
+                self.cam_zoom_cd = 2.6;
+            }
             self.drop_flash = 1.0;
             self.kick_surge = 1.0;
             self.speed_smooth = self
@@ -478,6 +659,17 @@ impl JokerState {
 
             if in_drop && self.pattern == DropPattern::FloorMosh {
                 self.vy = -(1.45 + 0.55 * self.drop_level) * k.min(1.15);
+            }
+            if in_drop
+                && t.is_downbeat
+                && t.kick_strength > 0.78
+                && t.sub_sustain > 0.55
+                && self.cam_zoom_cd <= 0.0
+                && self.switch_cfg.cam_zoom_enabled
+            {
+                let strength = self.switch_cfg.cam_zoom_strength.clamp(0.0, 1.5);
+                self.cam_zoom_vel += 7.5 * strength;
+                self.cam_zoom_cd = 3.2;
             }
         }
 
@@ -546,7 +738,9 @@ impl JokerState {
             self.melody_drift *= (-5.0 * dt).exp();
         }
 
-        let target_speed = if in_drop {
+        let target_speed = if is_idle_signal {
+            0.035
+        } else if in_drop {
             (1.18 + self.drop_level * 1.05) * tempo.max(0.92) + self.kick_surge * 0.55
         } else if in_buildup {
             if active_audio && t.pre_drop_armed {
@@ -561,7 +755,9 @@ impl JokerState {
         } else {
             0.13 + energy * 0.14
         };
-        let speed_k = if target_speed > self.speed_smooth {
+        let speed_k = if is_idle_signal {
+            1.0 - (-2.8 * dt).exp()
+        } else if target_speed > self.speed_smooth {
             1.0 - (-12.0 * dt).exp()
         } else {
             1.0 - (-5.5 * dt).exp()
@@ -645,6 +841,10 @@ impl JokerState {
 
         self.x = self.x.clamp(0.0, 1.0);
         self.y = self.y.clamp(0.0, 1.0);
+        if is_idle_signal && self.idle_sadness > 0.05 {
+            self.y += (0.84 - self.y) * (1.0 - (-1.4 * dt).exp()) * self.idle_sadness;
+            self.y = self.y.clamp(0.0, 1.0);
+        }
 
         if hit_x || hit_y {
             if !(in_drop && self.pattern == DropPattern::FloorMosh) {
@@ -701,11 +901,15 @@ impl JokerState {
         let target_persp = if in_buildup {
             -0.24 * self.buildup_level - 0.10 * self.pre_drop_coil
         } else {
-            self.beat_pulse * (0.18 + 0.16 * self.drop_level)
+            self.beat_pulse * (0.18 + 0.16 * self.drop_level) + self.idle_sadness * 0.18
         };
         self.persp_vel += (target_persp - self.persp_y) * 92.0 * dt;
         self.persp_vel *= (-8.8 * dt).exp();
         self.persp_y = (self.persp_y + self.persp_vel * dt).clamp(-0.38, 0.42);
+
+        self.cam_zoom_vel += -self.cam_zoom * 28.0 * dt;
+        self.cam_zoom_vel *= (-5.6 * dt).exp();
+        self.cam_zoom = (self.cam_zoom + self.cam_zoom_vel * dt).clamp(0.0, 1.0);
 
         let target_bulge = (self.sub_rumble * (0.28 + 0.32 * self.drop_level) + self.drop_flash * 0.25)
             .clamp(0.0, 0.72);
@@ -805,6 +1009,7 @@ impl JokerState {
         };
 
         let bar_swell = (self.bar_phase * TAU).cos() * 0.025 * self.drop_level;
+        let max_zoom = if compact { 1.48 } else { 1.95 };
         let zoom = (1.0
             + self.beat_pulse * 0.12
             + self.sub_rumble * 0.08
@@ -812,18 +1017,23 @@ impl JokerState {
             + self.drop_level * 0.16
             + self.drop_flash * 0.10
             + self.novelty_smooth * 0.05
+            + self.cam_zoom * (if compact { 0.32 } else { 0.62 })
             + bar_swell
-            - self.pre_drop_coil * 0.08)
-            .clamp(0.84, 1.52);
+            - self.pre_drop_coil * 0.08
+            - self.idle_sadness * 0.12)
+            .clamp(0.76, max_zoom);
         let sx = zoom * (1.0 + self.squash * 0.22);
         let sy = zoom * (1.0 - self.squash * 0.18).max(0.66);
 
         let (cx0, cy0) = to_px(self.x, self.y);
         let micro_scale = if compact { 0.45 } else { 1.0 } * scale_f;
-        let cx = (cx0 + self.micro_x * micro_scale + self.shake_x * 8.0 * scale_f)
+        let base_cx = (cx0 + self.micro_x * micro_scale + self.shake_x * 8.0 * scale_f)
             .clamp(pad_x + 8.0, wf - pad_x - 8.0);
-        let cy = (cy0 + self.micro_y * micro_scale + self.shake_y * 8.0 * scale_f)
+        let base_cy = (cy0 + self.micro_y * micro_scale + self.shake_y * 8.0 * scale_f)
             .clamp(top_bound + 8.0, hf - bot_bound - 8.0);
+        let zoom_pull = (self.cam_zoom * 0.45).clamp(0.0, 0.65);
+        let cx = base_cx + (wf * 0.5 - base_cx) * zoom_pull;
+        let cy = base_cy + (hf * 0.52 - base_cy) * zoom_pull;
 
         let glow_strength = (self.drop_level * 0.24
             + self.chord_glow * 0.14
@@ -832,7 +1042,8 @@ impl JokerState {
             + self.novelty_smooth * 0.08
             + self.wall_bonk * 0.10
             + self.buildup_level * 0.10)
-            .min(0.36);
+            .min(0.36)
+            * (1.0 - self.idle_sadness * 0.85).clamp(0.0, 1.0);
         if glow_strength > 0.03 {
             let phase_c = (self.aura_hue_phase + self.brightness_smooth * 1.4).sin() * 0.5 + 0.5;
             let mood_tint = lerp_rgb(JOKER_PURPLE, JOKER_GREEN, phase_c);
@@ -859,12 +1070,18 @@ impl JokerState {
 
         let mask = oval_alpha_mask();
         let total_ang = self.angle + self.spin_boost;
-        let rgb_a = self.prev_face.rgb();
-        let rgb_b = self.current_face.rgb();
+        let rgb_a = self.face_rgb(self.prev_face);
+        let rgb_b = self.face_rgb(self.current_face);
         let mix_b = if self.prev_face == self.current_face {
             1.0
         } else {
             self.face_blend.clamp(0.0, 1.0)
+        };
+        let eff_bulge = (self.bulge + self.cam_zoom * 0.28).clamp(-0.18, 0.92);
+        let desaturate = if self.switch_cfg.pause_desaturate {
+            (self.idle_sadness * 0.82).clamp(0.0, 0.82)
+        } else {
+            0.0
         };
 
         // 2 subtle natural motion-blur ghosts ONLY during high speed / drops.
@@ -882,10 +1099,11 @@ impl JokerState {
                     angle: pose.2,
                     shear_x: self.shear_x * 0.7,
                     persp_y: self.persp_y * 0.7,
-                    bulge: self.bulge * 0.6,
+                    bulge: eff_bulge * 0.6,
                     opacity: alpha,
                     tint: Some((pal.accent, 0.20)),
                     flip_x: self.flip_x,
+                    desaturate: 0.0,
                 };
                 draw_sprite_deformed(buf, w, h, mask, rgb_b, rgb_b, 1.0, gp);
             }
@@ -901,10 +1119,11 @@ impl JokerState {
             angle: total_ang,
             shear_x: self.shear_x,
             persp_y: self.persp_y,
-            bulge: self.bulge,
+            bulge: eff_bulge,
             opacity: 0.97,
             tint: None,
             flip_x: self.flip_x,
+            desaturate,
         };
         draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, main_params);
     }
@@ -1046,6 +1265,18 @@ fn draw_sprite_deformed(
                 sample_bilinear_rgb(rgb_b, idx, weights)
             };
 
+            let (rr, rg, rb) = if p.desaturate > 0.01 {
+                let luma = rr * 0.299 + rg * 0.587 + rb * 0.114;
+                let k = p.desaturate;
+                let ik = 1.0 - k;
+                (
+                    rr * ik + luma * 0.92 * k,
+                    rg * ik + luma * 0.94 * k,
+                    rb * ik + luma * 1.02 * k,
+                )
+            } else {
+                (rr, rg, rb)
+            };
             let raw = (
                 rr.round().clamp(0.0, 255.0) as u8,
                 rg.round().clamp(0.0, 255.0) as u8,
@@ -1071,6 +1302,7 @@ mod tests {
         assert_eq!(JOKER_MAIN_RGB.len(), expected);
         assert_eq!(JOKER_IDLE_RGB.len(), expected);
         assert_eq!(JOKER_BUILDUP_RGB.len(), expected);
+        assert_eq!(JOKER_PREDROP_RGB.len(), expected);
         assert_eq!(JOKER_DROP_RGB.len(), expected);
         assert_eq!(oval_alpha_mask().len(), JOKER_W * JOKER_H);
     }
@@ -1286,5 +1518,104 @@ mod tests {
                 assert_ne!(buf, orig);
             }
         }
+    }
+
+    #[test]
+    fn joker_predrop_face_and_cam_zoom_on_eruption() {
+        let mut j = JokerState::new();
+        let predrop = MusicTelemetry {
+            mood: MusicMood::Buildup,
+            music_confidence: 0.80,
+            buildup_charge: 0.78,
+            pre_drop_armed: true,
+            energy: 0.35,
+            ..Default::default()
+        };
+        j.update(0.03, &predrop, true);
+        assert_eq!(j.current_face(), JokerFace::PreDrop);
+
+        let erupt = MusicTelemetry {
+            mood: MusicMood::Drop,
+            music_confidence: 0.95,
+            drop_intensity: 0.96,
+            drop_erupted: true,
+            energy: 0.92,
+            sub_sustain: 0.85,
+            kick_hit: true,
+            kick_strength: 1.0,
+            is_downbeat: true,
+            ..Default::default()
+        };
+        j.update(0.02, &erupt, true);
+        assert_eq!(j.current_face(), JokerFace::Drop);
+        let sustain = MusicTelemetry {
+            drop_erupted: false,
+            kick_hit: false,
+            ..erupt
+        };
+        let mut max_zoom = j.cam_zoom;
+        for _ in 0..8 {
+            j.update(0.02, &sustain, true);
+            max_zoom = max_zoom.max(j.cam_zoom);
+        }
+        assert!(max_zoom > 0.35, "expected drop cam_zoom > 0.35, got {max_zoom}");
+    }
+
+    #[test]
+    fn joker_dramatic_pause_sinks_desaturates_and_wakes_up() {
+        let mut j = JokerState::new();
+        let drop = MusicTelemetry {
+            mood: MusicMood::Drop,
+            music_confidence: 0.92,
+            drop_intensity: 0.90,
+            drop_erupted: true,
+            energy: 0.88,
+            ..Default::default()
+        };
+        j.update(0.02, &drop, true);
+        j.y = 0.28;
+
+        let paused = MusicTelemetry {
+            mood: MusicMood::Calm,
+            is_silent: true,
+            music_confidence: 0.0,
+            energy: 0.0,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            j.update(0.03, &paused, false);
+        }
+        assert_eq!(j.current_face(), JokerFace::Idle);
+        assert!(j.idle_sadness > 0.65, "expected idle_sadness > 0.65, got {}", j.idle_sadness);
+        assert!(j.y > 0.68, "expected sad pause sink y > 0.68, got {}", j.y);
+
+        let resume = MusicTelemetry {
+            mood: MusicMood::Groove,
+            music_confidence: 0.85,
+            energy: 0.60,
+            ..Default::default()
+        };
+        j.update(0.02, &resume, true);
+        assert!(j.idle_sadness < 0.05, "expected wake-up reset, got {}", j.idle_sadness);
+        assert_eq!(j.current_face(), JokerFace::Main);
+    }
+
+    #[test]
+    fn joker_custom_pack_reloads_drop_override_only() {
+        let dir = env::temp_dir().join(format!("pulsescope_joker_pack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut img = image::RgbImage::new(30, 30);
+        for px in img.pixels_mut() {
+            *px = image::Rgb([12, 240, 180]);
+        }
+        img.save(dir.join("drop.png")).unwrap();
+
+        let mut j = JokerState::new();
+        let count = j.reload_custom_pack_from(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(count, 1);
+        assert_ne!(j.face_rgb(JokerFace::Drop), JokerFace::Drop.builtin_rgb());
+        assert_eq!(j.face_rgb(JokerFace::Idle), JokerFace::Idle.builtin_rgb());
     }
 }

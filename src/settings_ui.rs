@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 const BASE_W: i32 = 408;
-const BASE_H: i32 = 462;
+const BASE_H: i32 = 496;
 
 const BG_TOP: (u8, u8, u8) = (20, 22, 30);
 const BG_BOT: (u8, u8, u8) = (15, 16, 23);
@@ -51,6 +51,8 @@ enum HoverTarget {
     Mode(usize),
     Palette(usize),
     Slider,
+    JokerPackBtn,
+    JokerReloadBtn,
     RandBtn,
     OffsetBox,
     SttProvider(usize),
@@ -81,6 +83,12 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
             }
             if lay.slider_rect.contains(x, y) {
                 return HoverTarget::Slider;
+            }
+            if lay.joker_pack_btn.contains(x, y) {
+                return HoverTarget::JokerPackBtn;
+            }
+            if lay.joker_reload_btn.contains(x, y) {
+                return HoverTarget::JokerReloadBtn;
             }
         }
         1 => {
@@ -171,6 +179,8 @@ struct TabLayout {
     alpha_card: BoxRc,
     slider_rect: BoxRc,
     tog_joker: BoxRc,
+    joker_pack_btn: BoxRc,
+    joker_reload_btn: BoxRc,
     // Tab 1: Colors
     grad_preview: BoxRc,
     swatches: [BoxRc; 3],
@@ -271,6 +281,19 @@ impl TabLayout {
             t: slider_rect.b + s(10),
             r: mx + m_inner,
             b: slider_rect.b + s(40),
+        };
+        let hw = (m_inner - gap) / 2;
+        let joker_pack_btn = BoxRc {
+            l: mx,
+            t: tog_joker.b + s(6),
+            r: mx + hw,
+            b: tog_joker.b + s(34),
+        };
+        let joker_reload_btn = BoxRc {
+            l: mx + hw + gap,
+            t: tog_joker.b + s(6),
+            r: mx + m_inner,
+            b: tog_joker.b + s(34),
         };
 
         // Tab 1: Colors
@@ -833,6 +856,10 @@ unsafe fn present_settings() {
                 };
                 fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
                 draw_toggle_anim(buf, uw, uh, lay.tog_joker, cur.tog_anim[6], cur.dpi);
+                let jp_hov = cur.hover == HoverTarget::JokerPackBtn;
+                fill_round(buf, uw, uh, lay.joker_pack_btn, if jp_hov { PILL_HOVER } else { PILL_BG }, if jp_hov { ACCENT } else { BORDER }, sc(8));
+                let jr_hov = cur.hover == HoverTarget::JokerReloadBtn;
+                fill_round(buf, uw, uh, lay.joker_reload_btn, if jr_hov { PILL_HOVER } else { PILL_BG }, if jr_hov { ACCENT } else { BORDER }, sc(8));
             }
             1 => {
                 // Live 3-stop gradient preview bar
@@ -991,6 +1018,14 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "ПРОЗРАЧНОСТЬ", RECT { left: lay.alpha_card.l + scale(12, cur.dpi), top: lay.alpha_card.t + scale(8, cur.dpi), right: lay.alpha_card.r - scale(64, cur.dpi), bottom: lay.alpha_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_semi, &format!("{}%", settings.opacity_pct), RECT { left: lay.alpha_card.r - scale(64, cur.dpi), top: lay.alpha_card.t + scale(8, cur.dpi), right: lay.alpha_card.r - scale(12, cur.dpi), bottom: lay.alpha_card.t + scale(28, cur.dpi) }, ACCENT, DT_RIGHT);
                 draw_text(surf.dc, cur.font_reg, "Джокер (реакция на бит) [J]", RECT { left: lay.tog_joker.l, top: lay.tog_joker.t, right: lay.tog_joker.r - scale(48, cur.dpi), bottom: lay.tog_joker.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Папка мем-пака", lay.joker_pack_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                let pack_cnt = ui::joker_pack_count();
+                let reload_lbl = if pack_cnt == 0 {
+                    "Обновить пак".to_string()
+                } else {
+                    format!("Обновить ({pack_cnt}/5)")
+                };
+                draw_text(surf.dc, cur.font_small, &reload_lbl, lay.joker_reload_btn.to_rect(), TEXT_PRI, DT_CENTER);
             }
             1 => {
                 let stops = [
@@ -1254,6 +1289,15 @@ unsafe extern "system" fn settings_wnd_proc(
                     let (settings, _) = ui::current_settings_and_sources();
                     if lay.tog_joker.contains(x, y) {
                         ui::set_joker_mode(!settings.joker_mode);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.joker_pack_btn.contains(x, y) {
+                        ui::open_joker_pack_folder();
+                        return 0;
+                    }
+                    if lay.joker_reload_btn.contains(x, y) {
+                        let _ = ui::reload_joker_pack();
                         sync_settings_ui();
                         return 0;
                     }
@@ -1646,6 +1690,10 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, w, h, px, py), HoverTarget::Palette(4));
         let (sx, sy) = center(lay.slider_rect);
         assert_eq!(hit_hover(&lay, 0, w, h, sx, sy), HoverTarget::Slider);
+        let (jpx, jpy) = center(lay.joker_pack_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, jpx, jpy), HoverTarget::JokerPackBtn);
+        let (jrx, jry) = center(lay.joker_reload_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, jrx, jry), HoverTarget::JokerReloadBtn);
         let (rx, ry) = center(lay.rand_btn);
         assert_eq!(hit_hover(&lay, 1, w, h, rx, ry), HoverTarget::RandBtn);
         let (ox, oy) = center(lay.offset_box);
@@ -1686,6 +1734,8 @@ mod tests {
                 ("pal5", lay.pals[5]),
                 ("slider", lay.slider_rect),
                 ("tog_joker", lay.tog_joker),
+                ("joker_pack", lay.joker_pack_btn),
+                ("joker_reload", lay.joker_reload_btn),
             ];
             for (n, r) in tab0 {
                 assert_in_bounds(r, w, h, n);

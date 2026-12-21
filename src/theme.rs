@@ -129,6 +129,9 @@ pub struct JokerSwitchConfig {
     pub drop_release_threshold: f32,
     pub crossfade_sec: f32,
     pub bar_cycle_bars: u32,
+    pub cam_zoom_enabled: bool,
+    pub cam_zoom_strength: f32,
+    pub pause_desaturate: bool,
 }
 
 impl Default for JokerSwitchConfig {
@@ -143,6 +146,9 @@ impl Default for JokerSwitchConfig {
             drop_release_threshold: 0.36,
             crossfade_sec: 0.16,
             bar_cycle_bars: 8,
+            cam_zoom_enabled: true,
+            cam_zoom_strength: 1.0,
+            pause_desaturate: true,
         }
     }
 }
@@ -243,6 +249,7 @@ impl AppSettings {
         s.joker_switch.idle_enter_sec = s.joker_switch.idle_enter_sec.clamp(0.2, 10.0);
         s.joker_switch.switch_cooldown_sec = s.joker_switch.switch_cooldown_sec.clamp(0.2, 15.0);
         s.joker_switch.min_hold_sec = s.joker_switch.min_hold_sec.clamp(0.2, 15.0);
+        s.joker_switch.cam_zoom_strength = s.joker_switch.cam_zoom_strength.clamp(0.0, 1.5);
         s
     }
 

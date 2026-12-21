@@ -161,6 +161,7 @@ struct AppState {
     last_mir_pos_ms: u64,
     fx: FxState,
     joker: JokerState,
+    joker_pack_count: usize,
     samples: [f32; FFT_SIZE],
     settings: AppSettings,
     settings_path: PathBuf,
@@ -204,6 +205,7 @@ impl AppState {
         music_ai.reset_track();
         let mut joker = JokerState::new();
         joker.set_switch_config(settings.joker_switch.clone());
+        let joker_pack_count = joker.reload_custom_pack();
         Self {
             audio,
             media_monitor: MediaMonitor::start(),
@@ -220,6 +222,7 @@ impl AppState {
             last_mir_pos_ms: 0,
             fx: FxState::new(),
             joker,
+            joker_pack_count,
             samples: [0.0; FFT_SIZE],
             settings,
             settings_path,
@@ -472,6 +475,25 @@ pub fn set_joker_mode(enabled: bool) {
         }
         s.save();
     });
+}
+
+pub fn open_joker_pack_folder() {
+    if let Ok(dir) = crate::joker::ensure_pack_dir_with_readme() {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+}
+
+pub fn reload_joker_pack() -> usize {
+    with_state(|s| {
+        let count = s.joker.reload_custom_pack();
+        s.joker_pack_count = count;
+        count
+    })
+    .unwrap_or(0)
+}
+
+pub fn joker_pack_count() -> usize {
+    with_state(|s| s.joker_pack_count).unwrap_or(0)
 }
 
 pub fn request_exit() {

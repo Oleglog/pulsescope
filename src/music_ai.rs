@@ -36,6 +36,7 @@ pub struct MusicTelemetry {
     pub drop_erupted: bool,
     pub buildup_charge: f32,
     pub pre_drop_armed: bool,
+    pub is_silent: bool,
     pub energy: f32,
     pub bpm: f32,
     pub beat_phase: f32,
@@ -70,6 +71,7 @@ impl Default for MusicTelemetry {
             drop_erupted: false,
             buildup_charge: 0.0,
             pre_drop_armed: false,
+            is_silent: false,
             energy: 0.0,
             bpm: 120.0,
             beat_phase: 0.0,
@@ -882,8 +884,9 @@ impl MusicAi {
             self.energy *= (-4.0 * dt).exp();
             self.sub_sustain *= (-5.0 * dt).exp();
             self.drop_intensity *= (-4.5 * dt).exp();
-            self.buildup_charge *= (-3.0 * dt).exp();
-            self.pre_drop_arm *= (-4.0 * dt).exp();
+            self.buildup_charge *= (-8.0 * dt).exp();
+            self.pre_drop_arm = 0.0;
+            self.pre_drop_hold = 0.0;
             self.chord_change *= (-6.0 * dt).exp();
             self.hihat_roll *= (-6.0 * dt).exp();
             self.pulse_clarity *= (-3.0 * dt).exp();
@@ -898,6 +901,7 @@ impl MusicAi {
                 music_confidence: self.music_confidence,
                 drop_intensity: self.drop_intensity,
                 buildup_charge: self.buildup_charge,
+                is_silent: true,
                 energy: self.energy,
                 bpm: self.bpm,
                 beat_phase: self.pred_beat_phase,
@@ -915,6 +919,11 @@ impl MusicAi {
         }
 
         let music_active = self.total_db_fast > -50.0;
+        let is_silent = !music_active;
+        if is_silent && (!smtc_playing || self.silence_timer >= 0.60) {
+            self.pre_drop_arm = 0.0;
+            self.pre_drop_hold = 0.0;
+        }
         let effective_conf = if !music_active {
             0.0
         } else if isolated_process && smtc_playing {
@@ -937,6 +946,7 @@ impl MusicAi {
                 mood: MusicMood::Calm,
                 music_confidence: effective_conf.clamp(0.0, 1.0),
                 drop_intensity: self.drop_intensity.clamp(0.0, 0.15),
+                is_silent,
                 energy: (self.energy * 0.35).clamp(0.0, 0.25),
                 bpm: self.bpm.clamp(72.0, 185.0),
                 beat_phase: self.pred_beat_phase,
@@ -958,6 +968,7 @@ impl MusicAi {
                 drop_erupted: self.pending_drop_erupted,
                 buildup_charge: self.buildup_charge.clamp(0.0, 1.0),
                 pre_drop_armed: self.pre_drop_arm > 0.35,
+                is_silent,
                 energy: self.energy.clamp(0.0, 1.0),
                 bpm: self.bpm.clamp(72.0, 185.0),
                 beat_phase: self.pred_beat_phase,
@@ -1085,14 +1096,18 @@ impl MusicAi {
             let phase = im.atan2(re);
             self.mag_buf[i] = mag;
 
-            // Complex-domain phase-deviation novelty
+            // Rectified complex-domain phase-deviation novelty (Dixon 2006)
             if self.hop_count > 2 {
                 let pred_phase = 2.0 * self.prev_phase_1[i] - self.prev_phase_2[i];
                 let pm = self.prev_mag_1[i];
-                let dx = re - pm * pred_phase.cos();
-                let dy = im - pm * pred_phase.sin();
-                let cd_val = (1.0 + 35.0 * (dx * dx + dy * dy).sqrt()).ln();
                 let freq = i as f32 * df;
+                let cd_val = if mag >= pm * 0.98 {
+                    let dx = re - pm * pred_phase.cos();
+                    let dy = im - pm * pred_phase.sin();
+                    (1.0 + 35.0 * (dx * dx + dy * dy).sqrt()).ln()
+                } else {
+                    0.0
+                };
                 if (210.0..3400.0).contains(&freq) {
                     cd_mid_sum += cd_val;
                     cd_mid_cnt += 1;
@@ -1352,10 +1367,15 @@ impl MusicAi {
             }
             self.push_onset();
             if self.beat_phase < 0.30 || self.beat_phase > 0.70 || strength > 0.78 {
-                if self.beat_phase > 0.5 {
-                    self.beat_phase += (1.0 - self.beat_phase) * 0.42;
+                let pull = if self.btrack_confidence > 0.45 {
+                    0.28
                 } else {
-                    self.beat_phase *= 0.58;
+                    0.42
+                };
+                if self.beat_phase > 0.5 {
+                    self.beat_phase += (1.0 - self.beat_phase) * pull;
+                } else {
+                    self.beat_phase *= 1.0 - pull;
                 }
             }
         }
@@ -1586,9 +1606,15 @@ impl MusicAi {
             + 0.20 * flux_drive)
             .clamp(0.0, 1.0);
 
+        let total_vs_peak = ((self.total_db_fast - (self.track_peak_db - 6.0)) / 6.0).clamp(0.0, 1.0);
+        let abs_loud = ((total_db + 44.0) / 36.0).clamp(0.0, 1.0);
+        let loud_factor = if mem_ready {
+            0.60 * total_vs_peak + 0.40 * abs_loud
+        } else {
+            abs_loud
+        };
         let energy_target = if music_active {
-            (0.46 * rhythm_score + 0.30 * bass_presence + 0.24 * ((total_db + 42.0) / 34.0).clamp(0.0, 1.0))
-                .clamp(0.0, 1.0)
+            (0.46 * rhythm_score + 0.30 * bass_presence + 0.24 * loud_factor).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1628,8 +1654,20 @@ impl MusicAi {
         }
 
         let was_loud_recently = self.loud_recent_timer > 0.0;
-        if (self.buildup_charge > 0.25 || was_loud_recently)
-            && self.total_db_fast < self.total_db_2s - 6.0
+        if self.silence_timer >= 0.70 {
+            self.pre_drop_arm = 0.0;
+            self.pre_drop_hold = 0.0;
+        } else if (self.buildup_charge > 0.25
+            && self.total_db_fast < self.total_db_2s - 5.2
+            && self.silence_timer < 0.70)
+            || (was_loud_recently
+                && self.total_db_fast < self.total_db_2s - 6.0
+                && self.silence_timer < 0.50
+                && self.total_db_fast > -56.0)
+            || (self.buildup_charge >= 0.72
+                && bass_retracted
+                && (snare_recent_rate >= 2.8 || self.hihat_roll > 0.55)
+                && music_active)
         {
             self.pre_drop_arm = 1.0;
             self.pre_drop_hold = 1.6;
@@ -1642,13 +1680,14 @@ impl MusicAi {
         }
 
         let low_vs_peak = ((self.low_db_fast - (self.track_peak_low_db - 9.0)) / 9.0).clamp(0.0, 1.0);
-        let total_vs_peak = ((self.total_db_fast - (self.track_peak_db - 6.0)) / 6.0).clamp(0.0, 1.0);
         let low_floor_gate = ((self.low_ratio_smooth - 0.08) / 0.14).clamp(0.0, 1.0);
         let chorus_contrast = track_spread > 4.0 && total_vs_med > 1.8;
         let loud_banger = rhythm_score >= 0.62
             && onset_rate >= 3.2
             && self.low_ratio_smooth >= 0.16
-            && self.total_db_fast > -18.0;
+            && self.total_db_fast > -34.0
+            && total_vs_peak > 0.68
+            && (self.perc_ratio_smooth > 0.32 || self.sub_ratio_smooth > 0.14);
         let effective_bass = if mem_ready && (chorus_contrast || loud_banger) {
             bass_presence.max(low_vs_peak * 0.88 * low_floor_gate)
         } else {
@@ -1925,6 +1964,24 @@ impl MusicAi {
             let tail_peak = tail.iter().copied().fold(0.0f32, f32::max);
             let conf = ((tail_peak - tail_mean) / tail_mean.max(0.25)).clamp(0.0, 1.0);
             self.btrack_confidence += (conf - self.btrack_confidence) * 0.35;
+        }
+        if win > 0 && self.btrack_confidence > 0.30 && self.pulse_clarity > 0.25 {
+            let p_start = win.saturating_sub(period);
+            let recent = &self.cum_score[p_start..win];
+            let mut peak_off = 0usize;
+            let mut peak_val = f32::NEG_INFINITY;
+            for (off, &sc) in recent.iter().enumerate() {
+                if sc > peak_val {
+                    peak_val = sc;
+                    peak_off = off;
+                }
+            }
+            let peak_idx = p_start + peak_off;
+            let age = (win - 1).saturating_sub(peak_idx);
+            let dp_phase = (age as f32 / period as f32).rem_euclid(1.0);
+            let err = (dp_phase - self.beat_phase + 0.5).rem_euclid(1.0) - 0.5;
+            self.beat_phase =
+                (self.beat_phase + err * (0.28 * self.btrack_confidence)).rem_euclid(1.0);
         }
     }
 
@@ -2499,5 +2556,90 @@ mod tests {
         let f80 = feed_signal(&mut ai80, &phonk, sr).last().copied().unwrap();
         let lead = (f80.beat_phase - f0.beat_phase).rem_euclid(1.0);
         assert!(lead > 0.08 && lead < 0.28, "expected ~0.16 beat lead from 80ms comp, got {lead}");
+    }
+
+    #[test]
+    fn attenuated_minus12db_phonk_loop_still_triggers_drop() {
+        let sr = 48_000u32;
+        let mut ai = MusicAi::new();
+        let phonk: Vec<f32> = render_phonk_loop(sr, 7.0, 132.0)
+            .into_iter()
+            .map(|s| s * 0.25)
+            .collect();
+        let frames = feed_signal(&mut ai, &phonk, sr);
+        let max_drop = frames
+            .iter()
+            .map(|f| f.drop_intensity)
+            .fold(0.0f32, f32::max);
+        let reached_drop = frames.iter().any(|f| f.mood == MusicMood::Drop);
+        assert!(
+            max_drop >= 0.52,
+            "expected -12dB phonk drop_intensity >= 0.52, got {max_drop}"
+        );
+        assert!(reached_drop, "expected -12dB phonk loop to reach MusicMood::Drop");
+    }
+
+    #[test]
+    fn btrack_dp_locks_phase_on_regular_pulse() {
+        let sr = 48_000u32;
+        let mut ai = MusicAi::new();
+        let beat_sec = 60.0 / 128.0;
+        let n = (sr as f32 * 8.0) as usize;
+        let mut seed = 0x1357_2468u32;
+        let pulse: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let beat_pos = t / beat_sec;
+                let bt = (beat_pos - beat_pos.floor()) * beat_sec;
+                let env = (-bt * 24.0).exp();
+                let mid = (TAU * 920.0 * t).sin() * 0.45
+                    + (TAU * 1_640.0 * t).sin() * 0.35
+                    + (TAU * 2_280.0 * t).sin() * 0.22
+                    + lcg_noise(&mut seed) * 0.28;
+                (mid * env).clamp(-1.0, 1.0)
+            })
+            .collect();
+        let frames = feed_signal(&mut ai, &pulse, sr);
+        let beat_ticks = frames.iter().filter(|f| f.beat_tick).count();
+        assert!(
+            ai.btrack_confidence > 0.25,
+            "expected btrack_confidence > 0.25, got {}",
+            ai.btrack_confidence
+        );
+        assert!(
+            beat_ticks >= 4,
+            "expected >= 4 beat_ticks on mid-band pulse, got {beat_ticks}"
+        );
+    }
+
+    #[test]
+    fn sudden_pause_mid_drop_clears_predrop_and_sets_silent() {
+        let sr = 48_000u32;
+        let mut ai = MusicAi::new();
+        let phonk = render_phonk_loop(sr, 4.5, 134.0);
+        let _ = feed_signal(&mut ai, &phonk, sr);
+
+        let dt = MIR_HOP_SIZE as f32 / sr as f32;
+        let mut last = MusicTelemetry::default();
+        for _ in 0..40 {
+            last = ai.step_frame(dt, false, false, false);
+        }
+        assert!(last.is_silent, "expected is_silent when audio stops");
+        assert!(
+            !last.pre_drop_armed,
+            "expected pre_drop_armed cleared on sudden pause"
+        );
+
+        let silence = vec![0.0f32; sr as usize];
+        let mut last_sil = MusicTelemetry::default();
+        for chunk in silence.chunks(MIR_HOP_SIZE) {
+            ai.push_samples(chunk, sr);
+            last_sil = ai.step_frame(dt, true, false, false);
+        }
+        assert!(last_sil.is_silent, "expected is_silent on digital silence");
+        assert!(
+            !last_sil.pre_drop_armed,
+            "expected pre_drop_armed cleared on paused silence"
+        );
     }
 }
