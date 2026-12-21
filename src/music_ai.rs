@@ -1087,10 +1087,13 @@ impl MusicAi {
         let bass_retracted = self.sub_ratio_smooth < 0.13
             || (mem_ready && sub_vs_med < -2.5)
             || low_vs_recent < -2.8;
-        let tension_rising = self.high_ratio_smooth > 0.16
-            || self.centroid_slope > 0.08
-            || self.hihat_roll > 0.35
-            || snare_recent_rate >= 2.2;
+        let tension_rising = (self.centroid_slope > 0.09
+            && self.total_db_fast > self.total_db_2s - 1.0)
+            || (snare_recent_rate >= 2.4 && self.total_db_fast >= self.total_db_2s - 1.5)
+            || (self.hihat_roll > 0.45 && self.total_db_fast > self.total_db_2s + 0.8)
+            || (self.high_ratio_smooth > 0.24
+                && self.total_db_fast > self.total_db_2s + 1.5
+                && self.odf_smooth > 0.45);
 
         if bass_retracted && tension_rising && self.total_db_fast > -44.0 {
             self.buildup_charge = (self.buildup_charge + hop_dt * 0.45).min(1.0);
@@ -1120,7 +1123,12 @@ impl MusicAi {
         let low_vs_peak = ((self.low_db_fast - (self.track_peak_low_db - 9.0)) / 9.0).clamp(0.0, 1.0);
         let total_vs_peak = ((self.total_db_fast - (self.track_peak_db - 6.0)) / 6.0).clamp(0.0, 1.0);
         let low_floor_gate = ((self.low_ratio_smooth - 0.08) / 0.14).clamp(0.0, 1.0);
-        let effective_bass = if mem_ready {
+        let chorus_contrast = track_spread > 4.0 && total_vs_med > 1.8;
+        let loud_banger = rhythm_score >= 0.62
+            && onset_rate >= 3.2
+            && self.low_ratio_smooth >= 0.16
+            && self.total_db_fast > -18.0;
+        let effective_bass = if mem_ready && (chorus_contrast || loud_banger) {
             bass_presence.max(low_vs_peak * 0.88 * low_floor_gate)
         } else {
             bass_presence
@@ -1164,6 +1172,7 @@ impl MusicAi {
             && low_vs_peak > 0.55
             && self.low_ratio_smooth > 0.12
             && (onset_rate >= 1.2 || self.odf_smooth >= 0.25)
+            && (chorus_contrast || loud_banger)
         {
             (total_vs_peak * (0.30 + 0.70 * rhythm_score) * 1.12).clamp(0.0, 1.0)
         } else {
@@ -1249,7 +1258,17 @@ impl MusicAi {
         let in_drop = if prev_mood == MusicMood::Drop && self.breakdown_timer < 0.26 {
             self.drop_intensity >= 0.38
         } else {
-            self.drop_intensity >= 0.50
+            self.drop_intensity >= 0.52
+        };
+        let in_buildup = if prev_mood == MusicMood::Buildup {
+            self.buildup_charge >= 0.25 || self.pre_drop_arm > 0.28
+        } else {
+            self.buildup_charge >= 0.42 || self.pre_drop_arm > 0.40
+        };
+        let in_groove = if prev_mood == MusicMood::Groove {
+            rhythm_score >= 0.24 || self.energy >= 0.30
+        } else {
+            rhythm_score >= 0.36 || self.energy >= 0.42
         };
         if in_drop {
             self.mood = MusicMood::Drop;
@@ -1258,9 +1277,9 @@ impl MusicAi {
                 self.drop_peak_low_db = self.low_db_fast;
                 self.bar_beat = 0;
             }
-        } else if self.buildup_charge >= 0.35 || self.pre_drop_arm > 0.35 {
+        } else if in_buildup {
             self.mood = MusicMood::Buildup;
-        } else if rhythm_score >= 0.34 || self.energy >= 0.38 {
+        } else if in_groove {
             self.mood = MusicMood::Groove;
         } else {
             self.mood = MusicMood::Calm;
@@ -1789,5 +1808,61 @@ mod tests {
             phrase_changes >= 1,
             "expected >= 1 phrase_change, got {phrase_changes}"
         );
+    }
+
+    #[test]
+    fn bright_acoustic_verse_and_quiet_intro_beat_do_not_false_trigger() {
+        let sr = 48_000u32;
+        let mut ai = MusicAi::new();
+
+        // Part 1: 3.0s steady bright mid/high acoustic chord (no bass, constant gain)
+        let n_verse = (sr as f32 * 3.0) as usize;
+        let verse: Vec<f32> = (0..n_verse)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.10 * (TAU * 440.0 * t).sin()
+                    + 0.08 * (TAU * 1320.0 * t).sin()
+                    + 0.08 * (TAU * 4800.0 * t).sin()
+            })
+            .collect();
+        let verse_frames = feed_signal(&mut ai, &verse, sr);
+        let max_buildup = verse_frames
+            .iter()
+            .skip(20)
+            .map(|f| f.buildup_charge)
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_buildup < 0.30,
+            "steady bright verse false-triggered buildup: {max_buildup}"
+        );
+        assert!(verse_frames.iter().skip(20).all(|f| f.mood != MusicMood::Drop));
+
+        // Part 2: 4.0s quiet soft 115 BPM intro groove (~-24 dB, modest low end)
+        ai.reset_track();
+        let mut seed = 0xABCD_1234u32;
+        let beat_sec = 60.0 / 115.0;
+        let n_intro = (sr as f32 * 4.0) as usize;
+        let intro: Vec<f32> = (0..n_intro)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let beat_pos = t / beat_sec;
+                let bt = (beat_pos - beat_pos.floor()) * beat_sec;
+                let soft_kick = (TAU * 95.0 * t).sin() * 0.06 * (-bt * 10.0).exp();
+                let soft_chords = (TAU * 300.0 * t).sin() * 0.06 + (TAU * 600.0 * t).sin() * 0.04;
+                let soft_hat = lcg_noise(&mut seed) * 0.02 * (-bt * 30.0).exp();
+                soft_kick + soft_chords + soft_hat
+            })
+            .collect();
+        let intro_frames = feed_signal(&mut ai, &intro, sr);
+        let max_intro_drop = intro_frames
+            .iter()
+            .skip(25)
+            .map(|f| f.drop_intensity)
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_intro_drop < 0.48,
+            "quiet intro groove false-triggered drop: {max_intro_drop}"
+        );
+        assert!(intro_frames.iter().skip(25).all(|f| f.mood != MusicMood::Drop));
     }
 }

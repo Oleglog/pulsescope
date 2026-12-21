@@ -163,7 +163,7 @@ pub fn blend_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8,
 }
 
 #[inline]
-pub fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
+fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
     if x < 0 || y < 0 || alpha <= 0.002 {
         return;
     }
