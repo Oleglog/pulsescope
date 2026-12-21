@@ -918,7 +918,8 @@ impl MusicAi {
             };
         }
 
-        let music_active = self.total_db_fast > -50.0;
+        let music_active = self.total_db_fast > -50.0
+            || (self.hop_count > 0 && self.silence_timer < 0.45 && self.total_db_2s > -48.0);
         let is_silent = !music_active;
         if is_silent && (!smtc_playing || self.silence_timer >= 0.60) {
             self.pre_drop_arm = 0.0;
@@ -1422,9 +1423,10 @@ impl MusicAi {
         }
 
         // Raw PLL beat phase advance & 4-beat downbeat slot scoring.
+        let grid_active = music_active || (self.silence_timer < 0.45 && self.total_db_2s > -48.0);
         let prev_raw_phase = self.beat_phase;
         self.beat_phase = (self.beat_phase + hop_dt * (self.bpm / 60.0)).rem_euclid(1.0);
-        if music_active && self.beat_phase < prev_raw_phase {
+        if grid_active && self.beat_phase < prev_raw_phase {
             for s in &mut self.downbeat_scores {
                 *s *= 0.92;
             }
@@ -1450,8 +1452,8 @@ impl MusicAi {
         let lead_beats = (self.config.latency_comp_ms.clamp(0.0, 120.0) / 1000.0) * (self.bpm / 60.0);
         let prev_pred = self.pred_beat_phase;
         self.pred_beat_phase = (self.beat_phase + lead_beats).rem_euclid(1.0);
-        if music_active && self.pred_beat_phase < prev_pred {
-            if self.pulse_clarity >= 0.28 {
+        if grid_active && self.pred_beat_phase < prev_pred {
+            if self.pulse_clarity >= 0.28 || self.btrack_confidence >= 0.35 {
                 self.pending_beat_tick = true;
             }
             if self.bar_beat == self.downbeat_slot {

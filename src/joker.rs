@@ -842,7 +842,7 @@ impl JokerState {
         self.x = self.x.clamp(0.0, 1.0);
         self.y = self.y.clamp(0.0, 1.0);
         if is_idle_signal && self.idle_sadness > 0.05 {
-            self.y += (0.84 - self.y) * (1.0 - (-1.4 * dt).exp()) * self.idle_sadness;
+            self.y += (0.84 - self.y) * (1.0 - (-1.9 * dt).exp()) * self.idle_sadness;
             self.y = self.y.clamp(0.0, 1.0);
         }
 
