@@ -359,6 +359,8 @@ impl TabLayout {
             alpha_card,
             slider_rect,
             tog_joker,
+            joker_pack_btn,
+            joker_reload_btn,
             grad_preview,
             swatches,
             sv_rect,
