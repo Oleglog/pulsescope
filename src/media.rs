@@ -27,6 +27,7 @@ pub struct MediaInfo {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub timeline_ts_ms: u64,
+    pub process_id: Option<u32>,
 }
 
 const FILETIME_EPOCH_OFFSET_100NS: i64 = 116_444_736_000_000_000;
@@ -130,6 +131,7 @@ impl Default for MediaInfo {
             position_ms: 0,
             duration_ms: 0,
             timeline_ts_ms: 0,
+            process_id: None,
         }
     }
 }
@@ -236,13 +238,19 @@ pub fn friendly_app_name(aumid: &str) -> String {
     }
 }
 
+struct WindowScan {
+    visible_ranks: Vec<String>,
+    app_pids: HashMap<String, u32>,
+}
+
 unsafe extern "system" fn enum_visible_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+    if IsWindowVisible(hwnd) == 0 {
         return 1;
     }
     if GetWindowTextLengthW(hwnd) <= 0 {
         return 1;
     }
+    let minimized = IsIconic(hwnd) != 0;
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     if pid == 0 {
@@ -261,25 +269,30 @@ unsafe extern "system" fn enum_visible_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
         let app = friendly_app_name(&exe_path);
         if !app.is_empty() && !app.eq_ignore_ascii_case("pulsescope") {
-            let out = &mut *(lparam as *mut Vec<String>);
-            if !out.iter().any(|n| n.eq_ignore_ascii_case(&app)) {
-                out.push(app);
+            let scan = &mut *(lparam as *mut WindowScan);
+            let key = app.to_lowercase();
+            scan.app_pids.entry(key).or_insert(pid);
+            if !minimized && !scan.visible_ranks.iter().any(|n| n.eq_ignore_ascii_case(&app)) {
+                scan.visible_ranks.push(app);
             }
         }
     }
     1
 }
 
-/// Returns friendly app names of visible (non-minimized) top-level windows in Z-order (frontmost first).
-fn collect_visible_app_ranks() -> Vec<String> {
-    let mut apps: Vec<String> = Vec::new();
+/// Returns friendly app names of visible top-level windows in Z-order plus app_name->PID map.
+fn collect_window_app_info() -> WindowScan {
+    let mut scan = WindowScan {
+        visible_ranks: Vec::new(),
+        app_pids: HashMap::new(),
+    };
     unsafe {
         let _ = EnumWindows(
             Some(enum_visible_cb),
-            (&mut apps as *mut Vec<String> as *mut c_void) as LPARAM,
+            (&mut scan as *mut WindowScan as *mut c_void) as LPARAM,
         );
     }
-    apps
+    scan
 }
 
 pub fn select_best_session(
@@ -392,6 +405,7 @@ impl MediaMonitor {
 fn read_session(
     session: &GlobalSystemMediaTransportControlsSession,
     visible_ranks: &[String],
+    app_pids: &HashMap<String, u32>,
     anchors: &mut HashMap<String, TimelineAnchor>,
 ) -> MediaInfo {
     let aumid = session
@@ -456,6 +470,7 @@ fn read_session(
         monotonic_ms(),
         now_filetime_100ns(),
     );
+    let process_id = app_pids.get(&anchor_key).copied();
     anchors.insert(anchor_key, next_anchor);
 
     MediaInfo {
@@ -468,11 +483,12 @@ fn read_session(
         position_ms,
         duration_ms,
         timeline_ts_ms,
+        process_id,
     }
 }
 
 fn poll_once(anchors: &mut HashMap<String, TimelineAnchor>) -> Option<RawPoll> {
-    let visible_ranks = collect_visible_app_ranks();
+    let scan = collect_window_app_info();
 
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .ok()?
@@ -488,7 +504,7 @@ fn poll_once(anchors: &mut HashMap<String, TimelineAnchor>) -> Option<RawPoll> {
     let mut sessions = Vec::new();
     if let Ok(list) = manager.GetSessions() {
         for session in list {
-            let info = read_session(&session, &visible_ranks, anchors);
+            let info = read_session(&session, &scan.visible_ranks, &scan.app_pids, anchors);
             if !info.app_name.is_empty() || !info.title.is_empty() {
                 sessions.push(info);
             }
@@ -497,7 +513,7 @@ fn poll_once(anchors: &mut HashMap<String, TimelineAnchor>) -> Option<RawPoll> {
 
     if sessions.is_empty() {
         if let Ok(session) = manager.GetCurrentSession() {
-            let info = read_session(&session, &visible_ranks, anchors);
+            let info = read_session(&session, &scan.visible_ranks, &scan.app_pids, anchors);
             if !info.app_name.is_empty() || !info.title.is_empty() {
                 sessions.push(info);
             }

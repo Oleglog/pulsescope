@@ -79,7 +79,75 @@ pub enum SttProvider {
     Gemini,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MusicAiConfig {
+    pub latency_comp_ms: f32,
+    pub music_speech_gate: f32,
+    pub drop_enter_threshold: f32,
+    pub drop_exit_threshold: f32,
+    pub buildup_enter_threshold: f32,
+    pub buildup_exit_threshold: f32,
+    pub groove_enter_threshold: f32,
+    pub groove_exit_threshold: f32,
+    pub weight_sub: f32,
+    pub weight_kick: f32,
+    pub weight_mid: f32,
+    pub weight_high: f32,
+    pub process_loopback: bool,
+}
+
+impl Default for MusicAiConfig {
+    fn default() -> Self {
+        Self {
+            latency_comp_ms: 35.0,
+            music_speech_gate: 0.36,
+            drop_enter_threshold: 0.52,
+            drop_exit_threshold: 0.38,
+            buildup_enter_threshold: 0.42,
+            buildup_exit_threshold: 0.25,
+            groove_enter_threshold: 0.36,
+            groove_exit_threshold: 0.24,
+            weight_sub: 1.35,
+            weight_kick: 1.25,
+            weight_mid: 1.00,
+            weight_high: 0.85,
+            process_loopback: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JokerSwitchConfig {
+    pub idle_enter_sec: f32,
+    pub idle_exit_confidence: f32,
+    pub switch_cooldown_sec: f32,
+    pub min_hold_sec: f32,
+    pub buildup_hold_enter_sec: f32,
+    pub drop_energy_threshold: f32,
+    pub drop_release_threshold: f32,
+    pub crossfade_sec: f32,
+    pub bar_cycle_bars: u32,
+}
+
+impl Default for JokerSwitchConfig {
+    fn default() -> Self {
+        Self {
+            idle_enter_sec: 1.2,
+            idle_exit_confidence: 0.48,
+            switch_cooldown_sec: 1.6,
+            min_hold_sec: 2.0,
+            buildup_hold_enter_sec: 0.35,
+            drop_energy_threshold: 0.54,
+            drop_release_threshold: 0.36,
+            crossfade_sec: 0.16,
+            bar_cycle_bars: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub mode: VizMode,
@@ -113,6 +181,10 @@ pub struct AppSettings {
     pub joker_mode: bool,
     #[serde(default)]
     pub lyrics_offset_ms: i32,
+    #[serde(default)]
+    pub music_ai: MusicAiConfig,
+    #[serde(default)]
+    pub joker_switch: JokerSwitchConfig,
 }
 
 fn default_opacity_pct() -> u8 {
@@ -142,6 +214,8 @@ impl Default for AppSettings {
             mini_mode: false,
             joker_mode: false,
             lyrics_offset_ms: 0,
+            music_ai: MusicAiConfig::default(),
+            joker_switch: JokerSwitchConfig::default(),
         }
     }
 }
@@ -163,6 +237,12 @@ impl AppSettings {
         let mut s: Self = serde_json::from_str(&data).unwrap_or_default();
         s.opacity_pct = s.opacity_pct.clamp(35, 100);
         s.lyrics_offset_ms = s.lyrics_offset_ms.clamp(-3000, 3000);
+        s.music_ai.latency_comp_ms = s.music_ai.latency_comp_ms.clamp(0.0, 120.0);
+        s.music_ai.music_speech_gate = s.music_ai.music_speech_gate.clamp(0.05, 0.90);
+        s.joker_switch.crossfade_sec = s.joker_switch.crossfade_sec.clamp(0.03, 1.0);
+        s.joker_switch.idle_enter_sec = s.joker_switch.idle_enter_sec.clamp(0.2, 10.0);
+        s.joker_switch.switch_cooldown_sec = s.joker_switch.switch_cooldown_sec.clamp(0.2, 15.0);
+        s.joker_switch.min_hold_sec = s.joker_switch.min_hold_sec.clamp(0.2, 15.0);
         s
     }
 
@@ -434,6 +514,8 @@ mod tests {
             mini_mode: true,
             joker_mode: true,
             lyrics_offset_ms: -200,
+            music_ai: MusicAiConfig::default(),
+            joker_switch: JokerSwitchConfig::default(),
         };
         s.save_to_path(&path).unwrap();
         let loaded = AppSettings::load_from_path(&path);

@@ -1,3 +1,4 @@
+use crate::theme::MusicAiConfig;
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
@@ -8,10 +9,14 @@ pub const MIR_HOP_SIZE: usize = 512;
 const LOG_BINS: usize = 72;
 const MIN_FREQ: f32 = 28.0;
 const MAX_FREQ: f32 = 16_000.0;
-const ODF_RING_LEN: usize = 384;
+const ODF_RING_LEN: usize = 512;
 const STAT_WIN: usize = 32;
 const MEM_CAP: usize = 300;
 const MEM_STRIDE: usize = 18;
+const LUFS_LONG_HOPS: usize = 281;
+const LUFS_MOM_HOPS: usize = 38;
+const HPSS_T: usize = 9;
+const NOVELTY_CAP: usize = 40;
 const MAX_PENDING_SAMPLES: usize = 24_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,6 +31,7 @@ pub enum MusicMood {
 #[derive(Debug, Clone, Copy)]
 pub struct MusicTelemetry {
     pub mood: MusicMood,
+    pub music_confidence: f32,
     pub drop_intensity: f32,
     pub drop_erupted: bool,
     pub buildup_charge: f32,
@@ -33,10 +39,13 @@ pub struct MusicTelemetry {
     pub energy: f32,
     pub bpm: f32,
     pub beat_phase: f32,
+    pub bar_phase: f32,
+    pub bar_count: u32,
     pub pulse_clarity: f32,
     pub beat_tick: bool,
     pub is_downbeat: bool,
     pub phrase_change: bool,
+    pub structure_novelty: f32,
     pub brightness: f32,
     pub sub_sustain: f32,
     pub kick_hit: bool,
@@ -56,6 +65,7 @@ impl Default for MusicTelemetry {
     fn default() -> Self {
         Self {
             mood: MusicMood::Calm,
+            music_confidence: 0.0,
             drop_intensity: 0.0,
             drop_erupted: false,
             buildup_charge: 0.0,
@@ -63,10 +73,13 @@ impl Default for MusicTelemetry {
             energy: 0.0,
             bpm: 120.0,
             beat_phase: 0.0,
+            bar_phase: 0.0,
+            bar_count: 0,
             pulse_clarity: 0.0,
             beat_tick: false,
             is_downbeat: false,
             phrase_change: false,
+            structure_novelty: 0.0,
             brightness: 0.35,
             sub_sustain: 0.0,
             kick_hit: false,
@@ -80,6 +93,105 @@ impl Default for MusicTelemetry {
             melody_note_onset: 0.0,
             melody_delta: 0.0,
             chord_change: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// ITU-R BS.1770-4 K-weighting two-stage biquad filter for perceptual LUFS loudness.
+#[derive(Clone, Copy)]
+struct KWeightFilter {
+    sample_rate: u32,
+    stage1: Biquad,
+    stage2: Biquad,
+}
+
+impl KWeightFilter {
+    fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f64;
+        // Stage 1: high-shelf pre-filter (+4 dB @ 1681.974 Hz, Q = 0.707175)
+        let db = 3.999_843_9_f64;
+        let f0_1 = 1681.974_5_f64;
+        let q1 = 0.707_175_2_f64;
+        let k1 = (std::f64::consts::PI * f0_1 / sr).tan();
+        let vh = 10.0_f64.powf(db / 20.0);
+        let vb = vh.powf(0.499_666_77);
+        let a0_1 = 1.0 + k1 / q1 + k1 * k1;
+        let stage1 = Biquad {
+            b0: (vh + vb * k1 / q1 + k1 * k1) / a0_1,
+            b1: 2.0 * (k1 * k1 - vh) / a0_1,
+            b2: (vh - vb * k1 / q1 + k1 * k1) / a0_1,
+            a1: 2.0 * (k1 * k1 - 1.0) / a0_1,
+            a2: (1.0 - k1 / q1 + k1 * k1) / a0_1,
+            z1: 0.0,
+            z2: 0.0,
+        };
+
+        // Stage 2: RLB high-pass (38.135 Hz, Q = 0.500327)
+        let f0_2 = 38.135_471_f64;
+        let q2 = 0.500_327_f64;
+        let k2 = (std::f64::consts::PI * f0_2 / sr).tan();
+        let a0_2 = 1.0 + k2 / q2 + k2 * k2;
+        let stage2 = Biquad {
+            b0: 1.0 / a0_2,
+            b1: -2.0 / a0_2,
+            b2: 1.0 / a0_2,
+            a1: 2.0 * (k2 * k2 - 1.0) / a0_2,
+            a2: (1.0 - k2 / q2 + k2 * k2) / a0_2,
+            z1: 0.0,
+            z2: 0.0,
+        };
+
+        Self {
+            sample_rate,
+            stage1,
+            stage2,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stage1.reset();
+        self.stage2.reset();
+    }
+
+    fn process_energy(&mut self, samples: impl Iterator<Item = f32>) -> f32 {
+        let mut acc = 0.0f64;
+        let mut n = 0usize;
+        for s in samples {
+            let y1 = self.stage1.process(s as f64);
+            let y2 = self.stage2.process(y1);
+            acc += y2 * y2;
+            n += 1;
+        }
+        if n == 0 {
+            0.0
+        } else {
+            (acc / n as f64) as f32
         }
     }
 }
@@ -315,22 +427,51 @@ impl SongMemory {
     }
 }
 
+#[inline]
+fn median_in_place(vals: &mut [f32]) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_unstable_by(f32::total_cmp);
+    vals[vals.len() / 2]
+}
+
 pub struct MusicAi {
+    config: MusicAiConfig,
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
     fft_scratch: Vec<Complex<f32>>,
     mag_buf: Vec<f32>,
+    prev_mag_1: Vec<f32>,
+    prev_phase_1: Vec<f32>,
+    prev_phase_2: Vec<f32>,
     filterbank: LogFilterbank,
+    k_filter: KWeightFilter,
     pending: VecDeque<f32>,
     sample_rate: u32,
     hop_count: usize,
     time_sec: f32,
 
-    // SuperFlux state
+    // Perceptual LUFS rings
+    lufs_ring: [f32; LUFS_LONG_HOPS],
+    lufs_head: usize,
+    lufs_count: usize,
+
+    // SuperFlux + HPSS state
     prev_log_1: [f32; LOG_BINS],
     prev_log_2: [f32; LOG_BINS],
     has_prev_log: bool,
+    log_hist: [[f32; LOG_BINS]; HPSS_T],
+    log_hist_head: usize,
+    log_hist_count: usize,
+    perc_ratio_smooth: f32,
+    vocal_env_fast: f32,
+    vocal_env_slow: f32,
+    vocal_mod_index: f32,
+    chroma_conc_smooth: f32,
+    music_confidence: f32,
+
     kick_stats: StatRing,
     snare_stats: StatRing,
     high_stats: StatRing,
@@ -357,6 +498,13 @@ pub struct MusicAi {
     track_peak_low_db: f32,
     memory: SongMemory,
 
+    // Online Foote structural novelty
+    novelty_ring: [[f32; 6]; NOVELTY_CAP],
+    novelty_head: usize,
+    novelty_count: usize,
+    novelty_accum: usize,
+    structure_novelty: f32,
+
     // Harmonic / melodic tracking
     chroma_fast: [f32; 12],
     chroma_slow: [f32; 12],
@@ -367,14 +515,21 @@ pub struct MusicAi {
     chord_change: f32,
     melody_cd: f32,
 
-    // Beat / autocorrelation state
+    // BTrack-style DP + autocorrelation state
     odf_ring: [f32; ODF_RING_LEN],
+    cum_score: [f32; ODF_RING_LEN],
     odf_head: usize,
     odf_count: usize,
     bpm: f32,
     beat_phase: f32,
+    pred_beat_phase: f32,
     pulse_clarity: f32,
+    btrack_confidence: f32,
     bar_beat: u8,
+    downbeat_slot: u8,
+    downbeat_scores: [f32; 4],
+    last_kick_str: f32,
+    recent_crash: f32,
     bar_count: u32,
     phrase_cd: f32,
     silence_timer: f32,
@@ -426,6 +581,10 @@ pub struct MusicAi {
 
 impl MusicAi {
     pub fn new() -> Self {
+        Self::with_config(MusicAiConfig::default())
+    }
+
+    pub fn with_config(config: MusicAiConfig) -> Self {
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(MIR_FFT_SIZE);
         let scratch_len = fft.get_inplace_scratch_len();
@@ -435,19 +594,36 @@ impl MusicAi {
         let sample_rate = 48_000;
 
         Self {
+            config,
             fft,
             window,
             fft_buf: vec![Complex::new(0.0, 0.0); MIR_FFT_SIZE],
             fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             mag_buf: vec![0.0; MIR_FFT_SIZE / 2],
+            prev_mag_1: vec![0.0; MIR_FFT_SIZE / 2],
+            prev_phase_1: vec![0.0; MIR_FFT_SIZE / 2],
+            prev_phase_2: vec![0.0; MIR_FFT_SIZE / 2],
             filterbank: LogFilterbank::build(sample_rate),
+            k_filter: KWeightFilter::new(sample_rate),
             pending: VecDeque::with_capacity(MAX_PENDING_SAMPLES),
             sample_rate,
             hop_count: 0,
             time_sec: 0.0,
+            lufs_ring: [0.0; LUFS_LONG_HOPS],
+            lufs_head: 0,
+            lufs_count: 0,
             prev_log_1: [0.0; LOG_BINS],
             prev_log_2: [0.0; LOG_BINS],
             has_prev_log: false,
+            log_hist: [[0.0; LOG_BINS]; HPSS_T],
+            log_hist_head: 0,
+            log_hist_count: 0,
+            perc_ratio_smooth: 0.45,
+            vocal_env_fast: 0.0,
+            vocal_env_slow: 0.0,
+            vocal_mod_index: 0.0,
+            chroma_conc_smooth: 0.5,
+            music_confidence: 0.0,
             kick_stats: StatRing::new(),
             snare_stats: StatRing::new(),
             high_stats: StatRing::new(),
@@ -471,6 +647,11 @@ impl MusicAi {
             track_peak_db: -60.0,
             track_peak_low_db: -60.0,
             memory: SongMemory::new(),
+            novelty_ring: [[0.0; 6]; NOVELTY_CAP],
+            novelty_head: 0,
+            novelty_count: 0,
+            novelty_accum: 0,
+            structure_novelty: 0.0,
             chroma_fast: [0.0; 12],
             chroma_slow: [0.0; 12],
             chroma_ready: false,
@@ -480,12 +661,19 @@ impl MusicAi {
             chord_change: 0.0,
             melody_cd: 0.0,
             odf_ring: [0.0; ODF_RING_LEN],
+            cum_score: [0.0; ODF_RING_LEN],
             odf_head: 0,
             odf_count: 0,
             bpm: 120.0,
             beat_phase: 0.0,
+            pred_beat_phase: 0.0,
             pulse_clarity: 0.0,
+            btrack_confidence: 0.0,
             bar_beat: 0,
+            downbeat_slot: 0,
+            downbeat_scores: [0.0; 4],
+            last_kick_str: 0.0,
+            recent_crash: 0.0,
             bar_count: 0,
             phrase_cd: 0.0,
             silence_timer: 0.0,
@@ -530,13 +718,34 @@ impl MusicAi {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_config(&mut self, config: MusicAiConfig) {
+        self.config = config;
+    }
+
     pub fn reset_track(&mut self) {
         self.pending.clear();
         self.hop_count = 0;
         self.time_sec = 0.0;
+        self.k_filter.reset();
+        self.lufs_ring = [0.0; LUFS_LONG_HOPS];
+        self.lufs_head = 0;
+        self.lufs_count = 0;
+        self.prev_mag_1.fill(0.0);
+        self.prev_phase_1.fill(0.0);
+        self.prev_phase_2.fill(0.0);
         self.prev_log_1 = [0.0; LOG_BINS];
         self.prev_log_2 = [0.0; LOG_BINS];
         self.has_prev_log = false;
+        self.log_hist = [[0.0; LOG_BINS]; HPSS_T];
+        self.log_hist_head = 0;
+        self.log_hist_count = 0;
+        self.perc_ratio_smooth = 0.45;
+        self.vocal_env_fast = 0.0;
+        self.vocal_env_slow = 0.0;
+        self.vocal_mod_index = 0.0;
+        self.chroma_conc_smooth = 0.5;
+        self.music_confidence = 0.0;
         self.kick_stats.clear();
         self.snare_stats.clear();
         self.high_stats.clear();
@@ -560,6 +769,10 @@ impl MusicAi {
         self.track_peak_db = -60.0;
         self.track_peak_low_db = -60.0;
         self.memory.clear();
+        self.novelty_head = 0;
+        self.novelty_count = 0;
+        self.novelty_accum = 0;
+        self.structure_novelty = 0.0;
         self.chroma_fast = [0.0; 12];
         self.chroma_slow = [0.0; 12];
         self.chroma_ready = false;
@@ -567,12 +780,19 @@ impl MusicAi {
         self.chord_change = 0.0;
         self.melody_cd = 0.0;
         self.odf_ring = [0.0; ODF_RING_LEN];
+        self.cum_score = [0.0; ODF_RING_LEN];
         self.odf_head = 0;
         self.odf_count = 0;
         self.bpm = 120.0;
         self.beat_phase = 0.0;
+        self.pred_beat_phase = 0.0;
         self.pulse_clarity = 0.0;
+        self.btrack_confidence = 0.0;
         self.bar_beat = 0;
+        self.downbeat_slot = 0;
+        self.downbeat_scores = [0.0; 4];
+        self.last_kick_str = 0.0;
+        self.recent_crash = 0.0;
         self.bar_count = 0;
         self.phrase_cd = 0.0;
         self.silence_timer = 0.0;
@@ -633,8 +853,9 @@ impl MusicAi {
 
     pub fn push_samples(&mut self, samples: &[f32], sample_rate: u32) {
         let sr = sample_rate.max(8_000);
-        if sr != self.filterbank.sample_rate {
+        if sr != self.filterbank.sample_rate || sr != self.k_filter.sample_rate {
             self.filterbank = LogFilterbank::build(sr);
+            self.k_filter = KWeightFilter::new(sr);
             self.sample_rate = sr;
             self.pending.clear();
         }
@@ -653,7 +874,13 @@ impl MusicAi {
         }
     }
 
-    pub fn step_frame(&mut self, dt: f32, active_audio: bool) -> MusicTelemetry {
+    pub fn step_frame(
+        &mut self,
+        dt: f32,
+        active_audio: bool,
+        smtc_playing: bool,
+        isolated_process: bool,
+    ) -> MusicTelemetry {
         let dt = dt.clamp(0.001, 0.08);
         if !active_audio {
             self.energy *= (-4.0 * dt).exp();
@@ -664,18 +891,24 @@ impl MusicAi {
             self.chord_change *= (-6.0 * dt).exp();
             self.hihat_roll *= (-6.0 * dt).exp();
             self.pulse_clarity *= (-3.0 * dt).exp();
+            self.music_confidence *= (-3.5 * dt).exp();
+            self.structure_novelty *= (-2.5 * dt).exp();
             if self.drop_intensity < 0.25 {
                 self.mood = MusicMood::Calm;
             }
             self.clear_pending();
             return MusicTelemetry {
                 mood: self.mood,
+                music_confidence: self.music_confidence,
                 drop_intensity: self.drop_intensity,
                 buildup_charge: self.buildup_charge,
                 energy: self.energy,
                 bpm: self.bpm,
-                beat_phase: self.beat_phase,
+                beat_phase: self.pred_beat_phase,
+                bar_phase: 0.0,
+                bar_count: self.bar_count,
                 pulse_clarity: self.pulse_clarity,
+                structure_novelty: self.structure_novelty,
                 brightness: self.centroid_smooth,
                 sub_sustain: self.sub_sustain,
                 hihat_roll: self.hihat_roll,
@@ -685,35 +918,91 @@ impl MusicAi {
             };
         }
 
-        let out = MusicTelemetry {
-            mood: self.mood,
-            drop_intensity: self.drop_intensity.clamp(0.0, 1.0),
-            drop_erupted: self.pending_drop_erupted,
-            buildup_charge: self.buildup_charge.clamp(0.0, 1.0),
-            pre_drop_armed: self.pre_drop_arm > 0.35,
-            energy: self.energy.clamp(0.0, 1.0),
-            bpm: self.bpm.clamp(72.0, 185.0),
-            beat_phase: self.beat_phase,
-            pulse_clarity: self.pulse_clarity.clamp(0.0, 1.0),
-            beat_tick: self.pending_beat_tick,
-            is_downbeat: self.pending_downbeat,
-            phrase_change: self.pending_phrase_change,
-            brightness: self.centroid_smooth.clamp(0.0, 1.0),
-            sub_sustain: self.sub_sustain.clamp(0.0, 1.0),
-            kick_hit: self.pending_kick,
-            kick_strength: self.pending_kick_strength.clamp(0.0, 1.0),
-            snare_hit: self.pending_snare,
-            snare_strength: self.pending_snare_strength.clamp(0.0, 1.0),
-            hihat_hit: self.pending_hihat,
-            hihat_roll: self.hihat_roll.clamp(0.0, 1.0),
-            crash_hit: self.pending_crash,
-            melody_pitch: self.melody_pitch.clamp(0.0, 1.0),
-            melody_note_onset: self.pending_melody_onset.clamp(0.0, 1.0),
-            melody_delta: self.pending_melody_delta.clamp(-1.0, 1.0),
-            chord_change: self.chord_change.clamp(0.0, 1.0),
+        let music_active = self.total_db_fast > -50.0;
+        let effective_conf = if !music_active {
+            0.0
+        } else if isolated_process && smtc_playing {
+            self.music_confidence.max(0.72)
+        } else if smtc_playing {
+            (self.music_confidence + 0.22).min(1.0)
+        } else {
+            self.music_confidence
+        };
+
+        let speech_gated = effective_conf < self.config.music_speech_gate
+            && self.buildup_charge < 0.25
+            && self.drop_intensity < 0.25;
+
+        let bar_slot = (self.bar_beat + 4 - self.downbeat_slot) % 4;
+        let bar_phase = (bar_slot as f32 + self.pred_beat_phase) * 0.25;
+
+        let out = if speech_gated {
+            MusicTelemetry {
+                mood: MusicMood::Calm,
+                music_confidence: effective_conf.clamp(0.0, 1.0),
+                drop_intensity: self.drop_intensity.clamp(0.0, 0.15),
+                energy: (self.energy * 0.35).clamp(0.0, 0.25),
+                bpm: self.bpm.clamp(72.0, 185.0),
+                beat_phase: self.pred_beat_phase,
+                bar_phase,
+                bar_count: self.bar_count,
+                pulse_clarity: self.pulse_clarity.clamp(0.0, 1.0),
+                structure_novelty: self.structure_novelty.clamp(0.0, 1.0),
+                brightness: self.centroid_smooth.clamp(0.0, 1.0),
+                sub_sustain: 0.0,
+                melody_pitch: self.melody_pitch.clamp(0.0, 1.0),
+                chord_change: (self.chord_change * 0.2).clamp(0.0, 1.0),
+                ..Default::default()
+            }
+        } else {
+            MusicTelemetry {
+                mood: self.mood,
+                music_confidence: effective_conf.clamp(0.0, 1.0),
+                drop_intensity: self.drop_intensity.clamp(0.0, 1.0),
+                drop_erupted: self.pending_drop_erupted,
+                buildup_charge: self.buildup_charge.clamp(0.0, 1.0),
+                pre_drop_armed: self.pre_drop_arm > 0.35,
+                energy: self.energy.clamp(0.0, 1.0),
+                bpm: self.bpm.clamp(72.0, 185.0),
+                beat_phase: self.pred_beat_phase,
+                bar_phase,
+                bar_count: self.bar_count,
+                pulse_clarity: self.pulse_clarity.clamp(0.0, 1.0),
+                beat_tick: self.pending_beat_tick,
+                is_downbeat: self.pending_downbeat,
+                phrase_change: self.pending_phrase_change,
+                structure_novelty: self.structure_novelty.clamp(0.0, 1.0),
+                brightness: self.centroid_smooth.clamp(0.0, 1.0),
+                sub_sustain: self.sub_sustain.clamp(0.0, 1.0),
+                kick_hit: self.pending_kick,
+                kick_strength: self.pending_kick_strength.clamp(0.0, 1.0),
+                snare_hit: self.pending_snare,
+                snare_strength: self.pending_snare_strength.clamp(0.0, 1.0),
+                hihat_hit: self.pending_hihat,
+                hihat_roll: self.hihat_roll.clamp(0.0, 1.0),
+                crash_hit: self.pending_crash,
+                melody_pitch: self.melody_pitch.clamp(0.0, 1.0),
+                melody_note_onset: self.pending_melody_onset.clamp(0.0, 1.0),
+                melody_delta: self.pending_melody_delta.clamp(-1.0, 1.0),
+                chord_change: self.chord_change.clamp(0.0, 1.0),
+            }
         };
         self.clear_pending();
         out
+    }
+
+    fn lufs_window_db(&self, window_hops: usize) -> f32 {
+        let take = self.lufs_count.min(window_hops);
+        if take == 0 {
+            return -60.0;
+        }
+        let mut sum = 0.0f32;
+        for i in 0..take {
+            let idx = (self.lufs_head + LUFS_LONG_HOPS - 1 - i) % LUFS_LONG_HOPS;
+            sum += self.lufs_ring[idx];
+        }
+        let mean = sum / take as f32;
+        (-0.691 + 10.0 * mean.max(1e-10).log10()).clamp(-80.0, 6.0)
     }
 
     fn process_hop(&mut self) {
@@ -734,8 +1023,25 @@ impl MusicAi {
         self.pre_drop_hold = (self.pre_drop_hold - hop_dt).max(0.0);
         self.loud_recent_timer = (self.loud_recent_timer - hop_dt).max(0.0);
         self.phrase_cd = (self.phrase_cd - hop_dt).max(0.0);
+        self.last_kick_str *= (-hop_dt / 0.35).exp();
+        self.recent_crash *= (-hop_dt / 0.50).exp();
 
-        // Apply Hann window, compute time-domain RMS and zero-crossing rate.
+        // K-weighted perceptual loudness over newly arrived non-overlapping samples.
+        let kw_energy = if self.hop_count == 1 {
+            self.k_filter.process_energy(self.pending.iter().take(MIR_FFT_SIZE).copied())
+        } else {
+            self.k_filter
+                .process_energy(self.pending.iter().skip(MIR_FFT_SIZE - MIR_HOP_SIZE).take(MIR_HOP_SIZE).copied())
+        };
+        self.lufs_ring[self.lufs_head] = kw_energy;
+        self.lufs_head = (self.lufs_head + 1) % LUFS_LONG_HOPS;
+        if self.lufs_count < LUFS_LONG_HOPS {
+            self.lufs_count += 1;
+        }
+        let lufs_mom = self.lufs_window_db(LUFS_MOM_HOPS);
+        let lufs_short = self.lufs_window_db(LUFS_LONG_HOPS);
+
+        // Apply Hann window, compute RMS and zero-crossing rate.
         let mut rms_acc = 0.0f32;
         let mut zcr_cross = 0usize;
         let mut prev_s = self.pending[0];
@@ -752,7 +1058,12 @@ impl MusicAi {
         let zcr_delta = (zcr - self.prev_zcr).max(0.0);
         self.prev_zcr = zcr;
         let rms = (rms_acc / MIR_FFT_SIZE as f32).sqrt();
-        let total_db = 20.0 * rms.max(1e-5).log10();
+        let raw_db = 20.0 * rms.max(1e-5).log10();
+        let total_db = if self.hop_count >= 4 {
+            raw_db.max(lufs_mom - 2.0) * 0.45 + lufs_mom * 0.55
+        } else {
+            raw_db
+        };
 
         self.fft
             .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
@@ -762,13 +1073,42 @@ impl MusicAi {
         let mut p_low = 0.0f32;
         let mut p_mid = 0.0f32;
         let mut p_high = 0.0f32;
+        let mut p_vocal = 0.0f32;
         let mut cent_num = 0.0f32;
         let mut cent_den = 0.0f32;
+        let mut cd_mid_sum = 0.0f32;
+        let mut cd_mid_cnt = 0usize;
+        let mut cd_high_sum = 0.0f32;
+        let mut cd_high_cnt = 0usize;
 
         for i in 1..nyquist {
             let c = self.fft_buf[i];
-            let mag = (c.re * c.re + c.im * c.im).sqrt() * mag_scale;
+            let re = c.re * mag_scale;
+            let im = c.im * mag_scale;
+            let mag = (re * re + im * im).sqrt();
+            let phase = im.atan2(re);
             self.mag_buf[i] = mag;
+
+            // Complex-domain phase-deviation novelty
+            if self.hop_count > 2 {
+                let pred_phase = 2.0 * self.prev_phase_1[i] - self.prev_phase_2[i];
+                let pm = self.prev_mag_1[i];
+                let dx = re - pm * pred_phase.cos();
+                let dy = im - pm * pred_phase.sin();
+                let cd_val = (1.0 + 35.0 * (dx * dx + dy * dy).sqrt()).ln();
+                let freq = i as f32 * df;
+                if (210.0..3400.0).contains(&freq) {
+                    cd_mid_sum += cd_val;
+                    cd_mid_cnt += 1;
+                } else if (3400.0..=16_000.0).contains(&freq) {
+                    cd_high_sum += cd_val;
+                    cd_high_cnt += 1;
+                }
+            }
+            self.prev_phase_2[i] = self.prev_phase_1[i];
+            self.prev_phase_1[i] = phase;
+            self.prev_mag_1[i] = mag;
+
             let freq = i as f32 * df;
             let pwr = mag * mag;
             if (28.0..92.0).contains(&freq) {
@@ -778,6 +1118,9 @@ impl MusicAi {
                 p_low += pwr;
             } else if (210.0..3400.0).contains(&freq) {
                 p_mid += pwr;
+                if (300.0..=2800.0).contains(&freq) {
+                    p_vocal += pwr;
+                }
             } else if (3400.0..=16_000.0).contains(&freq) {
                 p_high += pwr;
             }
@@ -786,28 +1129,60 @@ impl MusicAi {
                 cent_den += mag;
             }
         }
+        let cd_mid = if cd_mid_cnt > 0 {
+            cd_mid_sum / cd_mid_cnt as f32
+        } else {
+            0.0
+        };
+        let cd_high = if cd_high_cnt > 0 {
+            cd_high_sum / cd_high_cnt as f32
+        } else {
+            0.0
+        };
+
+        // Vocal syllabic modulation envelope (3-6 Hz speech cue)
+        let vocal_rms = (p_vocal * 0.5).sqrt();
+        if self.hop_count == 1 {
+            self.vocal_env_fast = vocal_rms;
+            self.vocal_env_slow = vocal_rms;
+        } else {
+            self.vocal_env_fast += (vocal_rms - self.vocal_env_fast) * (1.0 - (-hop_dt / 0.04).exp());
+            self.vocal_env_slow += (vocal_rms - self.vocal_env_slow) * (1.0 - (-hop_dt / 0.30).exp());
+        }
+        let mod_inst = if self.vocal_env_slow > 0.008 {
+            ((self.vocal_env_fast - self.vocal_env_slow).abs() / self.vocal_env_slow).clamp(0.0, 1.5)
+        } else {
+            0.0
+        };
+        self.vocal_mod_index += (mod_inst - self.vocal_mod_index) * (1.0 - (-hop_dt / 0.35).exp());
 
         let p_total = (p_low + p_mid + p_high).max(1e-9);
         let sub_ratio = (p_sub / p_total).clamp(0.0, 1.0);
         let low_ratio = (p_low / p_total).clamp(0.0, 1.0);
         let high_ratio = (p_high / p_total).clamp(0.0, 1.0);
+        let mid_ratio = (p_mid / p_total).clamp(0.0, 1.0);
         let sub_db = 10.0 * (p_sub * 0.5).max(1e-6).log10();
         let low_db = 10.0 * (p_low * 0.5).max(1e-6).log10();
 
         let fast_k = 1.0 - (-hop_dt / 0.14).exp();
         let slow_k = 1.0 - (-hop_dt / 1.8).exp();
         if self.hop_count == 1 {
-            self.total_db_fast = total_db;
-            self.total_db_2s = total_db;
+            self.total_db_fast = raw_db;
+            self.total_db_2s = raw_db;
             self.sub_db_fast = sub_db;
             self.sub_db_2s = sub_db;
             self.low_db_fast = low_db;
             self.low_db_2s = low_db;
-            self.track_peak_db = total_db;
+            self.track_peak_db = raw_db;
             self.track_peak_low_db = low_db;
         } else {
-            self.total_db_fast += (total_db - self.total_db_fast) * fast_k;
-            self.total_db_2s += (total_db - self.total_db_2s) * slow_k;
+            self.total_db_fast += (raw_db - self.total_db_fast) * fast_k;
+            let slow_ref = if self.lufs_count >= LUFS_MOM_HOPS * 2 {
+                lufs_short.min(self.total_db_2s + 6.0).max(raw_db - 24.0) * 0.35 + raw_db * 0.65
+            } else {
+                raw_db
+            };
+            self.total_db_2s += (slow_ref - self.total_db_2s) * slow_k;
             self.sub_db_fast += (sub_db - self.sub_db_fast) * fast_k;
             self.sub_db_2s += (sub_db - self.sub_db_2s) * slow_k;
             self.low_db_fast += (low_db - self.low_db_fast) * fast_k;
@@ -843,6 +1218,35 @@ impl MusicAi {
                 sum += self.mag_buf[bin] * w;
             }
             log_spec[k] = (1.0 + 100.0 * sum).ln();
+        }
+
+        // Causal online median-filter HPSS (harmonic vs percussive balance).
+        self.log_hist[self.log_hist_head] = log_spec;
+        self.log_hist_head = (self.log_hist_head + 1) % HPSS_T;
+        if self.log_hist_count < HPSS_T {
+            self.log_hist_count += 1;
+        }
+        if self.log_hist_count >= 5 {
+            let mut harm_e = 0.0f32;
+            let mut perc_e = 0.0f32;
+            let mut t_buf = [0.0f32; HPSS_T];
+            let mut f_buf = [0.0f32; 7];
+            for (k, &spec_v) in log_spec.iter().enumerate() {
+                for (t_i, dst) in t_buf.iter_mut().take(self.log_hist_count).enumerate() {
+                    *dst = self.log_hist[t_i][k];
+                }
+                let hk = median_in_place(&mut t_buf[..self.log_hist_count]);
+                let f_lo = k.saturating_sub(3);
+                let f_hi = (k + 3).min(LOG_BINS - 1);
+                let f_len = f_hi - f_lo + 1;
+                f_buf[..f_len].copy_from_slice(&log_spec[f_lo..=f_hi]);
+                let pk = median_in_place(&mut f_buf[..f_len]);
+                let denom = (hk + pk + 1e-4).max(1e-4);
+                harm_e += spec_v * (hk / denom);
+                perc_e += spec_v * (pk / denom);
+            }
+            let pr = (perc_e / (harm_e + perc_e).max(1e-4)).clamp(0.0, 1.0);
+            self.perc_ratio_smooth += (pr - self.perc_ratio_smooth) * (1.0 - (-hop_dt / 0.25).exp());
         }
 
         // Böck & Widmer SuperFlux: 3-bin max-filter at lag 2.
@@ -888,7 +1292,10 @@ impl MusicAi {
             * (0.15 + 1.45 * active_frac)
             * (1.0 + (zcr_delta * 1.8).min(0.65));
 
-        let odf = 1.35 * sf_sub + 1.25 * sf_kick + 1.0 * sf_mid + 0.85 * sf_high;
+        let odf = self.config.weight_sub * sf_sub
+            + self.config.weight_kick * sf_kick
+            + self.config.weight_mid * (sf_mid + 0.22 * cd_mid)
+            + self.config.weight_high * (sf_high + 0.18 * cd_high);
         self.odf_smooth += (odf - self.odf_smooth) * (1.0 - (-hop_dt / 0.25).exp());
 
         // Adaptive stem peak picking using 32-hop mean + MAD.
@@ -904,7 +1311,7 @@ impl MusicAi {
         let crash_thr = h_mean + 3.0 * h_mad + 0.45;
         let odf_thr = o_mean + 1.6 * o_mad + 0.55;
 
-        let music_active = total_db > -50.0;
+        let music_active = raw_db > -50.0;
         if music_active {
             self.silence_timer = 0.0;
             self.track_peak_db = (self.track_peak_db - 0.035 * hop_dt).max(self.total_db_fast);
@@ -919,20 +1326,20 @@ impl MusicAi {
             && kick_odf > kick_thr
             && kick_odf >= self.prev_kick_odf * 0.82
             && low_ratio > 0.08
-            && total_db > -44.0;
+            && raw_db > -44.0;
         self.prev_kick_odf = kick_odf;
         let snare_hit = self.snare_cd <= 0.0
             && sf_snare > snare_thr
             && active_frac >= 0.12
-            && total_db > -44.0;
+            && raw_db > -44.0;
         let hihat_hit = self.hihat_cd <= 0.0
             && sf_high > hihat_thr
             && high_ratio > 0.05
-            && total_db > -46.0;
+            && raw_db > -46.0;
         let crash_hit = self.crash_cd <= 0.0
             && sf_high > crash_thr
             && high_ratio > 0.18
-            && total_db > -40.0;
+            && raw_db > -40.0;
 
         self.kick_stats.push(kick_odf);
         self.snare_stats.push(sf_snare);
@@ -943,6 +1350,7 @@ impl MusicAi {
             self.kick_cd = 0.14;
             let strength = ((kick_odf - kick_thr * 0.5) / 2.2).clamp(0.30, 1.0);
             self.pending_kick = true;
+            self.last_kick_str = strength;
             if strength > self.pending_kick_strength {
                 self.pending_kick_strength = strength;
             }
@@ -980,46 +1388,137 @@ impl MusicAi {
         }
         if crash_hit {
             self.crash_cd = 0.65;
+            self.recent_crash = 1.0;
             self.pending_crash = true;
         }
-        if !kick_hit && !snare_hit && odf > odf_thr && total_db > -44.0 {
+        if !kick_hit && !snare_hit && odf > odf_thr && raw_db > -44.0 {
             self.push_onset();
         }
 
-        // Autocorrelation + comb-filter tempo tracker.
+        // BTrack-style DP + harmonic comb autocorrelation tempo tracker.
         self.odf_ring[self.odf_head] = odf;
         self.odf_head = (self.odf_head + 1) % ODF_RING_LEN;
         if self.odf_count < ODF_RING_LEN {
             self.odf_count += 1;
         }
         if self.hop_count.is_multiple_of(16) && self.odf_count >= 160 {
-            self.update_tempo_autocorr(sr);
+            self.update_tempo_btrack(sr);
         }
-        let prev_phase = self.beat_phase;
+
+        // Raw PLL beat phase advance & 4-beat downbeat slot scoring.
+        let prev_raw_phase = self.beat_phase;
         self.beat_phase = (self.beat_phase + hop_dt * (self.bpm / 60.0)).rem_euclid(1.0);
-        if music_active && self.beat_phase < prev_phase {
+        if music_active && self.beat_phase < prev_raw_phase {
+            for s in &mut self.downbeat_scores {
+                *s *= 0.92;
+            }
+            let slot_idx = (self.bar_beat as usize).min(3);
+            self.downbeat_scores[slot_idx] +=
+                self.sub_sustain + 1.3 * self.last_kick_str + 1.6 * self.chord_change + 0.8 * self.recent_crash;
+            self.bar_beat = (self.bar_beat + 1) % 4;
+            if self.bar_beat == 0 {
+                let mut best_slot = 0u8;
+                let mut best_sc = self.downbeat_scores[0];
+                for i in 1..4 {
+                    if self.downbeat_scores[i] > best_sc {
+                        best_sc = self.downbeat_scores[i];
+                        best_slot = i as u8;
+                    }
+                }
+                self.downbeat_slot = best_slot;
+                self.bar_count += 1;
+            }
+        }
+
+        // Predictive latency-compensated beat phase.
+        let lead_beats = (self.config.latency_comp_ms.clamp(0.0, 120.0) / 1000.0) * (self.bpm / 60.0);
+        let prev_pred = self.pred_beat_phase;
+        self.pred_beat_phase = (self.beat_phase + lead_beats).rem_euclid(1.0);
+        if music_active && self.pred_beat_phase < prev_pred {
             if self.pulse_clarity >= 0.28 {
                 self.pending_beat_tick = true;
             }
-            self.bar_beat = (self.bar_beat + 1) % 4;
-            if self.bar_beat == 0 {
+            if self.bar_beat == self.downbeat_slot {
                 self.pending_downbeat = true;
-                self.bar_count += 1;
-                if self.bar_count.is_multiple_of(4) && self.phrase_cd <= 0.0 {
-                    self.pending_phrase_change = true;
-                    self.phrase_cd = 3.5;
-                }
+            }
+            if self.bar_beat == 0 && self.bar_count > 0 && self.bar_count.is_multiple_of(4) && self.phrase_cd <= 0.0 {
+                self.pending_phrase_change = true;
+                self.phrase_cd = 3.5;
             }
         }
 
         // Harmonic Chroma (HCDF) + Salience Melodic Pitch Tracker.
         self.update_harmony_and_melody(df, hop_dt, music_active, sf_snare, snare_hit);
-        if music_active && self.chord_change > 0.62 && self.phrase_cd <= 0.0 {
+
+        // Online Foote structural novelty.
+        self.novelty_accum += 1;
+        if self.novelty_accum >= 9 && music_active {
+            self.novelty_accum = 0;
+            let lufs_n = ((total_db + 50.0) / 42.0).clamp(0.0, 1.0);
+            let vec = [
+                lufs_n,
+                sub_ratio,
+                low_ratio,
+                mid_ratio,
+                high_ratio,
+                (self.odf_smooth / 2.5).clamp(0.0, 1.0),
+            ];
+            self.novelty_ring[self.novelty_head] = vec;
+            self.novelty_head = (self.novelty_head + 1) % NOVELTY_CAP;
+            if self.novelty_count < NOVELTY_CAP {
+                self.novelty_count += 1;
+            }
+            if self.novelty_count >= 24 {
+                let half = self.novelty_count / 2;
+                let start = if self.novelty_count == NOVELTY_CAP {
+                    self.novelty_head
+                } else {
+                    0
+                };
+                let mut m_old = [0.0f32; 6];
+                let mut m_new = [0.0f32; 6];
+                for i in 0..half {
+                    let v = self.novelty_ring[(start + i) % NOVELTY_CAP];
+                    for d in 0..6 {
+                        m_old[d] += v[d];
+                    }
+                }
+                let new_len = self.novelty_count - half;
+                for i in half..self.novelty_count {
+                    let v = self.novelty_ring[(start + i) % NOVELTY_CAP];
+                    for d in 0..6 {
+                        m_new[d] += v[d];
+                    }
+                }
+                let mut dot = 0.0f32;
+                let mut n_old = 0.0f32;
+                let mut n_new = 0.0f32;
+                let mut l2 = 0.0f32;
+                for d in 0..6 {
+                    let a = m_old[d] / half as f32;
+                    let b = m_new[d] / new_len as f32;
+                    dot += a * b;
+                    n_old += a * a;
+                    n_new += b * b;
+                    l2 += (a - b) * (a - b);
+                }
+                let cos_d = 1.0 - (dot / (n_old.sqrt() * n_new.sqrt()).max(1e-5)).clamp(0.0, 1.0);
+                let nov = (cos_d * 2.5 + l2.sqrt() * 0.55).clamp(0.0, 1.0);
+                self.structure_novelty += (nov - self.structure_novelty) * 0.40;
+            }
+        } else if !music_active {
+            self.structure_novelty *= (-hop_dt / 0.5).exp();
+        }
+
+        if music_active
+            && (self.chord_change > 0.62 || self.structure_novelty > 0.45)
+            && self.phrase_cd <= 0.0
+        {
             self.pending_phrase_change = true;
             self.phrase_cd = 3.5;
         }
 
-        // Rolling rates.
+        // Rolling onset rates.
         let recent_onsets = self
             .onset_times
             .iter()
@@ -1045,8 +1544,30 @@ impl MusicAi {
         let raw_roll = ((recent_hats as f32 - 3.0) / 6.0).clamp(0.0, 1.0);
         self.hihat_roll += (raw_roll - self.hihat_roll) * (1.0 - (-hop_dt / 0.14).exp());
 
-        // 20-second rolling song memory.
-        self.memory.maybe_push(total_db, sub_db, low_db);
+        // Online Music-vs-Speech confidence
+        let sub_cue = ((self.sub_ratio_smooth - 0.03) / 0.14).clamp(0.0, 1.0);
+        let rhythm_cue = self.pulse_clarity.max(self.btrack_confidence * 0.90);
+        let tonal_cue = ((self.chroma_conc_smooth - 0.34) / 0.36).clamp(0.0, 1.0);
+        let perc_cue = ((self.perc_ratio_smooth - 0.28) / 0.35).clamp(0.0, 1.0)
+            * (onset_rate / 3.0).clamp(0.0, 1.0);
+        let base_conf = (0.42 * sub_cue + 0.34 * rhythm_cue + 0.24 * tonal_cue + 0.22 * perc_cue)
+            .clamp(0.0, 1.0);
+        let looks_like_speech = self.sub_ratio_smooth < 0.04
+            && rhythm_cue < 0.28
+            && self.vocal_mod_index > 0.20
+            && self.chroma_conc_smooth < 0.48;
+        let raw_music_conf = if !music_active {
+            0.0
+        } else if looks_like_speech {
+            (base_conf * 0.30).min(0.22)
+        } else {
+            base_conf
+        };
+        let conf_k = 1.0 - (-hop_dt / 0.22).exp();
+        self.music_confidence += (raw_music_conf - self.music_confidence) * conf_k;
+
+        // ~58-second rolling song memory.
+        self.memory.maybe_push(raw_db, sub_db, low_db);
         let mem_ready = self.memory.ready();
         let (total_p20, total_p50, total_p90) = self.memory.percentiles(|e| e.total_db);
         let (_, sub_p50, _) = self.memory.percentiles(|e| e.sub_db);
@@ -1065,7 +1586,7 @@ impl MusicAi {
         let sub_presence = ((self.sub_ratio_smooth - 0.05) / 0.26).clamp(0.0, 1.0);
         let flux_drive = (self.odf_smooth / 2.2).clamp(0.0, 1.0);
         let rhythm_score = (0.45 * (onset_rate / 4.2).clamp(0.0, 1.0)
-            + 0.35 * self.pulse_clarity
+            + 0.35 * rhythm_cue
             + 0.20 * flux_drive)
             .clamp(0.0, 1.0);
 
@@ -1138,7 +1659,7 @@ impl MusicAi {
             bass_presence
         };
 
-        // 3-Path Non-Choking Drop Detector (multi-genre: 808/phonk/EDM + bright rock/supersaw).
+        // 3-Path Non-Choking Drop Detector.
         let bass_impact = kick_hit || sf_sub > 0.45 || sf_kick > 0.55 || odf > 1.2;
         let path_a = (self.buildup_charge > 0.28
             || self.pre_drop_arm > 0.35
@@ -1206,6 +1727,7 @@ impl MusicAi {
             self.quiet_bass_mem = 0.0;
             self.breakdown_timer = 0.0;
             self.bar_beat = 0;
+            self.downbeat_slot = 0;
         } else if path_c {
             let was_drop = self.mood == MusicMood::Drop;
             self.drop_intensity = self.drop_intensity.max(0.88);
@@ -1215,6 +1737,7 @@ impl MusicAi {
             if !was_drop {
                 self.pending_drop_erupted = true;
                 self.bar_beat = 0;
+                self.downbeat_slot = 0;
             }
         } else {
             let is_breakdown = !music_active
@@ -1240,7 +1763,7 @@ impl MusicAi {
                     };
                     let rate = if target > self.drop_intensity { 9.0 } else { 0.65 };
                     self.drop_intensity += (target - self.drop_intensity) * (1.0 - (-rate * hop_dt).exp());
-                    if self.drop_intensity >= 0.50 {
+                    if self.drop_intensity >= self.config.drop_enter_threshold {
                         self.drop_peak_low_db +=
                             (self.low_db_fast - self.drop_peak_low_db) * (1.0 - (-hop_dt / 1.4).exp());
                     }
@@ -1257,22 +1780,22 @@ impl MusicAi {
             }
         }
 
-        // Hysteretic mood classification.
+        // Hysteretic mood classification driven by MusicAiConfig thresholds.
         let prev_mood = self.mood;
         let in_drop = if prev_mood == MusicMood::Drop && self.breakdown_timer < 0.26 {
-            self.drop_intensity >= 0.38
+            self.drop_intensity >= self.config.drop_exit_threshold
         } else {
-            self.drop_intensity >= 0.52
+            self.drop_intensity >= self.config.drop_enter_threshold
         };
         let in_buildup = if prev_mood == MusicMood::Buildup {
-            self.buildup_charge >= 0.25 || self.pre_drop_arm > 0.28
+            self.buildup_charge >= self.config.buildup_exit_threshold || self.pre_drop_arm > 0.28
         } else {
-            self.buildup_charge >= 0.42 || self.pre_drop_arm > 0.40
+            self.buildup_charge >= self.config.buildup_enter_threshold || self.pre_drop_arm > 0.40
         };
         let in_groove = if prev_mood == MusicMood::Groove {
-            rhythm_score >= 0.24 || self.energy >= 0.30
+            rhythm_score >= self.config.groove_exit_threshold || self.energy >= 0.30
         } else {
-            rhythm_score >= 0.36 || self.energy >= 0.42
+            rhythm_score >= self.config.groove_enter_threshold || self.energy >= 0.42
         };
         if in_drop {
             self.mood = MusicMood::Drop;
@@ -1280,6 +1803,7 @@ impl MusicAi {
                 self.pending_drop_erupted = true;
                 self.drop_peak_low_db = self.low_db_fast;
                 self.bar_beat = 0;
+                self.downbeat_slot = 0;
             }
         } else if in_buildup {
             self.mood = MusicMood::Buildup;
@@ -1298,14 +1822,16 @@ impl MusicAi {
         }
     }
 
-    fn update_tempo_autocorr(&mut self, sr: f32) {
+    fn update_tempo_btrack(&mut self, sr: f32) {
         let n = self.odf_count;
+        let mut raw_sig = [0.0f32; ODF_RING_LEN];
         let mut sig = [0.0f32; ODF_RING_LEN];
         let start = if n == ODF_RING_LEN { self.odf_head } else { 0 };
         let mut mean = 0.0f32;
-        for (i, dst) in sig.iter_mut().take(n).enumerate() {
+        for i in 0..n {
             let v = self.odf_ring[(start + i) % ODF_RING_LEN];
-            *dst = v;
+            raw_sig[i] = v;
+            sig[i] = v;
             mean += v;
         }
         mean /= n as f32;
@@ -1316,6 +1842,7 @@ impl MusicAi {
         }
         if zero_lag / (n as f32) < 0.02 {
             self.pulse_clarity *= 0.72;
+            self.btrack_confidence *= 0.72;
             return;
         }
 
@@ -1348,10 +1875,17 @@ impl MusicAi {
             } else {
                 0.0
             };
+            let r3 = if lag * 3 < n {
+                autocorr(lag * 3).max(0.0)
+            } else {
+                0.0
+            };
             let bpm = (60.0 * hop_rate) / lag as f32;
             let z = (bpm - 128.0) / 48.0;
             let prior = (-0.5 * z * z).exp() * 0.15 + 0.85;
-            let score = (r1 + 0.35 * r2) * prior;
+            let cont_z = (bpm - self.bpm) / 14.0;
+            let cont = 1.0 + 0.18 * (-0.5 * cont_z * cont_z).exp();
+            let score = (r1 + 0.50 * r2 + 0.25 * r3) * prior * cont;
             if score > best_score {
                 best_score = score;
                 best_raw = r1;
@@ -1364,6 +1898,37 @@ impl MusicAi {
         if self.pulse_clarity > 0.25 {
             let pull = if self.pulse_clarity > 0.45 { 0.38 } else { 0.16 };
             self.bpm += (best_bpm.clamp(72.0, 185.0) - self.bpm) * pull;
+        }
+
+        // BTrack-style cumulative score DP confidence over the recent window.
+        let win = n.min(256);
+        let offset = n - win;
+        let period = ((60.0 * hop_rate) / self.bpm).round().clamp(16.0, 90.0) as usize;
+        let sigma = (period as f32 * 0.14).max(1.5);
+        let alpha = 0.90f32;
+        let d_lo = (period / 2).max(4);
+        for t in 0..win {
+            let mut best_prev = 0.0f32;
+            let d_hi = (period * 3 / 2).min(t);
+            if d_hi >= d_lo {
+                for d in d_lo..=d_hi {
+                    let diff = (d as f32 - period as f32) / sigma;
+                    let g = (-0.5 * diff * diff).exp();
+                    let cand = self.cum_score[t - d] * g;
+                    if cand > best_prev {
+                        best_prev = cand;
+                    }
+                }
+            }
+            self.cum_score[t] = (1.0 - alpha) * raw_sig[offset + t] + alpha * best_prev;
+        }
+        let tail_start = win.saturating_sub(period * 2);
+        let tail = &self.cum_score[tail_start..win];
+        if !tail.is_empty() {
+            let tail_mean = tail.iter().sum::<f32>() / tail.len() as f32;
+            let tail_peak = tail.iter().copied().fold(0.0f32, f32::max);
+            let conf = ((tail_peak - tail_mean) / tail_mean.max(0.25)).clamp(0.0, 1.0);
+            self.btrack_confidence += (conf - self.btrack_confidence) * 0.35;
         }
     }
 
@@ -1388,9 +1953,16 @@ impl MusicAi {
         }
         let norm = chroma.iter().map(|&v| v * v).sum::<f32>().sqrt();
         if norm > 1e-4 {
+            let mut max_c = 0.0f32;
             for v in &mut chroma {
                 *v /= norm;
+                if *v > max_c {
+                    max_c = *v;
+                }
             }
+            self.chroma_conc_smooth +=
+                (max_c - self.chroma_conc_smooth) * (1.0 - (-hop_dt / 0.25).exp());
+
             if !self.chroma_ready {
                 self.chroma_fast = chroma;
                 self.chroma_slow = chroma;
@@ -1421,6 +1993,7 @@ impl MusicAi {
             self.chord_change += (target - self.chord_change) * ck;
         } else {
             self.chord_change *= (-hop_dt / 0.15).exp();
+            self.chroma_conc_smooth *= (-hop_dt / 0.30).exp();
         }
 
         // Harmonic-salience melodic peak tracker (160..3200 Hz).
@@ -1514,7 +2087,17 @@ mod tests {
         let frame_dt = MIR_HOP_SIZE as f32 / sr as f32;
         for chunk in samples.chunks(MIR_HOP_SIZE) {
             ai.push_samples(chunk, sr);
-            out.push(ai.step_frame(frame_dt, true));
+            out.push(ai.step_frame(frame_dt, true, true, false));
+        }
+        out
+    }
+
+    fn feed_signal_raw(ai: &mut MusicAi, samples: &[f32], sr: u32) -> Vec<MusicTelemetry> {
+        let mut out = Vec::new();
+        let frame_dt = MIR_HOP_SIZE as f32 / sr as f32;
+        for chunk in samples.chunks(MIR_HOP_SIZE) {
+            ai.push_samples(chunk, sr);
+            out.push(ai.step_frame(frame_dt, true, false, false));
         }
         out
     }
@@ -1538,14 +2121,12 @@ mod tests {
             let beat_idx = beat_pos.floor() as usize;
             let bt = (beat_pos - beat_pos.floor()) * beat_sec;
 
-            // Punchy kick sweep + sustained 52 Hz 808 bass
             let f_kick = 50.0 + 135.0 * (-bt * 26.0).exp();
             kick_phase += TAU * f_kick / sr as f32;
             let kick_env = (-bt * 7.5).exp();
             let sub808 = (TAU * 52.0 * t).sin() * 0.42 * (-bt * 1.4).exp();
             let kick = kick_phase.sin() * 0.65 * kick_env + sub808;
 
-            // Broadband snare on beats 1 and 3
             let mut snare = 0.0f32;
             if beat_idx % 2 == 1 {
                 let nval = lcg_noise(&mut seed);
@@ -1553,7 +2134,6 @@ mod tests {
                 snare = (nval * 0.55 + body * 0.35) * (-bt * 16.0).exp();
             }
 
-            // 8th-note hi-hat
             let half_bt = ((beat_pos * 2.0) - (beat_pos * 2.0).floor()) * (beat_sec * 0.5);
             let n_hat = lcg_noise(&mut seed) - lcg_noise(&mut seed) * 0.5;
             let hat = n_hat * 0.22 * (-half_bt * 45.0).exp();
@@ -1568,7 +2148,6 @@ mod tests {
         let sr = 48_000u32;
         let mut ai = MusicAi::new();
 
-        // 1.5s sustained A4 with +/-12 Hz vibrato
         let n_vib = (sr as f32 * 1.5) as usize;
         let mut phase = 0.0f32;
         let vib: Vec<f32> = (0..n_vib)
@@ -1587,7 +2166,6 @@ mod tests {
             .count();
         assert!(vib_onsets <= 1, "vibrato produced {vib_onsets} false onsets");
 
-        // C4 -> G4 -> C5 ascending arpeggio
         let notes = [261.63f32, 392.00, 523.25];
         let mut note_seq = Vec::new();
         for &f in &notes {
@@ -1629,7 +2207,6 @@ mod tests {
         let mut seed = 0x1234_5678u32;
         let mut sig = Vec::new();
 
-        // 3.0s high-passed snare/noise riser (no bass)
         let n_build = (sr as f32 * 3.0) as usize;
         let mut prev_n = 0.0f32;
         for i in 0..n_build {
@@ -1643,7 +2220,6 @@ mod tests {
             sig.push(hp * gain * (-rt * 14.0).exp());
         }
 
-        // 0.35s fakeout pause
         sig.extend(std::iter::repeat_n(0.0f32, (sr as f32 * 0.35) as usize));
 
         let build_frames = feed_signal(&mut ai, &sig, sr);
@@ -1656,7 +2232,6 @@ mod tests {
             "expected pre_drop_armed after fakeout pause"
         );
 
-        // 1.5s massive 55 Hz 808 + kick drop
         let drop_sig = render_phonk_loop(sr, 1.5, 140.0);
         let drop_frames = feed_signal(&mut ai, &drop_sig, sr);
         assert!(
@@ -1755,7 +2330,6 @@ mod tests {
         let mut ai = MusicAi::new();
         let mut seed = 0xCAFE_BABEu32;
 
-        // 2.5s quiet verse
         let n_verse = (sr as f32 * 2.5) as usize;
         let verse: Vec<f32> = (0..n_verse)
             .map(|i| {
@@ -1765,7 +2339,6 @@ mod tests {
             .collect();
         let _ = feed_signal(&mut ai, &verse, sr);
 
-        // 4.0s bright supersaw/rock chorus (strong mid/high stack + 90 Hz bass/kick, low_ratio ~0.18..0.25)
         let n_chorus = (sr as f32 * 4.0) as usize;
         let beat_sec = 60.0 / 138.0;
         let mut chorus = vec![0.0f32; n_chorus];
@@ -1819,7 +2392,6 @@ mod tests {
         let sr = 48_000u32;
         let mut ai = MusicAi::new();
 
-        // Part 1: 3.0s steady bright mid/high acoustic chord (no bass, constant gain)
         let n_verse = (sr as f32 * 3.0) as usize;
         let verse: Vec<f32> = (0..n_verse)
             .map(|i| {
@@ -1841,7 +2413,6 @@ mod tests {
         );
         assert!(verse_frames.iter().skip(20).all(|f| f.mood != MusicMood::Drop));
 
-        // Part 2: 4.0s quiet soft 115 BPM intro groove (~-24 dB, modest low end)
         ai.reset_track();
         let mut seed = 0xABCD_1234u32;
         let beat_sec = 60.0 / 115.0;
@@ -1868,5 +2439,69 @@ mod tests {
             "quiet intro groove false-triggered drop: {max_intro_drop}"
         );
         assert!(intro_frames.iter().skip(25).all(|f| f.mood != MusicMood::Drop));
+    }
+
+    #[test]
+    fn speech_and_system_click_have_low_music_confidence_and_never_drop() {
+        let sr = 48_000u32;
+        let mut ai = MusicAi::new();
+        let mut seed = 0x9988_7766u32;
+        let n = (sr as f32 * 3.5) as usize;
+        let mut speech = vec![0.0f32; n];
+
+        for (i, slot) in speech.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            // 4 Hz irregular syllabic modulation over midband formant noise (no sub-bass).
+            let env = (0.12 + 0.88 * (TAU * 4.2 * t).sin().max(0.0).powf(2.0))
+                * (0.55 + 0.45 * (TAU * 1.1 * t).sin());
+            let mut formant = 0.0f32;
+            for f in [380.0f32, 620.0, 910.0, 1280.0, 1740.0, 2230.0, 2650.0] {
+                formant += (TAU * f * t + lcg_noise(&mut seed) * 0.25).sin() * 0.11;
+            }
+            // Brief sharp system notification click at t = 1.8s
+            let click = if (1.80..1.815).contains(&t) {
+                (TAU * 1400.0 * t).sin() * 0.45
+            } else {
+                0.0
+            };
+            *slot = (formant * env * 0.55 + click).clamp(-1.0, 1.0);
+        }
+
+        let frames = feed_signal_raw(&mut ai, &speech, sr);
+        let tail = &frames[frames.len() / 2..];
+        let avg_conf = tail.iter().map(|f| f.music_confidence).sum::<f32>() / tail.len() as f32;
+        let max_drop = tail.iter().map(|f| f.drop_intensity).fold(0.0f32, f32::max);
+        assert!(
+            avg_conf < 0.36,
+            "expected speech avg music_confidence < 0.36, got {avg_conf}"
+        );
+        assert!(max_drop < 0.20, "expected speech drop < 0.20, got {max_drop}");
+        assert!(tail.iter().all(|f| f.mood == MusicMood::Calm));
+    }
+
+    #[test]
+    fn k_weighting_lufs_and_latency_compensation_advance_beat_phase() {
+        let sr = 48_000u32;
+        let mut kw_low = KWeightFilter::new(sr);
+        let e_low = kw_low.process_energy((0..8192).map(|i| 0.5 * (TAU * 18.0 * i as f32 / sr as f32).sin()));
+        let mut kw_mid = KWeightFilter::new(sr);
+        let e_mid = kw_mid.process_energy((0..8192).map(|i| 0.5 * (TAU * 1000.0 * i as f32 / sr as f32).sin()));
+        assert!(e_mid > e_low * 10.0, "expected K-weighting to attenuate 18 Hz: low={e_low}, mid={e_mid}");
+
+        let cfg0 = MusicAiConfig {
+            latency_comp_ms: 0.0,
+            ..Default::default()
+        };
+        let cfg80 = MusicAiConfig {
+            latency_comp_ms: 80.0,
+            ..Default::default()
+        };
+        let mut ai0 = MusicAi::with_config(cfg0);
+        let mut ai80 = MusicAi::with_config(cfg80);
+        let phonk = render_phonk_loop(sr, 2.5, 120.0);
+        let f0 = feed_signal(&mut ai0, &phonk, sr).last().copied().unwrap();
+        let f80 = feed_signal(&mut ai80, &phonk, sr).last().copied().unwrap();
+        let lead = (f80.beat_phase - f0.beat_phase).rem_euclid(1.0);
+        assert!(lead > 0.08 && lead < 0.28, "expected ~0.16 beat lead from 80ms comp, got {lead}");
     }
 }

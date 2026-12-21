@@ -2,14 +2,19 @@ use crate::dsp::FFT_SIZE;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Sample, SampleFormat, Stream, StreamConfig};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
+
+const PROC_LOOPBACK_SR: u32 = 48_000;
 
 struct RingState {
     samples: VecDeque<f32>,
     stt_samples: VecDeque<f32>,
     mir_samples: VecDeque<f32>,
+    proc_mir_samples: VecDeque<f32>,
+    proc_mir_last_packet: Option<Instant>,
     sample_rate: u32,
     last_packet: Option<Instant>,
     status_label: String,
@@ -19,6 +24,7 @@ pub struct AudioCapture {
     state: Arc<Mutex<RingState>>,
     stt_enabled: Arc<AtomicBool>,
     mir_enabled: Arc<AtomicBool>,
+    mir_target_pid: Arc<AtomicU32>,
     _stream: Option<Stream>,
 }
 
@@ -26,10 +32,13 @@ impl AudioCapture {
     pub fn start_loopback() -> Self {
         let stt_enabled = Arc::new(AtomicBool::new(false));
         let mir_enabled = Arc::new(AtomicBool::new(false));
+        let mir_target_pid = Arc::new(AtomicU32::new(0));
         let state = Arc::new(Mutex::new(RingState {
             samples: VecDeque::with_capacity(FFT_SIZE * 2),
             stt_samples: VecDeque::with_capacity(48_000 * 6),
             mir_samples: VecDeque::with_capacity(24_000),
+            proc_mir_samples: VecDeque::with_capacity(24_000),
+            proc_mir_last_packet: None,
             sample_rate: 48_000,
             last_packet: None,
             status_label: "Ожидание аудио...".to_string(),
@@ -54,10 +63,18 @@ impl AudioCapture {
             }
         };
 
+        let proc_state = Arc::clone(&state);
+        let proc_mir_enabled = Arc::clone(&mir_enabled);
+        let proc_pid = Arc::clone(&mir_target_pid);
+        let _ = thread::Builder::new()
+            .name("pulsescope-proc-loopback".to_string())
+            .spawn(move || process_loopback_thread(proc_state, proc_mir_enabled, proc_pid));
+
         Self {
             state,
             stt_enabled,
             mir_enabled,
+            mir_target_pid,
             _stream: stream,
         }
     }
@@ -74,21 +91,43 @@ impl AudioCapture {
     pub fn set_mir_enabled(&self, enabled: bool) {
         let prev = self.mir_enabled.swap(enabled, Ordering::Relaxed);
         if prev && !enabled {
+            self.mir_target_pid.store(0, Ordering::Relaxed);
             if let Ok(mut guard) = self.state.lock() {
                 guard.mir_samples.clear();
+                guard.proc_mir_samples.clear();
+                guard.proc_mir_last_packet = None;
             }
         }
     }
 
-    pub fn drain_mir_audio(&self) -> (Vec<f32>, u32) {
+    pub fn set_mir_target_pid(&self, pid: Option<u32>) {
+        let next = pid.unwrap_or(0);
+        let prev = self.mir_target_pid.swap(next, Ordering::Relaxed);
+        if prev != next {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.proc_mir_samples.clear();
+                guard.proc_mir_last_packet = None;
+            }
+        }
+    }
+
+    pub fn drain_mir_audio(&self) -> (Vec<f32>, u32, bool) {
         let Ok(mut guard) = self.state.lock() else {
-            return (Vec::new(), 48_000);
+            return (Vec::new(), 48_000, false);
         };
+        let proc_fresh = guard
+            .proc_mir_last_packet
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+        if proc_fresh {
+            guard.mir_samples.clear();
+            let samples: Vec<f32> = guard.proc_mir_samples.drain(..).collect();
+            return (samples, PROC_LOOPBACK_SR, true);
+        }
         if guard.mir_samples.is_empty() {
-            return (Vec::new(), guard.sample_rate);
+            return (Vec::new(), guard.sample_rate, false);
         }
         let samples: Vec<f32> = guard.mir_samples.drain(..).collect();
-        (samples, guard.sample_rate)
+        (samples, guard.sample_rate, false)
     }
 
     pub fn drain_stt_audio(&self) -> (Vec<f32>, u32) {
@@ -238,4 +277,107 @@ fn build_loopback_stream(
 
     stream.play().map_err(|e| e.to_string())?;
     Ok((stream, device_name))
+}
+
+fn process_loopback_thread(
+    state: Arc<Mutex<RingState>>,
+    mir_enabled: Arc<AtomicBool>,
+    target_pid: Arc<AtomicU32>,
+) {
+    let _ = wasapi::initialize_mta();
+    let mut byte_queue: VecDeque<u8> = VecDeque::with_capacity(32_768);
+
+    loop {
+        if !mir_enabled.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(180));
+            continue;
+        }
+        let pid = target_pid.load(Ordering::Relaxed);
+        if pid == 0 {
+            thread::sleep(Duration::from_millis(180));
+            continue;
+        }
+
+        byte_queue.clear();
+        let res = run_process_loopback_session(pid, &state, &mir_enabled, &target_pid, &mut byte_queue);
+        if res.is_err() {
+            if let Ok(mut guard) = state.lock() {
+                guard.proc_mir_last_packet = None;
+            }
+            for _ in 0..10 {
+                if !mir_enabled.load(Ordering::Relaxed)
+                    || target_pid.load(Ordering::Relaxed) != pid
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+}
+
+fn run_process_loopback_session(
+    pid: u32,
+    state: &Arc<Mutex<RingState>>,
+    mir_enabled: &AtomicBool,
+    target_pid: &AtomicU32,
+    byte_queue: &mut VecDeque<u8>,
+) -> Result<(), ()> {
+    let desired_format = wasapi::WaveFormat::new(
+        32,
+        32,
+        wasapi::SampleType::Float,
+        PROC_LOOPBACK_SR as usize,
+        2,
+        None,
+    );
+    let mut client =
+        wasapi::AudioClient::new_application_loopback_client(pid, true).map_err(|_| ())?;
+    let mode = wasapi::StreamMode::EventsShared {
+        autoconvert: true,
+        buffer_duration_hns: 0,
+    };
+    client
+        .initialize_client(&desired_format, wasapi::Direction::Capture, mode, None)
+        .map_err(|_| ())?;
+    let h_event = client.set_get_eventhandle().map_err(|_| ())?;
+    let cap = client.get_audiocaptureclient().map_err(|_| ())?;
+    client.start_stream().map_err(|_| ())?;
+
+    while mir_enabled.load(Ordering::Relaxed) && target_pid.load(Ordering::Relaxed) == pid {
+        let new_frames = cap.get_next_packet_size().ok().flatten().unwrap_or(0);
+        if new_frames > 0 {
+            let needed = new_frames as usize * 8;
+            let free = byte_queue.capacity().saturating_sub(byte_queue.len());
+            if needed > free {
+                byte_queue.reserve(needed - free);
+            }
+            if cap.read_from_device_to_deque(byte_queue).is_err() {
+                break;
+            }
+            let contig = byte_queue.make_contiguous();
+            let (frames, _) = contig.as_chunks::<8>();
+            if !frames.is_empty() {
+                let consumed = frames.len() * 8;
+                if let Ok(mut guard) = state.lock() {
+                    let max_proc = (PROC_LOOPBACK_SR as usize / 2).max(16_384);
+                    for f in frames {
+                        let l = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
+                        let r = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+                        let mono = ((l + r) * 0.5).clamp(-1.0, 1.0);
+                        if guard.proc_mir_samples.len() >= max_proc {
+                            let _ = guard.proc_mir_samples.pop_front();
+                        }
+                        guard.proc_mir_samples.push_back(mono);
+                    }
+                    guard.proc_mir_last_packet = Some(Instant::now());
+                }
+                byte_queue.drain(..consumed);
+            }
+        }
+        let _ = h_event.wait_for_event(120);
+    }
+
+    let _ = client.stop_stream();
+    Ok(())
 }

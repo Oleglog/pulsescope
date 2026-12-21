@@ -200,6 +200,10 @@ impl AppState {
             &settings.gemini_api_key,
             &settings.groq_api_key,
         );
+        let mut music_ai = MusicAi::with_config(settings.music_ai.clone());
+        music_ai.reset_track();
+        let mut joker = JokerState::new();
+        joker.set_switch_config(settings.joker_switch.clone());
         Self {
             audio,
             media_monitor: MediaMonitor::start(),
@@ -211,11 +215,11 @@ impl AppState {
             stt_line: String::new(),
             available_sources: Vec::new(),
             analyzer: SpectrumAnalyzer::new(),
-            music_ai: MusicAi::new(),
+            music_ai,
             last_mir_track_key: String::new(),
             last_mir_pos_ms: 0,
             fx: FxState::new(),
-            joker: JokerState::new(),
+            joker,
             samples: [0.0; FFT_SIZE],
             settings,
             settings_path,
@@ -461,6 +465,7 @@ pub fn set_joker_mode(enabled: bool) {
         s.settings.joker_mode = enabled;
         s.audio.set_mir_enabled(enabled);
         if !enabled {
+            s.audio.set_mir_target_pid(None);
             s.music_ai.reset_track();
             s.last_mir_track_key.clear();
             s.last_mir_pos_ms = 0;
@@ -1106,11 +1111,20 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 state.music_ai.reset_latches();
             }
             state.last_mir_pos_ms = pos_ms;
-            let (mir_chunk, mir_sr) = state.audio.drain_mir_audio();
+            let target_pid = if state.settings.music_ai.process_loopback && state.media_info.is_playing {
+                state.media_info.process_id
+            } else {
+                None
+            };
+            state.audio.set_mir_target_pid(target_pid);
+            let (mir_chunk, mir_sr, isolated) = state.audio.drain_mir_audio();
             if !mir_chunk.is_empty() {
                 state.music_ai.push_samples(&mir_chunk, mir_sr);
             }
-            let telemetry = state.music_ai.step_frame(dt, active);
+            let telemetry =
+                state
+                    .music_ai
+                    .step_frame(dt, active, state.media_info.is_playing, isolated);
             state.joker.update(dt, &telemetry, active);
         }
         (dt, true)

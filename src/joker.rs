@@ -1,20 +1,59 @@
 use crate::music_ai::{MusicMood, MusicTelemetry};
 use crate::render::blend_px;
-use crate::theme::{lerp_rgb, Palette};
+use crate::theme::{lerp_rgb, JokerSwitchConfig, Palette};
 use std::f32::consts::TAU;
 use std::sync::OnceLock;
 
 const JOKER_W: usize = 120;
 const JOKER_H: usize = 156;
-static JOKER_RGB: &[u8] = include_bytes!("../assets/joker.rgb");
+static JOKER_MAIN_RGB: &[u8] = include_bytes!("../assets/joker.rgb");
+static JOKER_IDLE_RGB: &[u8] = include_bytes!("../assets/joker_idle.rgb");
+static JOKER_BUILDUP_RGB: &[u8] = include_bytes!("../assets/joker_buildup.rgb");
+static JOKER_DROP_RGB: &[u8] = include_bytes!("../assets/joker_drop.rgb");
 
 const JOKER_GREEN: (u8, u8, u8) = (68, 255, 118);
 const JOKER_PURPLE: (u8, u8, u8) = (176, 82, 255);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JokerFace {
+    Idle,
+    Main,
+    Buildup,
+    Drop,
+}
+
+impl JokerFace {
+    fn rgb(self) -> &'static [u8] {
+        match self {
+            Self::Idle => JOKER_IDLE_RGB,
+            Self::Main => JOKER_MAIN_RGB,
+            Self::Buildup => JOKER_BUILDUP_RGB,
+            Self::Drop => JOKER_DROP_RGB,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropPattern {
     TurboRicochet,
     FloorMosh,
+}
+
+#[derive(Clone, Copy)]
+struct DeformParams {
+    cx: f32,
+    cy: f32,
+    base_w: f32,
+    base_h: f32,
+    sx: f32,
+    sy: f32,
+    angle: f32,
+    shear_x: f32,
+    persp_y: f32,
+    bulge: f32,
+    opacity: f32,
+    tint: Option<((u8, u8, u8), f32)>,
+    flip_x: bool,
 }
 
 fn oval_alpha_mask() -> &'static [u8] {
@@ -45,8 +84,19 @@ fn oval_alpha_mask() -> &'static [u8] {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct JokerState {
+    switch_cfg: JokerSwitchConfig,
+    current_face: JokerFace,
+    prev_face: JokerFace,
+    face_blend: f32,
+    fade_duration: f32,
+    idle_timer: f32,
+    buildup_confirm_timer: f32,
+    face_hold_timer: f32,
+    switch_cooldown: f32,
+    last_cycle_bar: u32,
+
     x: f32,
     y: f32,
     vx: f32,
@@ -90,6 +140,7 @@ pub struct JokerState {
     note_lean: f32,
     melody_drift: f32,
     brightness_smooth: f32,
+    novelty_smooth: f32,
     bob_dir: f32,
     flip_x: bool,
     flip_cd: f32,
@@ -97,6 +148,7 @@ pub struct JokerState {
     last_x_bounce: f32,
     last_y_bounce: f32,
     time: f32,
+    bar_phase: f32,
     shake_x: f32,
     shake_y: f32,
     trail: [(f32, f32, f32); 2],
@@ -105,6 +157,16 @@ pub struct JokerState {
 impl JokerState {
     pub fn new() -> Self {
         Self {
+            switch_cfg: JokerSwitchConfig::default(),
+            current_face: JokerFace::Idle,
+            prev_face: JokerFace::Idle,
+            face_blend: 1.0,
+            fade_duration: 0.16,
+            idle_timer: 0.0,
+            buildup_confirm_timer: 0.0,
+            face_hold_timer: 0.0,
+            switch_cooldown: 0.0,
+            last_cycle_bar: 0,
             x: 0.5,
             y: 0.54,
             vx: 0.78,
@@ -144,6 +206,7 @@ impl JokerState {
             note_lean: 0.0,
             melody_drift: 0.0,
             brightness_smooth: 0.35,
+            novelty_smooth: 0.0,
             bob_dir: 1.0,
             flip_x: false,
             flip_cd: 0.0,
@@ -151,9 +214,124 @@ impl JokerState {
             last_x_bounce: 10.0,
             last_y_bounce: 10.0,
             time: 0.0,
+            bar_phase: 0.0,
             shake_x: 0.0,
             shake_y: 0.0,
             trail: [(0.5, 0.54, 0.0); 2],
+        }
+    }
+
+    pub fn set_switch_config(&mut self, cfg: JokerSwitchConfig) {
+        self.switch_cfg = cfg;
+    }
+
+    #[cfg(test)]
+    pub fn current_face(&self) -> JokerFace {
+        self.current_face
+    }
+
+    fn switch_face(&mut self, next: JokerFace, fade_sec: f32, bar_count: u32) {
+        if self.current_face == next {
+            return;
+        }
+        self.prev_face = self.current_face;
+        self.current_face = next;
+        self.face_blend = 0.0;
+        self.fade_duration = fade_sec.clamp(0.03, 1.0);
+        self.face_hold_timer = 0.0;
+        self.switch_cooldown = self.switch_cfg.switch_cooldown_sec;
+        self.last_cycle_bar = bar_count;
+    }
+
+    fn update_face_machine(&mut self, dt: f32, t: &MusicTelemetry, active_audio: bool) {
+        self.face_hold_timer += dt;
+        self.switch_cooldown = (self.switch_cooldown - dt).max(0.0);
+        if self.face_blend < 1.0 {
+            self.face_blend = (self.face_blend + dt / self.fade_duration.max(0.03)).min(1.0);
+        }
+
+        let cfg = self.switch_cfg.clone();
+        let is_idle_signal =
+            !active_audio || (t.music_confidence < cfg.idle_exit_confidence && t.energy < 0.14);
+
+        if is_idle_signal {
+            self.idle_timer += dt;
+            self.buildup_confirm_timer = 0.0;
+            if self.idle_timer >= cfg.idle_enter_sec && self.current_face != JokerFace::Idle {
+                self.switch_face(JokerFace::Idle, cfg.crossfade_sec, t.bar_count);
+            }
+            return;
+        }
+
+        let music_confident = t.music_confidence >= cfg.idle_exit_confidence;
+        if music_confident {
+            self.idle_timer = 0.0;
+        }
+
+        // Immediate Drop snap (bypasses cooldown for punchy sync!)
+        if active_audio
+            && (t.drop_erupted || t.drop_intensity >= cfg.drop_energy_threshold)
+            && self.current_face != JokerFace::Drop
+        {
+            self.buildup_confirm_timer = 0.0;
+            if self.face_hold_timer >= 0.45 || self.current_face == JokerFace::Idle || t.drop_erupted {
+                self.switch_face(JokerFace::Drop, 0.05, t.bar_count);
+                return;
+            }
+        }
+
+        // Exit Idle smoothly as soon as music is confirmed
+        if self.current_face == JokerFace::Idle && music_confident {
+            self.switch_face(JokerFace::Main, cfg.crossfade_sec, t.bar_count);
+            return;
+        }
+
+        // Long-drop 8-bar variation between Drop and Main faces without flickering
+        if self.current_face == JokerFace::Drop
+            && t.drop_intensity >= cfg.drop_release_threshold
+            && t.is_downbeat
+            && cfg.bar_cycle_bars > 0
+            && t.bar_count.saturating_sub(self.last_cycle_bar) >= cfg.bar_cycle_bars
+            && self.switch_cooldown <= 0.0
+        {
+            self.switch_face(JokerFace::Main, cfg.crossfade_sec, t.bar_count);
+            return;
+        }
+        if self.current_face == JokerFace::Main
+            && t.drop_intensity >= cfg.drop_energy_threshold
+            && t.is_downbeat
+            && cfg.bar_cycle_bars > 0
+            && t.bar_count.saturating_sub(self.last_cycle_bar) >= cfg.bar_cycle_bars
+            && self.switch_cooldown <= 0.0
+        {
+            self.switch_face(JokerFace::Drop, 0.06, t.bar_count);
+            return;
+        }
+
+        // Confirmed Buildup face
+        if t.mood == MusicMood::Buildup && t.buildup_charge >= 0.44 {
+            self.buildup_confirm_timer += dt;
+            if self.buildup_confirm_timer >= cfg.buildup_hold_enter_sec
+                && self.current_face != JokerFace::Buildup
+                && self.switch_cooldown <= 0.0
+                && self.face_hold_timer >= cfg.min_hold_sec * 0.5
+            {
+                self.switch_face(JokerFace::Buildup, cfg.crossfade_sec, t.bar_count);
+            }
+            return;
+        }
+        self.buildup_confirm_timer = (self.buildup_confirm_timer - dt * 1.8).max(0.0);
+
+        // Return smoothly to Main when leaving Drop/Buildup after min hold & cooldown
+        let leaving_drop =
+            self.current_face == JokerFace::Drop && t.drop_intensity < cfg.drop_release_threshold;
+        let leaving_buildup =
+            self.current_face == JokerFace::Buildup && t.mood != MusicMood::Buildup;
+        if (leaving_drop || leaving_buildup)
+            && self.face_hold_timer >= cfg.min_hold_sec
+            && self.switch_cooldown <= 0.0
+        {
+            self.switch_face(JokerFace::Main, cfg.crossfade_sec, t.bar_count);
         }
     }
 
@@ -180,6 +358,8 @@ impl JokerState {
         self.last_x_bounce += dt;
         self.last_y_bounce += dt;
 
+        self.update_face_machine(dt, t, active_audio);
+
         self.beat_pulse *= (-8.5 * dt).exp();
         self.snare_pop *= (-11.0 * dt).exp();
         self.kick_surge *= (-5.8 * dt).exp();
@@ -190,6 +370,7 @@ impl JokerState {
 
         let (mood, drop_target, buildup_target, energy, bpm, clarity, sub_target, roll_target, bright) =
             if active_audio {
+                self.bar_phase = t.bar_phase;
                 (
                     t.mood,
                     t.drop_intensity.clamp(0.0, 1.0),
@@ -207,6 +388,12 @@ impl JokerState {
         let tempo = (bpm / 120.0).clamp(0.72, 1.54);
 
         self.brightness_smooth += (bright - self.brightness_smooth) * (1.0 - (-4.0 * dt).exp());
+        let nov_target = if active_audio {
+            t.structure_novelty.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.novelty_smooth += (nov_target - self.novelty_smooth) * (1.0 - (-3.5 * dt).exp());
 
         let drop_k = if drop_target > self.drop_level {
             1.0 - (-10.0 * dt).exp()
@@ -243,7 +430,6 @@ impl JokerState {
         let in_buildup = mood == MusicMood::Buildup && !in_drop;
         let in_groove = mood == MusicMood::Groove && !in_drop && !in_buildup;
 
-        // Fresh drop eruption: elastic launch, 3D head slam, fisheye bass bulge, and drop pattern flip.
         let fresh_drop =
             active_audio && (t.drop_erupted || (mood == MusicMood::Drop && prev_mood != MusicMood::Drop));
         if fresh_drop {
@@ -273,7 +459,6 @@ impl JokerState {
             }
         }
 
-        // Kick drum: 3D forward headbang nod, 808 bulge pop, squash bounce, FloorMosh launch.
         if active_audio && t.kick_hit {
             let db_mult = if t.is_downbeat { 1.25 } else { 1.0 };
             let k = t.kick_strength.clamp(0.30, 1.0) * db_mult;
@@ -296,7 +481,6 @@ impl JokerState {
             }
         }
 
-        // PLL beat tick keeps subtle rhythmic 3D nod & FloorMosh trampoline locked to groove.
         if active_audio && t.beat_tick {
             if in_groove || in_drop {
                 self.persp_vel += 2.6 * (0.5 + 0.5 * clarity);
@@ -306,7 +490,6 @@ impl JokerState {
             }
         }
 
-        // Snare / clap: crisp CatJAM counter-shear whip, horizontal snap, expressive flip in drops.
         if active_audio && t.snare_hit {
             let s = t.snare_strength.clamp(0.30, 1.0);
             self.snare_pop = s;
@@ -320,7 +503,6 @@ impl JokerState {
             }
         }
 
-        // Hi-hats & crash cymbal micro-reactions.
         if active_audio && t.hihat_hit {
             self.hihat_shiver = (self.hihat_shiver + 0.22).min(1.0);
             self.micro_x += (self.time * 91.0).sin() * 1.2;
@@ -334,7 +516,6 @@ impl JokerState {
             self.squash_vel += 4.2;
         }
 
-        // Melodic notes & 12-bin Chroma chord shifts.
         if active_audio {
             if t.melody_note_onset > 0.15 {
                 let onset = t.melody_note_onset.clamp(0.0, 1.0);
@@ -365,7 +546,6 @@ impl JokerState {
             self.melody_drift *= (-5.0 * dt).exp();
         }
 
-        // Organic movement velocity target across moods.
         let target_speed = if in_drop {
             (1.18 + self.drop_level * 1.05) * tempo.max(0.92) + self.kick_surge * 0.55
         } else if in_buildup {
@@ -376,6 +556,8 @@ impl JokerState {
             }
         } else if in_groove {
             (0.30 + energy * 0.36 + clarity * 0.12) * tempo + self.kick_surge * 0.22
+        } else if self.current_face == JokerFace::Idle {
+            0.09
         } else {
             0.13 + energy * 0.14
         };
@@ -390,7 +572,6 @@ impl JokerState {
         let mut hit_y = false;
 
         if in_buildup {
-            // Wind-up pull toward center before drop slam.
             let pull = if active_audio && t.pre_drop_armed {
                 1.0 - (-2.8 * dt).exp()
             } else {
@@ -399,7 +580,6 @@ impl JokerState {
             self.x += (0.5 - self.x) * pull;
             self.y += (0.50 - self.y) * pull;
         } else if in_drop && self.pattern == DropPattern::FloorMosh {
-            // Continuous gravity-assisted trampoline bouncing right above the visualizer bars.
             let horiz_speed = (self.speed_smooth * 0.78).max(0.45);
             let h_dir = if self.vx >= 0.0 { 1.0 } else { -1.0 };
             self.vy += 2.6 * dt;
@@ -425,7 +605,6 @@ impl JokerState {
                 hit_y = true;
             }
         } else {
-            // Smooth curved TurboRicochet / Groove / Calm floating bounce.
             let mag = (self.vx * self.vx + self.vy * self.vy).sqrt().max(0.01);
             self.vx /= mag;
             self.vy /= mag;
@@ -500,7 +679,6 @@ impl JokerState {
             self.bulge_vel += 4.5;
         }
 
-        // Spring-damped micro offset for note hops, kick stomps, and snare whips.
         let micro_k = 145.0;
         let micro_damp = (-11.0 * dt).exp();
         self.micro_vx += -self.micro_x * micro_k * dt;
@@ -510,7 +688,6 @@ impl JokerState {
         self.micro_x = (self.micro_x + self.micro_vx * dt).clamp(-18.0, 18.0);
         self.micro_y = (self.micro_y + self.micro_vy * dt).clamp(-18.0, 18.0);
 
-        // CatJAM horizontal neck-shear spring locked to beat phase + melodic pitch.
         let shear_sway = if active_audio && (in_groove || in_drop) {
             (t.beat_phase * TAU).sin() * (0.12 + 0.14 * self.drop_level + 0.06 * clarity)
         } else {
@@ -521,7 +698,6 @@ impl JokerState {
         self.shear_vel *= (-8.5 * dt).exp();
         self.shear_x = (self.shear_x + self.shear_vel * dt).clamp(-0.42, 0.42);
 
-        // 3D forward/backward headbang keystone spring (tilts back during buildup wind-up!).
         let target_persp = if in_buildup {
             -0.24 * self.buildup_level - 0.10 * self.pre_drop_coil
         } else {
@@ -531,19 +707,16 @@ impl JokerState {
         self.persp_vel *= (-8.8 * dt).exp();
         self.persp_y = (self.persp_y + self.persp_vel * dt).clamp(-0.38, 0.42);
 
-        // 808 bass-boosted radial fisheye bulge spring.
         let target_bulge = (self.sub_rumble * (0.28 + 0.32 * self.drop_level) + self.drop_flash * 0.25)
             .clamp(0.0, 0.72);
         self.bulge_vel += (target_bulge - self.bulge) * 96.0 * dt;
         self.bulge_vel *= (-9.2 * dt).exp();
         self.bulge = (self.bulge + self.bulge_vel * dt).clamp(-0.18, 0.85);
 
-        // Elastic squash & stretch spring.
         self.squash_vel += -self.squash * 105.0 * dt;
         self.squash_vel *= (-8.6 * dt).exp();
         self.squash = (self.squash + self.squash_vel * dt).clamp(-0.72, 0.82);
 
-        // Smooth rotation spring.
         let groove_sway = if in_groove && active_audio {
             (t.beat_phase * TAU).sin() * (0.06 + 0.07 * energy + 0.05 * clarity)
         } else {
@@ -557,7 +730,6 @@ impl JokerState {
         self.angle += self.ang_vel * dt;
         self.spin_boost *= (-4.6 * dt).exp();
 
-        // Clean organic shake: subtle 808 rumble + fierce drop chaos + tight buildup anticipation.
         let rumble_amp = self.sub_rumble * (0.24 + 0.32 * self.drop_level);
         let hat_amp = self.hihat_shiver * (0.07 + 0.10 * self.drop_level);
         let (base_sx, base_sy) = if in_drop {
@@ -589,7 +761,6 @@ impl JokerState {
             + (self.time * 39.0).cos() * rumble_amp
             + (self.time * 127.0).sin() * hat_amp;
 
-        // 2 subtle motion-blur trail poses.
         let total_ang = self.angle + self.spin_boost;
         let k0 = 1.0 - (-20.0 * dt).exp();
         let k1 = 1.0 - (-10.5 * dt).exp();
@@ -633,14 +804,17 @@ impl JokerState {
             )
         };
 
+        let bar_swell = (self.bar_phase * TAU).cos() * 0.025 * self.drop_level;
         let zoom = (1.0
             + self.beat_pulse * 0.12
             + self.sub_rumble * 0.08
             + self.buildup_level * 0.14
             + self.drop_level * 0.16
             + self.drop_flash * 0.10
+            + self.novelty_smooth * 0.05
+            + bar_swell
             - self.pre_drop_coil * 0.08)
-            .clamp(0.84, 1.50);
+            .clamp(0.84, 1.52);
         let sx = zoom * (1.0 + self.squash * 0.22);
         let sy = zoom * (1.0 - self.squash * 0.18).max(0.66);
 
@@ -651,14 +825,14 @@ impl JokerState {
         let cy = (cy0 + self.micro_y * micro_scale + self.shake_y * 8.0 * scale_f)
             .clamp(top_bound + 8.0, hf - bot_bound - 8.0);
 
-        // Soft ambient palette halo (restrained, clean, never garish).
         let glow_strength = (self.drop_level * 0.24
             + self.chord_glow * 0.14
             + self.beat_pulse * 0.12
             + self.crash_flash * 0.12
+            + self.novelty_smooth * 0.08
             + self.wall_bonk * 0.10
             + self.buildup_level * 0.10)
-            .min(0.34);
+            .min(0.36);
         if glow_strength > 0.03 {
             let phase_c = (self.aura_hue_phase + self.brightness_smooth * 1.4).sin() * 0.5 + 0.5;
             let mood_tint = lerp_rgb(JOKER_PURPLE, JOKER_GREEN, phase_c);
@@ -685,54 +859,76 @@ impl JokerState {
 
         let mask = oval_alpha_mask();
         let total_ang = self.angle + self.spin_boost;
+        let rgb_a = self.prev_face.rgb();
+        let rgb_b = self.current_face.rgb();
+        let mix_b = if self.prev_face == self.current_face {
+            1.0
+        } else {
+            self.face_blend.clamp(0.0, 1.0)
+        };
 
         // 2 subtle natural motion-blur ghosts ONLY during high speed / drops.
         if self.drop_level > 0.35 || self.speed_smooth > 0.95 {
             let ghosts = [(self.trail[1], 0.10), (self.trail[0], 0.20)];
             for (pose, alpha) in ghosts {
                 let (tx, ty) = to_px(pose.0, pose.1);
-                draw_sprite_deformed(
-                    buf,
-                    w,
-                    h,
-                    mask,
-                    tx,
-                    ty,
+                let gp = DeformParams {
+                    cx: tx,
+                    cy: ty,
                     base_w,
                     base_h,
                     sx,
                     sy,
-                    pose.2,
-                    self.shear_x * 0.7,
-                    self.persp_y * 0.7,
-                    self.bulge * 0.6,
-                    alpha,
-                    Some((pal.accent, 0.20)),
-                    self.flip_x,
-                );
+                    angle: pose.2,
+                    shear_x: self.shear_x * 0.7,
+                    persp_y: self.persp_y * 0.7,
+                    bulge: self.bulge * 0.6,
+                    opacity: alpha,
+                    tint: Some((pal.accent, 0.20)),
+                    flip_x: self.flip_x,
+                };
+                draw_sprite_deformed(buf, w, h, mask, rgb_b, rgb_b, 1.0, gp);
             }
         }
 
-        draw_sprite_deformed(
-            buf,
-            w,
-            h,
-            mask,
+        let main_params = DeformParams {
             cx,
             cy,
             base_w,
             base_h,
             sx,
             sy,
-            total_ang,
-            self.shear_x,
-            self.persp_y,
-            self.bulge,
-            0.97,
-            None,
-            self.flip_x,
-        );
+            angle: total_ang,
+            shear_x: self.shear_x,
+            persp_y: self.persp_y,
+            bulge: self.bulge,
+            opacity: 0.97,
+            tint: None,
+            flip_x: self.flip_x,
+        };
+        draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, main_params);
     }
+}
+
+#[inline]
+fn sample_bilinear_rgb(rgb: &[u8], i00: usize, i10: usize, i01: usize, i11: usize, w00: f32, w10: f32, w01: f32, w11: f32) -> (f32, f32, f32) {
+    let r00 = i00 * 3;
+    let r10 = i10 * 3;
+    let r01 = i01 * 3;
+    let r11 = i11 * 3;
+    let rr = rgb[r00] as f32 * w00
+        + rgb[r10] as f32 * w10
+        + rgb[r01] as f32 * w01
+        + rgb[r11] as f32 * w11;
+    let rg = rgb[r00 + 1] as f32 * w00
+        + rgb[r10 + 1] as f32 * w10
+        + rgb[r01 + 1] as f32 * w01
+        + rgb[r11 + 1] as f32 * w11;
+    let rb = rgb[r00 + 2] as f32 * w00
+        + rgb[r10 + 2] as f32 * w10
+        + rgb[r01 + 2] as f32 * w01
+        + rgb[r11 + 2] as f32 * w11;
+    (rr, rg, rb)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -741,36 +937,27 @@ fn draw_sprite_deformed(
     w: usize,
     h: usize,
     mask: &[u8],
-    cx: f32,
-    cy: f32,
-    base_w: f32,
-    base_h: f32,
-    sx: f32,
-    sy: f32,
-    angle: f32,
-    shear_x: f32,
-    persp_y: f32,
-    bulge: f32,
-    opacity: f32,
-    tint: Option<((u8, u8, u8), f32)>,
-    flip_x: bool,
+    rgb_a: &[u8],
+    rgb_b: &[u8],
+    mix_b: f32,
+    p: DeformParams,
 ) {
-    let dw = (base_w * sx).max(4.0);
-    let dh = (base_h * sy).max(4.0);
+    let dw = (p.base_w * p.sx).max(4.0);
+    let dh = (p.base_h * p.sy).max(4.0);
     let hw = dw * 0.5;
     let hh = dh * 0.5;
-    let cos_a = angle.cos();
-    let sin_a = angle.sin();
+    let cos_a = p.angle.cos();
+    let sin_a = p.angle.sin();
 
-    let eff_hw = hw * (1.0 + persp_y.abs() * 0.55) + hh * shear_x.abs();
-    let eff_hh = hh * (1.0 + bulge.max(0.0) * 0.15);
+    let eff_hw = hw * (1.0 + p.persp_y.abs() * 0.55) + hh * p.shear_x.abs();
+    let eff_hh = hh * (1.0 + p.bulge.max(0.0) * 0.15);
     let ext_x = eff_hw * cos_a.abs() + eff_hh * sin_a.abs() + 3.0;
     let ext_y = eff_hw * sin_a.abs() + eff_hh * cos_a.abs() + 3.0;
 
-    let x0 = (cx - ext_x).floor().max(0.0) as i32;
-    let x1 = (cx + ext_x).ceil().min(w as f32 - 1.0) as i32;
-    let y0 = (cy - ext_y).floor().max(0.0) as i32;
-    let y1 = (cy + ext_y).ceil().min(h as f32 - 1.0) as i32;
+    let x0 = (p.cx - ext_x).floor().max(0.0) as i32;
+    let x1 = (p.cx + ext_x).ceil().min(w as f32 - 1.0) as i32;
+    let y0 = (p.cy - ext_y).floor().max(0.0) as i32;
+    let y1 = (p.cy + ext_y).ceil().min(h as f32 - 1.0) as i32;
 
     let inv_hw = 1.0 / hw;
     let inv_hh = 1.0 / hh;
@@ -778,11 +965,13 @@ fn draw_sprite_deformed(
     let half_sh = (JOKER_H - 1) as f32 * 0.5;
     let max_u = (JOKER_W - 1) as f32;
     let max_v = (JOKER_H - 1) as f32;
+    let crossfade = mix_b > 0.01 && mix_b < 0.99;
+    let mix_a = 1.0 - mix_b;
 
     for py in y0..=y1 {
-        let dy = py as f32 + 0.5 - cy;
+        let dy = py as f32 + 0.5 - p.cy;
         for px in x0..=x1 {
-            let dx = px as f32 + 0.5 - cx;
+            let dx = px as f32 + 0.5 - p.cx;
             let lx = dx * cos_a + dy * sin_a;
             let ly = -dx * sin_a + dy * cos_a;
 
@@ -791,14 +980,14 @@ fn draw_sprite_deformed(
                 continue;
             }
             let nx = lx * inv_hw;
-            let persp_denom = (1.0 - persp_y * ny).clamp(0.68, 1.45);
+            let persp_denom = (1.0 - p.persp_y * ny).clamp(0.68, 1.45);
             let nx_p = nx / persp_denom;
-            let nx_s = nx_p - shear_x * ny;
+            let nx_s = nx_p - p.shear_x * ny;
 
-            let (ux, vy) = if bulge > 0.005 {
+            let (ux, vy) = if p.bulge > 0.005 {
                 let r2 = nx_s * nx_s + ny * ny;
                 if r2 < 1.0 {
-                    let warp = 1.0 - bulge * 0.42 * (1.0 - r2);
+                    let warp = 1.0 - p.bulge * 0.42 * (1.0 - r2);
                     (nx_s * warp, ny * warp)
                 } else {
                     (nx_s, ny)
@@ -807,7 +996,7 @@ fn draw_sprite_deformed(
                 (nx_s, ny)
             };
 
-            let u_norm = if flip_x { -ux } else { ux };
+            let u_norm = if p.flip_x { -ux } else { ux };
             let u = (u_norm + 1.0) * half_sw;
             let v = (vy + 1.0) * half_sh;
             if u < 0.0 || v < 0.0 || u >= max_u || v >= max_v {
@@ -841,33 +1030,30 @@ fn draw_sprite_deformed(
                 continue;
             }
 
-            let r00 = i00 * 3;
-            let r10 = i10 * 3;
-            let r01 = i01 * 3;
-            let r11 = i11 * 3;
-            let rr = JOKER_RGB[r00] as f32 * w00
-                + JOKER_RGB[r10] as f32 * w10
-                + JOKER_RGB[r01] as f32 * w01
-                + JOKER_RGB[r11] as f32 * w11;
-            let rg = JOKER_RGB[r00 + 1] as f32 * w00
-                + JOKER_RGB[r10 + 1] as f32 * w10
-                + JOKER_RGB[r01 + 1] as f32 * w01
-                + JOKER_RGB[r11 + 1] as f32 * w11;
-            let rb = JOKER_RGB[r00 + 2] as f32 * w00
-                + JOKER_RGB[r10 + 2] as f32 * w10
-                + JOKER_RGB[r01 + 2] as f32 * w01
-                + JOKER_RGB[r11 + 2] as f32 * w11;
+            let (rr, rg, rb) = if crossfade {
+                let ca = sample_bilinear_rgb(rgb_a, i00, i10, i01, i11, w00, w10, w01, w11);
+                let cb = sample_bilinear_rgb(rgb_b, i00, i10, i01, i11, w00, w10, w01, w11);
+                (
+                    ca.0 * mix_a + cb.0 * mix_b,
+                    ca.1 * mix_a + cb.1 * mix_b,
+                    ca.2 * mix_a + cb.2 * mix_b,
+                )
+            } else if mix_b <= 0.01 {
+                sample_bilinear_rgb(rgb_a, i00, i10, i01, i11, w00, w10, w01, w11)
+            } else {
+                sample_bilinear_rgb(rgb_b, i00, i10, i01, i11, w00, w10, w01, w11)
+            };
 
             let raw = (
                 rr.round().clamp(0.0, 255.0) as u8,
                 rg.round().clamp(0.0, 255.0) as u8,
                 rb.round().clamp(0.0, 255.0) as u8,
             );
-            let col = match tint {
+            let col = match p.tint {
                 Some((tc, amount)) => lerp_rgb(raw, tc, amount),
                 None => raw,
             };
-            blend_px(buf, w, h, px, py, col, m * opacity);
+            blend_px(buf, w, h, px, py, col, m * p.opacity);
         }
     }
 }
@@ -878,8 +1064,12 @@ mod tests {
     use crate::theme::{CustomColors, PaletteKind};
 
     #[test]
-    fn joker_asset_size_matches_dimensions() {
-        assert_eq!(JOKER_RGB.len(), JOKER_W * JOKER_H * 3);
+    fn joker_assets_all_match_dimensions() {
+        let expected = JOKER_W * JOKER_H * 3;
+        assert_eq!(JOKER_MAIN_RGB.len(), expected);
+        assert_eq!(JOKER_IDLE_RGB.len(), expected);
+        assert_eq!(JOKER_BUILDUP_RGB.len(), expected);
+        assert_eq!(JOKER_DROP_RGB.len(), expected);
         assert_eq!(oval_alpha_mask().len(), JOKER_W * JOKER_H);
     }
 
@@ -888,6 +1078,7 @@ mod tests {
         let mut calm_j = JokerState::new();
         let calm = MusicTelemetry {
             mood: MusicMood::Calm,
+            music_confidence: 0.72,
             energy: 0.12,
             bpm: 90.0,
             ..Default::default()
@@ -902,6 +1093,7 @@ mod tests {
         let mut drop_j = JokerState::new();
         let buildup = MusicTelemetry {
             mood: MusicMood::Buildup,
+            music_confidence: 0.75,
             buildup_charge: 0.85,
             pre_drop_armed: true,
             energy: 0.40,
@@ -918,6 +1110,7 @@ mod tests {
 
         let erupt = MusicTelemetry {
             mood: MusicMood::Drop,
+            music_confidence: 0.92,
             drop_intensity: 0.98,
             drop_erupted: true,
             energy: 0.92,
@@ -950,6 +1143,7 @@ mod tests {
         let mut j = JokerState::new();
         let note_up = MusicTelemetry {
             mood: MusicMood::Groove,
+            music_confidence: 0.80,
             energy: 0.55,
             melody_pitch: 0.82,
             melody_note_onset: 0.9,
@@ -964,6 +1158,7 @@ mod tests {
 
         let snare = MusicTelemetry {
             mood: MusicMood::Drop,
+            music_confidence: 0.90,
             drop_intensity: 0.90,
             energy: 0.80,
             snare_hit: true,
@@ -1008,9 +1203,71 @@ mod tests {
     }
 
     #[test]
-    fn joker_bilinear_deformed_draws_cleanly_normal_and_mini() {
+    fn joker_switches_faces_with_idle_buildup_drop_and_cooldown() {
+        let mut j = JokerState::new();
+        assert_eq!(j.current_face(), JokerFace::Idle);
+
+        // Music resumes -> Main face
+        let groove = MusicTelemetry {
+            mood: MusicMood::Groove,
+            music_confidence: 0.80,
+            energy: 0.50,
+            ..Default::default()
+        };
+        j.update(0.03, &groove, true);
+        assert_eq!(j.current_face(), JokerFace::Main);
+
+        // Wait past cooldown, then confirm Buildup
+        for _ in 0..60 {
+            j.update(0.03, &groove, true);
+        }
+        let buildup = MusicTelemetry {
+            mood: MusicMood::Buildup,
+            music_confidence: 0.78,
+            buildup_charge: 0.72,
+            energy: 0.45,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            j.update(0.03, &buildup, true);
+        }
+        assert_eq!(j.current_face(), JokerFace::Buildup);
+
+        // Drop erupts -> instant switch to Drop face
+        let drop = MusicTelemetry {
+            mood: MusicMood::Drop,
+            music_confidence: 0.95,
+            drop_intensity: 0.92,
+            drop_erupted: true,
+            energy: 0.90,
+            ..Default::default()
+        };
+        j.update(0.02, &drop, true);
+        assert_eq!(j.current_face(), JokerFace::Drop);
+
+        // Brief calm dip must NOT immediately flicker back due to min_hold + cooldown
+        j.update(0.05, &groove, true);
+        assert_eq!(j.current_face(), JokerFace::Drop);
+
+        // Sustained silence / speech -> switches back to Idle after idle_enter_sec
+        let speech = MusicTelemetry {
+            mood: MusicMood::Calm,
+            music_confidence: 0.12,
+            energy: 0.08,
+            ..Default::default()
+        };
+        for _ in 0..55 {
+            j.update(0.03, &speech, true);
+        }
+        assert_eq!(j.current_face(), JokerFace::Idle);
+    }
+
+    #[test]
+    fn joker_single_pass_crossfade_draws_cleanly_normal_and_mini() {
         let pal = PaletteKind::Aurora.colors_with_custom(CustomColors::default());
         let mut j = JokerState::new();
+        j.prev_face = JokerFace::Main;
+        j.current_face = JokerFace::Drop;
         j.drop_level = 0.90;
         j.speed_smooth = 1.65;
         j.persp_y = 0.32;
@@ -1018,11 +1275,14 @@ mod tests {
         j.bulge = 0.55;
         j.flip_x = true;
 
-        for (w, h) in [(660usize, 250usize), (340usize, 116usize)] {
-            let mut buf = vec![0xFF0B_0E16u32; w * h];
-            let orig = buf.clone();
-            j.draw(&mut buf, w, h, 1.0, pal);
-            assert_ne!(buf, orig);
+        for mix in [0.0f32, 0.5, 1.0] {
+            j.face_blend = mix;
+            for (w, h) in [(660usize, 250usize), (340usize, 116usize)] {
+                let mut buf = vec![0xFF0B_0E16u32; w * h];
+                let orig = buf.clone();
+                j.draw(&mut buf, w, h, 1.0, pal);
+                assert_ne!(buf, orig);
+            }
         }
     }
 }
