@@ -80,9 +80,6 @@ impl BoxRc {
 
 #[derive(Clone, Copy)]
 struct Layout {
-    w: i32,
-    h: i32,
-    dpi: i32,
     pad: i32,
     header_h: i32,
     close_btn: BoxRc,
@@ -185,9 +182,6 @@ impl Layout {
         };
 
         Self {
-            w,
-            h,
-            dpi,
             pad,
             header_h,
             close_btn,
@@ -331,12 +325,12 @@ fn fill_circle(
     buf: &mut [u32],
     w: usize,
     h: usize,
-    cx: f32,
-    cy: f32,
+    center: (f32, f32),
     r: f32,
     fill: (u8, u8, u8),
     border: (u8, u8, u8),
 ) {
+    let (cx, cy) = center;
     for y in ((cy - r - 2.0).floor() as i32)..=((cy + r + 2.0).ceil() as i32) {
         for x in ((cx - r - 2.0).floor() as i32)..=((cx + r + 2.0).ceil() as i32) {
             let dx = x as f32 + 0.5 - cx;
@@ -393,7 +387,7 @@ fn draw_toggle(
         pill.l as f32 + th as f32 * 0.5
     };
     let knob_col = if on { TEXT_DARK } else { TEXT_PRI };
-    fill_circle(buf, w, h, knob_cx, (pill.t + pill.b) as f32 * 0.5, knob_r, knob_col, knob_col);
+    fill_circle(buf, w, h, (knob_cx, (pill.t + pill.b) as f32 * 0.5), knob_r, knob_col, knob_col);
 }
 
 fn load_hsv_from_swatch(slot: usize) {
@@ -586,8 +580,7 @@ unsafe fn render_settings(hwnd: HWND, hdc_screen: HDC) {
         buf,
         uw,
         uh,
-        px_sv,
-        py_sv,
+        (px_sv, py_sv),
         sc(6),
         hsv_to_rgb(cur.hue, cur.sat, cur.val),
         TEXT_PRI,
@@ -616,7 +609,7 @@ unsafe fn render_settings(hwnd: HWND, hdc_screen: HDC) {
         }
     }
     let hx = lay.hue_rect.l as f32 + (cur.hue / 360.0).clamp(0.0, 1.0) * lay.hue_rect.w() as f32;
-    fill_circle(buf, uw, uh, hx, hcy, sc(7), hsv_to_rgb(cur.hue, 0.9, 1.0), TEXT_PRI);
+    fill_circle(buf, uw, uh, (hx, hcy), sc(7), hsv_to_rgb(cur.hue, 0.9, 1.0), TEXT_PRI);
 
     // Opacity slider
     let track_h = scale(6, cur.dpi);
@@ -639,7 +632,7 @@ unsafe fn render_settings(hwnd: HWND, hdc_screen: HDC) {
     if active_track.r > active_track.l + 2 {
         fill_round_rect(buf, uw, uh, active_track, CARD_ACTIVE, CARD_ACTIVE, track_h as f32 * 0.5);
     }
-    fill_circle(buf, uw, uh, knob_x, track_cy as f32, sc(8), TEXT_PRI, CARD_ACTIVE);
+    fill_circle(buf, uw, uh, (knob_x, track_cy as f32), sc(8), TEXT_PRI, CARD_ACTIVE);
 
     // Source selector pill
     fill_round_rect(buf, uw, uh, lay.source_box, CARD, BORDER, sc(8));
@@ -884,8 +877,8 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             }
 
-            for i in 0..3 {
-                if lay.swatches[i].contains(x, y) {
+            for (i, sw) in lay.swatches.iter().enumerate() {
+                if sw.contains(x, y) {
                     load_hsv_from_swatch(i);
                     InvalidateRect(hwnd, ptr::null(), 0);
                     return 0;

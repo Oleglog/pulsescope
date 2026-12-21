@@ -282,14 +282,6 @@ pub const fn rgb(c: (u8, u8, u8)) -> u32 {
     (c.0 as u32) | ((c.1 as u32) << 8) | ((c.2 as u32) << 16)
 }
 
-pub const fn unpack_rgb(colorref: u32) -> (u8, u8, u8) {
-    (
-        (colorref & 0xFF) as u8,
-        ((colorref >> 8) & 0xFF) as u8,
-        ((colorref >> 16) & 0xFF) as u8,
-    )
-}
-
 pub fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     let k = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * k).round() as u8 };
@@ -390,9 +382,8 @@ mod tests {
     }
 
     #[test]
-    fn rgb_pack_unpack_roundtrip() {
+    fn rgb_pack() {
         assert_eq!(rgb((0x11, 0x22, 0x33)), 0x0033_2211);
-        assert_eq!(unpack_rgb(rgb((0xAA, 0xBB, 0xCC))), (0xAA, 0xBB, 0xCC));
     }
 
     #[test]
