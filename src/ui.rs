@@ -5,6 +5,7 @@ use crate::icon::create_tray_icon;
 use crate::joker::JokerState;
 use crate::lyrics::{LyricsMonitor, LyricsWindow};
 use crate::media::{MediaInfo, MediaMonitor};
+use crate::music_ai::MusicAi;
 use crate::render::{
     apply_rounded_alpha_premul_with_text_rows, composite_karaoke_mask, composite_text_mask,
     draw_bottom_scrim, gear_button_rect, mini_button_rect, render_frame_pixels, FrameView, FxState,
@@ -155,6 +156,8 @@ struct AppState {
     stt_line: String,
     available_sources: Vec<String>,
     analyzer: SpectrumAnalyzer,
+    music_ai: MusicAi,
+    last_mir_track_key: String,
     fx: FxState,
     joker: JokerState,
     samples: [f32; FFT_SIZE],
@@ -188,6 +191,7 @@ impl AppState {
         let settings = AppSettings::load_from_path(&settings_path);
         let audio = AudioCapture::start_loopback();
         audio.set_stt_enabled(settings.show_stt);
+        audio.set_mir_enabled(settings.joker_mode);
         let stt = GeminiStt::start();
         stt.configure(
             settings.show_stt,
@@ -206,6 +210,8 @@ impl AppState {
             stt_line: String::new(),
             available_sources: Vec::new(),
             analyzer: SpectrumAnalyzer::new(),
+            music_ai: MusicAi::new(),
+            last_mir_track_key: String::new(),
             fx: FxState::new(),
             joker: JokerState::new(),
             samples: [0.0; FFT_SIZE],
@@ -451,6 +457,11 @@ pub fn set_mini_mode(enabled: bool) {
 pub fn set_joker_mode(enabled: bool) {
     with_state(|s| {
         s.settings.joker_mode = enabled;
+        s.audio.set_mir_enabled(enabled);
+        if !enabled {
+            s.music_ai.reset_track();
+            s.last_mir_track_key.clear();
+        }
         s.save();
     });
 }
@@ -1078,7 +1089,21 @@ fn tick_frame(hwnd: HWND) -> f32 {
         state.analyzer.update(&state.samples, sr, dt, active);
         state.fx.update(dt, state.analyzer.bass, state.analyzer.energy);
         if state.settings.joker_mode {
-            state.joker.update(dt, &state.analyzer.features, active);
+            let track_key = if state.media_info.artist.is_empty() && state.media_info.title.is_empty() {
+                String::new()
+            } else {
+                format!("{}||{}", state.media_info.artist, state.media_info.title)
+            };
+            if !track_key.is_empty() && track_key != state.last_mir_track_key {
+                state.last_mir_track_key = track_key;
+                state.music_ai.reset_track();
+            }
+            let (mir_chunk, mir_sr) = state.audio.drain_mir_audio();
+            if !mir_chunk.is_empty() {
+                state.music_ai.push_samples(&mir_chunk, mir_sr);
+            }
+            let telemetry = state.music_ai.step_frame(dt, active);
+            state.joker.update(dt, &telemetry, active);
         }
         (dt, true)
     })

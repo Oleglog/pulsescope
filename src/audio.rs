@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 struct RingState {
     samples: VecDeque<f32>,
     stt_samples: VecDeque<f32>,
+    mir_samples: VecDeque<f32>,
     sample_rate: u32,
     last_packet: Option<Instant>,
     status_label: String,
@@ -17,21 +18,28 @@ struct RingState {
 pub struct AudioCapture {
     state: Arc<Mutex<RingState>>,
     stt_enabled: Arc<AtomicBool>,
+    mir_enabled: Arc<AtomicBool>,
     _stream: Option<Stream>,
 }
 
 impl AudioCapture {
     pub fn start_loopback() -> Self {
         let stt_enabled = Arc::new(AtomicBool::new(false));
+        let mir_enabled = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(RingState {
             samples: VecDeque::with_capacity(FFT_SIZE * 2),
             stt_samples: VecDeque::with_capacity(48_000 * 6),
+            mir_samples: VecDeque::with_capacity(24_000),
             sample_rate: 48_000,
             last_packet: None,
             status_label: "Ожидание аудио...".to_string(),
         }));
 
-        let stream = match build_loopback_stream(Arc::clone(&state), Arc::clone(&stt_enabled)) {
+        let stream = match build_loopback_stream(
+            Arc::clone(&state),
+            Arc::clone(&stt_enabled),
+            Arc::clone(&mir_enabled),
+        ) {
             Ok((s, label)) => {
                 if let Ok(mut guard) = state.lock() {
                     guard.status_label = label;
@@ -49,6 +57,7 @@ impl AudioCapture {
         Self {
             state,
             stt_enabled,
+            mir_enabled,
             _stream: stream,
         }
     }
@@ -60,6 +69,26 @@ impl AudioCapture {
                 guard.stt_samples.clear();
             }
         }
+    }
+
+    pub fn set_mir_enabled(&self, enabled: bool) {
+        let prev = self.mir_enabled.swap(enabled, Ordering::Relaxed);
+        if prev && !enabled {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.mir_samples.clear();
+            }
+        }
+    }
+
+    pub fn drain_mir_audio(&self) -> (Vec<f32>, u32) {
+        let Ok(mut guard) = self.state.lock() else {
+            return (Vec::new(), 48_000);
+        };
+        if guard.mir_samples.is_empty() {
+            return (Vec::new(), guard.sample_rate);
+        }
+        let samples: Vec<f32> = guard.mir_samples.drain(..).collect();
+        (samples, guard.sample_rate)
     }
 
     pub fn drain_stt_audio(&self) -> (Vec<f32>, u32) {
@@ -99,6 +128,7 @@ impl AudioCapture {
 fn push_interleaved<T: Sample>(
     state: &Arc<Mutex<RingState>>,
     stt_enabled: &AtomicBool,
+    mir_enabled: &AtomicBool,
     data: &[T],
     channels: usize,
     sample_rate: u32,
@@ -114,7 +144,9 @@ fn push_interleaved<T: Sample>(
     guard.sample_rate = sample_rate;
     guard.last_packet = Some(Instant::now());
     let record_stt = stt_enabled.load(Ordering::Relaxed);
+    let record_mir = mir_enabled.load(Ordering::Relaxed);
     let max_stt = (sample_rate as usize).saturating_mul(6).max(48_000);
+    let max_mir = (sample_rate as usize / 2).max(16_384);
 
     for frame in data.chunks(channels) {
         let mut mono = 0.0f32;
@@ -133,12 +165,20 @@ fn push_interleaved<T: Sample>(
             }
             guard.stt_samples.push_back(mono);
         }
+
+        if record_mir {
+            if guard.mir_samples.len() >= max_mir {
+                let _ = guard.mir_samples.pop_front();
+            }
+            guard.mir_samples.push_back(mono);
+        }
     }
 }
 
 fn build_loopback_stream(
     state: Arc<Mutex<RingState>>,
     stt_enabled: Arc<AtomicBool>,
+    mir_enabled: Arc<AtomicBool>,
 ) -> Result<(Stream, String), String> {
     let host = cpal::default_host();
     let device = host
@@ -162,9 +202,10 @@ fn build_loopback_stream(
         SampleFormat::F32 => {
             let st = Arc::clone(&state);
             let fl = Arc::clone(&stt_enabled);
+            let mf = Arc::clone(&mir_enabled);
             device.build_input_stream(
                 &config,
-                move |data: &[f32], _| push_interleaved(&st, &fl, data, channels, sample_rate),
+                move |data: &[f32], _| push_interleaved(&st, &fl, &mf, data, channels, sample_rate),
                 err_fn,
                 None,
             )
@@ -172,9 +213,10 @@ fn build_loopback_stream(
         SampleFormat::I16 => {
             let st = Arc::clone(&state);
             let fl = Arc::clone(&stt_enabled);
+            let mf = Arc::clone(&mir_enabled);
             device.build_input_stream(
                 &config,
-                move |data: &[i16], _| push_interleaved(&st, &fl, data, channels, sample_rate),
+                move |data: &[i16], _| push_interleaved(&st, &fl, &mf, data, channels, sample_rate),
                 err_fn,
                 None,
             )
@@ -182,9 +224,10 @@ fn build_loopback_stream(
         SampleFormat::U16 => {
             let st = Arc::clone(&state);
             let fl = Arc::clone(&stt_enabled);
+            let mf = Arc::clone(&mir_enabled);
             device.build_input_stream(
                 &config,
-                move |data: &[u16], _| push_interleaved(&st, &fl, data, channels, sample_rate),
+                move |data: &[u16], _| push_interleaved(&st, &fl, &mf, data, channels, sample_rate),
                 err_fn,
                 None,
             )

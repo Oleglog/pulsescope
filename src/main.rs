@@ -7,6 +7,7 @@ mod icon;
 mod joker;
 mod lyrics;
 mod media;
+mod music_ai;
 mod render;
 mod settings_ui;
 mod theme;

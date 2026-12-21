@@ -1,4 +1,4 @@
-use crate::dsp::MusicFeatures;
+use crate::music_ai::{MusicMood, MusicTelemetry};
 use crate::render::blend_px;
 use crate::theme::{lerp_rgb, Palette};
 use std::f32::consts::TAU;
@@ -47,18 +47,31 @@ pub struct JokerState {
     vx: f32,
     vy: f32,
     speed_smooth: f32,
+    kick_surge: f32,
+    sub_rumble: f32,
+    hihat_shiver: f32,
     beat_pulse: f32,
     snare_pop: f32,
+    drop_flash: f32,
+    crash_flash: f32,
+    aura_hue_phase: f32,
+    chord_glow: f32,
     drop_level: f32,
     buildup_level: f32,
+    pre_drop_coil: f32,
     note_lean: f32,
-    prev_drop: bool,
+    melody_drift: f32,
+    mood: MusicMood,
     bob_dir: f32,
     angle: f32,
     ang_vel: f32,
     spin_boost: f32,
     squash: f32,
     squash_vel: f32,
+    micro_x: f32,
+    micro_y: f32,
+    micro_vx: f32,
+    micro_vy: f32,
     wall_bonk: f32,
     last_x_bounce: f32,
     last_y_bounce: f32,
@@ -75,19 +88,32 @@ impl JokerState {
             y: 0.54,
             vx: 0.78,
             vy: 0.62,
-            speed_smooth: 0.20,
+            speed_smooth: 0.18,
+            kick_surge: 0.0,
+            sub_rumble: 0.0,
+            hihat_shiver: 0.0,
             beat_pulse: 0.0,
             snare_pop: 0.0,
+            drop_flash: 0.0,
+            crash_flash: 0.0,
+            aura_hue_phase: 0.0,
+            chord_glow: 0.0,
             drop_level: 0.0,
             buildup_level: 0.0,
+            pre_drop_coil: 0.0,
             note_lean: 0.0,
-            prev_drop: false,
+            melody_drift: 0.0,
+            mood: MusicMood::Calm,
             bob_dir: 1.0,
             angle: 0.0,
             ang_vel: 0.0,
             spin_boost: 0.0,
             squash: 0.0,
             squash_vel: 0.0,
+            micro_x: 0.0,
+            micro_y: 0.0,
+            micro_vx: 0.0,
+            micro_vy: 0.0,
             wall_bonk: 0.0,
             last_x_bounce: 10.0,
             last_y_bounce: 10.0,
@@ -98,96 +124,181 @@ impl JokerState {
         }
     }
 
-    pub fn update(&mut self, dt: f32, f: &MusicFeatures, active_audio: bool) {
+    pub fn update(&mut self, dt: f32, t: &MusicTelemetry, active_audio: bool) {
         let dt = dt.clamp(0.001, 0.08);
         self.time += dt;
         self.last_x_bounce += dt;
         self.last_y_bounce += dt;
+
         self.beat_pulse *= (-8.5 * dt).exp();
-        self.snare_pop *= (-11.0 * dt).exp();
+        self.snare_pop *= (-11.5 * dt).exp();
+        self.kick_surge *= (-5.8 * dt).exp();
+        self.drop_flash *= (-3.4 * dt).exp();
+        self.crash_flash *= (-4.8 * dt).exp();
+        self.chord_glow *= (-4.2 * dt).exp();
         self.wall_bonk *= (-6.5 * dt).exp();
 
-        let (drop_score, buildup, intensity, bpm) = if active_audio {
-            (
-                f.drop_score.clamp(0.0, 1.0),
-                f.buildup.clamp(0.0, 1.0),
-                f.intensity.clamp(0.0, 1.0),
-                f.bpm.clamp(65.0, 185.0),
-            )
+        let (mood, drop_target, buildup_target, energy, bpm, clarity, sub_target, roll_target) =
+            if active_audio {
+                (
+                    t.mood,
+                    t.drop_intensity.clamp(0.0, 1.0),
+                    t.buildup_charge.clamp(0.0, 1.0),
+                    t.energy.clamp(0.0, 1.0),
+                    t.bpm.clamp(72.0, 185.0),
+                    t.pulse_clarity.clamp(0.0, 1.0),
+                    t.sub_sustain.clamp(0.0, 1.0),
+                    t.hihat_roll.clamp(0.0, 1.0),
+                )
+            } else {
+                (MusicMood::Calm, 0.0, 0.0, 0.0, 112.0, 0.0, 0.0, 0.0)
+            };
+        let tempo = (bpm / 120.0).clamp(0.72, 1.54);
+
+        let drop_k = if drop_target > self.drop_level {
+            1.0 - (-10.5 * dt).exp()
         } else {
-            (0.0, 0.0, 0.0, 110.0)
+            1.0 - (-3.8 * dt).exp()
         };
-        let tempo = (bpm / 120.0).clamp(0.70, 1.50);
+        self.drop_level += (drop_target - self.drop_level) * drop_k;
+        self.buildup_level += (buildup_target - self.buildup_level) * (1.0 - (-4.5 * dt).exp());
 
-        let drop_k = if drop_score > self.drop_level {
-            1.0 - (-7.5 * dt).exp()
+        let sub_k = if sub_target > self.sub_rumble {
+            1.0 - (-14.0 * dt).exp()
         } else {
-            1.0 - (-2.2 * dt).exp()
+            1.0 - (-5.5 * dt).exp()
         };
-        self.drop_level += (drop_score - self.drop_level) * drop_k;
-        self.buildup_level += (buildup - self.buildup_level) * (1.0 - (-4.0 * dt).exp());
+        self.sub_rumble += (sub_target - self.sub_rumble) * sub_k;
 
-        let in_drop = self.drop_level >= 0.45;
-        let in_buildup = self.buildup_level > 0.40 && !in_drop;
-        let in_groove = !in_drop && !in_buildup && intensity >= 0.34;
+        let roll_k = if roll_target > self.hihat_shiver {
+            1.0 - (-12.0 * dt).exp()
+        } else {
+            1.0 - (-6.5 * dt).exp()
+        };
+        self.hihat_shiver += (roll_target - self.hihat_shiver) * roll_k;
 
-        // Fresh drop eruption (especially coming straight out of a buildup!)
-        if in_drop && !self.prev_drop {
-            let hype = 1.0 + self.buildup_level * 0.6;
-            self.spin_boost += self.bob_dir * TAU * hype;
-            self.squash_vel += 7.5;
-            let nudge = (self.time * 17.3).sin() * 0.55;
-            let cn = nudge.cos();
-            let sn = nudge.sin();
-            let nvx = self.vx * cn - self.vy * sn;
-            let nvy = self.vx * sn + self.vy * cn;
-            self.vx = nvx;
-            self.vy = nvy;
-        }
-        self.prev_drop = in_drop;
-
-        // Beat-locked reactions to kick, snare, and melodic pitch shifts
-        if active_audio && f.kick_hit {
-            self.beat_pulse = (0.75 + 0.35 * self.drop_level).min(1.0);
-            self.bob_dir = -self.bob_dir;
-            let rock = if in_drop { 14.5 } else { 7.2 + intensity * 4.5 };
-            self.ang_vel += self.bob_dir * rock;
-            self.squash_vel += if in_drop { 8.5 } else { 4.2 + intensity * 2.5 };
-        }
-        if active_audio && f.snare_hit {
-            self.snare_pop = 1.0;
-            self.ang_vel += -self.bob_dir * (4.0 + self.drop_level * 5.0);
-            if in_drop {
-                self.squash_vel += 3.5;
-            }
-        }
-
-        // Melodic lean tracks dominant pitch across the song
-        let target_lean = if active_audio {
-            (f.dominant_note - 0.5) * (0.16 + 0.12 * f.note_change)
+        let coil_target = if active_audio && t.pre_drop_armed {
+            1.0
         } else {
             0.0
         };
-        self.note_lean += (target_lean - self.note_lean) * (1.0 - (-6.0 * dt).exp());
+        self.pre_drop_coil += (coil_target - self.pre_drop_coil) * (1.0 - (-9.0 * dt).exp());
 
-        // Compute target DVD velocity for each of the 4 musical moods
-        let target_speed = if in_drop {
-            (0.92 + self.drop_level * 1.15) * tempo.max(0.88)
-        } else if in_buildup {
-            (0.20 + intensity * 0.25) * (1.0 - self.buildup_level * 0.55)
-        } else if in_groove {
-            (0.30 + intensity * 0.45) * tempo
+        let prev_mood = self.mood;
+        self.mood = mood;
+        let in_drop = mood == MusicMood::Drop || self.drop_level >= 0.45;
+        let in_buildup = mood == MusicMood::Buildup && !in_drop;
+        let in_groove = mood == MusicMood::Groove && !in_drop && !in_buildup;
+
+        // Instant explosive launch on fresh drop eruption.
+        if active_audio && (t.drop_erupted || (mood == MusicMood::Drop && prev_mood != MusicMood::Drop))
+        {
+            let hype = 1.25 + self.buildup_level * 0.85;
+            self.spin_boost += self.bob_dir * TAU * hype;
+            self.squash_vel += 10.0;
+            self.drop_flash = 1.0;
+            self.kick_surge = 1.0;
+            self.speed_smooth = self
+                .speed_smooth
+                .max((1.45 + drop_target * 0.75) * tempo.max(0.95));
+
+            let whip = 0.65 + (self.time * 13.7).sin() * 0.35;
+            let cw = whip.cos();
+            let sw = whip.sin();
+            let nvx = self.vx * cw - self.vy * sw;
+            let nvy = self.vx * sw + self.vy * cw;
+            self.vx = nvx;
+            self.vy = nvy;
+        }
+
+        // Kick drum: beat-locked bounce, forward surge, downbeat emphasis.
+        if active_audio && t.kick_hit {
+            let db_mult = if t.is_downbeat { 1.25 } else { 1.0 };
+            let k = t.kick_strength.clamp(0.30, 1.0) * db_mult;
+            self.beat_pulse = (0.72 * k + 0.32 * self.drop_level).min(1.0);
+            self.bob_dir = -self.bob_dir;
+            let rock = if in_drop {
+                16.0 * k
+            } else {
+                (7.0 + energy * 4.8) * k
+            };
+            self.ang_vel += self.bob_dir * rock;
+            self.squash_vel += if in_drop { 9.2 * k } else { 4.8 * k };
+            self.micro_vy += 120.0 * k;
+            self.kick_surge = (self.kick_surge + 0.55 * k).min(1.0);
+        }
+
+        // Snare / clap: opposite-direction head whip and crisp horizontal snap.
+        if active_audio && t.snare_hit {
+            let s = t.snare_strength.clamp(0.30, 1.0);
+            self.snare_pop = s;
+            self.ang_vel += -self.bob_dir * (5.2 + self.drop_level * 6.0) * s;
+            self.micro_vx += -self.bob_dir * 135.0 * s;
+            self.squash_vel += 3.2 * s;
+        }
+
+        // Hi-hats & crash cymbal micro-reactions.
+        if active_audio && t.hihat_hit {
+            self.hihat_shiver = (self.hihat_shiver + 0.24).min(1.0);
+            self.micro_x += (self.time * 91.0).sin() * 1.4;
+        }
+        if active_audio && t.crash_hit {
+            self.crash_flash = 1.0;
+            self.spin_boost += -self.bob_dir * TAU * 0.45;
+            self.micro_vy -= 85.0;
+            self.squash_vel += 4.5;
+        }
+
+        // Melodic notes & 12-bin Chroma chord shifts.
+        if active_audio {
+            if t.melody_note_onset > 0.15 {
+                let onset = t.melody_note_onset.clamp(0.0, 1.0);
+                let dir = if t.melody_delta.abs() < 0.05 {
+                    0.32
+                } else {
+                    t.melody_delta
+                };
+                self.micro_vy -= dir * 115.0 * onset;
+                self.ang_vel += dir * 5.2 * onset;
+                self.vy -= dir * 0.12 * onset;
+            }
+            let pitch_centered = t.melody_pitch.clamp(0.0, 1.0) - 0.5;
+            let target_lean = pitch_centered * (0.20 + 0.14 * energy);
+            self.note_lean += (target_lean - self.note_lean) * (1.0 - (-7.5 * dt).exp());
+            let target_drift = -pitch_centered * 9.0;
+            self.melody_drift += (target_drift - self.melody_drift) * (1.0 - (-5.0 * dt).exp());
+
+            if t.chord_change > 0.15 {
+                self.aura_hue_phase += t.chord_change * 2.4 * dt + t.chord_change * 0.18;
+                self.chord_glow = self.chord_glow.max(t.chord_change * 0.55);
+            }
         } else {
-            0.14 + intensity * 0.18
+            self.note_lean *= (-5.0 * dt).exp();
+            self.melody_drift *= (-5.0 * dt).exp();
+        }
+
+        // 4-mood DVD travel velocity with rapid launch and crisp breakdown braking.
+        let target_speed = if in_drop {
+            (1.25 + self.drop_level * 1.15) * tempo.max(0.92) + self.kick_surge * 0.65
+        } else if in_buildup {
+            if active_audio && t.pre_drop_armed {
+                0.05
+            } else {
+                (0.14 + energy * 0.16) * (1.0 - self.buildup_level * 0.65)
+            }
+        } else if in_groove {
+            (0.34 + energy * 0.42 + clarity * 0.14) * tempo + self.kick_surge * 0.25
+        } else {
+            0.14 + energy * 0.16
         };
         let speed_k = if target_speed > self.speed_smooth {
-            1.0 - (-7.5 * dt).exp()
+            1.0 - (-12.0 * dt).exp()
         } else {
-            1.0 - (-3.0 * dt).exp()
+            1.0 - (-5.5 * dt).exp()
         };
         self.speed_smooth += (target_speed - self.speed_smooth) * speed_k;
 
-        // Normalize direction vector
+        // Normalize direction vector after melodic nudge.
         let mag = (self.vx * self.vx + self.vy * self.vy).sqrt().max(0.01);
         self.vx /= mag;
         self.vy /= mag;
@@ -227,9 +338,9 @@ impl JokerState {
                 self.vy = nvy;
             }
             self.wall_bonk = 1.0;
-            self.squash_vel += 3.0 + self.drop_level * 3.5;
+            self.squash_vel += 3.2 + self.drop_level * 3.8;
             self.bob_dir = -self.bob_dir;
-            self.ang_vel += self.bob_dir * (4.5 + self.drop_level * 6.0);
+            self.ang_vel += self.bob_dir * (4.8 + self.drop_level * 6.5);
         }
         if hit_x {
             self.last_x_bounce = 0.0;
@@ -237,49 +348,72 @@ impl JokerState {
         if hit_y {
             self.last_y_bounce = 0.0;
         }
-        // DVD corner hit bonus celebratory spin!
         if (hit_x && self.last_y_bounce <= 0.14) || (hit_y && self.last_x_bounce <= 0.14) {
             self.spin_boost += TAU;
         }
 
-        // PLL groove sway + melodic lean + drop headbanging
-        let groove_sway = if in_groove {
-            (f.beat_phase * TAU).sin() * (0.08 + 0.08 * intensity)
+        // Spring-damped micro offset for note hops, kick stomps, and snare whips.
+        let micro_k = 145.0;
+        let micro_damp = (-11.0 * dt).exp();
+        self.micro_vx += -self.micro_x * micro_k * dt;
+        self.micro_vy += (self.melody_drift - self.micro_y) * micro_k * dt;
+        self.micro_vx *= micro_damp;
+        self.micro_vy *= micro_damp;
+        self.micro_x = (self.micro_x + self.micro_vx * dt).clamp(-18.0, 18.0);
+        self.micro_y = (self.micro_y + self.micro_vy * dt).clamp(-18.0, 18.0);
+
+        // PLL beat groove sway + melodic lean + drop headbanging.
+        let groove_sway = if in_groove && active_audio {
+            (t.beat_phase * TAU).sin() * (0.07 + 0.08 * energy + 0.05 * clarity)
         } else {
             0.0
         };
         let target_angle = self.note_lean
             + groove_sway
-            + self.bob_dir * (0.12 + 0.28 * self.drop_level) * self.beat_pulse;
-        self.ang_vel += (target_angle - self.angle) * 62.0 * dt;
-        self.ang_vel *= (-7.4 * dt).exp();
+            + self.bob_dir * (0.14 + 0.30 * self.drop_level) * self.beat_pulse;
+        self.ang_vel += (target_angle - self.angle) * 68.0 * dt;
+        self.ang_vel *= (-7.8 * dt).exp();
         self.angle += self.ang_vel * dt;
-        self.spin_boost *= (-4.8 * dt).exp();
+        self.spin_boost *= (-4.6 * dt).exp();
 
-        // Cartoon squash & stretch spring
-        self.squash_vel += -self.squash * 98.0 * dt;
-        self.squash_vel *= (-8.5 * dt).exp();
-        self.squash = (self.squash + self.squash_vel * dt).clamp(-0.75, 0.85);
+        // Cartoon squash & stretch spring.
+        self.squash_vel += -self.squash * 105.0 * dt;
+        self.squash_vel *= (-8.6 * dt).exp();
+        self.squash = (self.squash + self.squash_vel * dt).clamp(-0.78, 0.88);
 
-        // Tight buildup tremble OR violent chaotic drop shake
-        if in_drop {
-            let amp = (0.45 + self.drop_level * 0.95 + self.beat_pulse * 0.35).min(1.55);
-            self.shake_x = ((self.time * 51.0).sin() + 0.65 * (self.time * 83.0).cos()) * amp;
-            self.shake_y = ((self.time * 59.0).cos() + 0.65 * (self.time * 97.0).sin()) * amp;
+        // Multi-layer shake: 808 rumble + drop chaos + buildup tremble + hi-hat shiver.
+        let rumble_amp = self.sub_rumble * (0.28 + 0.34 * self.drop_level);
+        let hat_amp = self.hihat_shiver * (0.10 + 0.14 * self.drop_level);
+        let (base_sx, base_sy) = if in_drop {
+            let amp = (0.52 + self.drop_level * 1.10 + self.beat_pulse * 0.42 + self.drop_flash * 0.55)
+                .min(2.05);
+            (
+                ((self.time * 53.0).sin() + 0.65 * (self.time * 89.0).cos()) * amp,
+                ((self.time * 61.0).cos() + 0.65 * (self.time * 103.0).sin()) * amp,
+            )
         } else if in_buildup {
-            let amp = self.buildup_level * 0.42;
-            self.shake_x = (self.time * 74.0).sin() * amp;
-            self.shake_y = (self.time * 68.0).cos() * amp;
-        } else if self.beat_pulse > 0.60 || self.snare_pop > 0.70 {
-            let amp = self.beat_pulse * 0.16 + self.snare_pop * 0.12;
-            self.shake_x = (self.time * 43.0).sin() * amp;
-            self.shake_y = (self.time * 49.0).cos() * amp;
+            let amp = self.buildup_level * 0.44 + self.pre_drop_coil * 0.25;
+            (
+                (self.time * 78.0).sin() * amp,
+                (self.time * 72.0).cos() * amp,
+            )
+        } else if self.beat_pulse > 0.55 || self.snare_pop > 0.60 {
+            let amp = self.beat_pulse * 0.18 + self.snare_pop * 0.16;
+            (
+                (self.time * 43.0).sin() * amp,
+                (self.time * 49.0).cos() * amp,
+            )
         } else {
-            self.shake_x = 0.0;
-            self.shake_y = 0.0;
-        }
+            (0.0, 0.0)
+        };
+        self.shake_x = base_sx
+            + (self.time * 34.0).sin() * rumble_amp
+            + (self.time * 118.0).cos() * hat_amp;
+        self.shake_y = base_sy
+            + (self.time * 39.0).cos() * rumble_amp
+            + (self.time * 127.0).sin() * hat_amp;
 
-        // Trailing ghosts smoothly chase current pose
+        // Trailing neon ghosts chase current pose.
         let total_ang = self.angle + self.spin_boost;
         let k0 = 1.0 - (-22.0 * dt).exp();
         let k1 = 1.0 - (-12.5 * dt).exp();
@@ -329,35 +463,48 @@ impl JokerState {
             )
         };
 
-        let zoom = 1.0
+        let zoom = (1.0
             + self.beat_pulse * 0.13
+            + self.sub_rumble * 0.09
             + self.buildup_level * 0.08
-            + self.drop_level * 0.16;
+            + self.drop_level * 0.17
+            + self.drop_flash * 0.12
+            - self.pre_drop_coil * 0.09)
+            .clamp(0.84, 1.48);
         let sx = zoom * (1.0 + self.squash * 0.24);
         let sy = zoom * (1.0 - self.squash * 0.20).max(0.65);
 
         let (cx0, cy0) = to_px(self.x, self.y);
-        let cx = cx0 + self.shake_x * 8.5 * scale_f;
-        let cy = cy0 + self.shake_y * 8.5 * scale_f;
+        let micro_scale = if compact { 0.45 } else { 1.0 } * scale_f;
+        let cx = (cx0 + self.micro_x * micro_scale + self.shake_x * 8.5 * scale_f)
+            .clamp(pad_x + 8.0, wf - pad_x - 8.0);
+        let cy = (cy0 + self.micro_y * micro_scale + self.shake_y * 8.5 * scale_f)
+            .clamp(top_bound + 8.0, hf - bot_bound - 8.0);
 
-        // Neon chaotic aura behind Joker on beats, buildups, wall bonks, and drops
-        let glow_strength = (self.drop_level * 0.46
-            + self.buildup_level * 0.20
-            + self.wall_bonk * 0.26
+        // Chord-reactive neon aura behind Joker.
+        let glow_strength = (self.drop_level * 0.48
+            + self.drop_flash * 0.34
+            + self.crash_flash * 0.26
+            + self.snare_pop * 0.14
+            + self.buildup_level * 0.22
+            + self.chord_glow * 0.18
+            + self.wall_bonk * 0.24
             + self.beat_pulse * 0.18)
-            .min(0.72);
+            .min(0.84);
         if glow_strength > 0.04 {
-            let phase_c = (self.time * (2.5 + self.drop_level * 6.0)).sin();
-            let hype_col = if self.drop_level > 0.55 && phase_c > 0.35 {
+            let phase_c = (self.time * (2.5 + self.drop_level * 6.5) + self.aura_hue_phase).sin();
+            let hype_col = if self.drop_flash > 0.40 || self.crash_flash > 0.40 {
+                (255, 240, 175)
+            } else if self.drop_level > 0.50 && phase_c > 0.35 {
                 JOKER_MAGENTA
             } else if phase_c > 0.0 {
                 JOKER_GREEN
             } else {
                 JOKER_PURPLE
             };
-            let aura_col = lerp_rgb(pal.accent, hype_col, 0.70);
-            let rx = base_w * sx * 0.74;
-            let ry = base_h * sy * 0.72;
+            let aura_col = lerp_rgb(pal.accent, hype_col, 0.72);
+            let rx = base_w * sx * 0.78;
+            let ry = base_h * sy * 0.75;
             let gx0 = (cx - rx).floor().max(0.0) as i32;
             let gx1 = (cx + rx).ceil().min(wf - 1.0) as i32;
             let gy0 = (cy - ry).floor().max(0.0) as i32;
@@ -370,7 +517,7 @@ impl JokerState {
                     let d2 = nx * nx + ny2;
                     if d2 < 1.0 {
                         let f = 1.0 - d2;
-                        let a = f * f * glow_strength * 0.50;
+                        let a = f * f * glow_strength * 0.52;
                         blend_px(buf, w, h, px, py, aura_col, a);
                     }
                 }
@@ -379,12 +526,12 @@ impl JokerState {
 
         let mask = oval_alpha_mask();
 
-        // 3 translucent afterimage ghosts trailing during drops
-        if self.drop_level > 0.30 {
+        // 3 translucent afterimage ghosts trailing during drops.
+        if self.drop_level > 0.28 {
             let ghosts = [
-                (self.trail[2], 0.14 * self.drop_level, JOKER_MAGENTA),
-                (self.trail[1], 0.22 * self.drop_level, JOKER_PURPLE),
-                (self.trail[0], 0.32 * self.drop_level, JOKER_GREEN),
+                (self.trail[2], 0.16 * self.drop_level, JOKER_MAGENTA),
+                (self.trail[1], 0.24 * self.drop_level, JOKER_PURPLE),
+                (self.trail[0], 0.34 * self.drop_level, JOKER_GREEN),
             ];
             for (pose, alpha, tint) in ghosts {
                 let (tx, ty) = to_px(pose.0, pose.1);
@@ -488,12 +635,11 @@ mod tests {
     }
 
     #[test]
-    fn joker_distinguishes_calm_buildup_and_drop_moods() {
+    fn joker_moods_and_drop_eruption() {
         let mut calm_j = JokerState::new();
-        let calm = MusicFeatures {
-            intensity: 0.12,
-            drop_score: 0.05,
-            buildup: 0.0,
+        let calm = MusicTelemetry {
+            mood: MusicMood::Calm,
+            energy: 0.12,
             bpm: 90.0,
             ..Default::default()
         };
@@ -502,45 +648,96 @@ mod tests {
             assert!((0.0..=1.0).contains(&calm_j.x));
             assert!((0.0..=1.0).contains(&calm_j.y));
         }
-        assert!(calm_j.speed_smooth < 0.25);
+        assert!(calm_j.speed_smooth < 0.22);
 
         let mut drop_j = JokerState::new();
-        let buildup = MusicFeatures {
-            buildup: 0.85,
-            intensity: 0.45,
-            drop_score: 0.10,
-            bpm: 130.0,
+        let buildup = MusicTelemetry {
+            mood: MusicMood::Buildup,
+            buildup_charge: 0.85,
+            pre_drop_armed: true,
+            energy: 0.40,
+            bpm: 132.0,
             ..Default::default()
         };
-        for _ in 0..25 {
+        for _ in 0..30 {
             drop_j.update(0.025, &buildup, true);
         }
-        assert!(drop_j.buildup_level > 0.4);
-        let buildup_speed = drop_j.speed_smooth;
+        assert!(drop_j.pre_drop_coil > 0.7);
+        let coil_speed = drop_j.speed_smooth;
+        assert!(coil_speed < 0.12, "expected coiled slow speed, got {coil_speed}");
 
-        let drop = MusicFeatures {
-            drop_score: 0.95,
-            intensity: 0.90,
+        let erupt = MusicTelemetry {
+            mood: MusicMood::Drop,
+            drop_intensity: 0.98,
+            drop_erupted: true,
+            energy: 0.92,
             bpm: 145.0,
+            sub_sustain: 0.85,
             kick_hit: true,
+            kick_strength: 1.0,
+            is_downbeat: true,
             ..Default::default()
         };
-        for _ in 0..20 {
-            drop_j.update(0.025, &drop, true);
+        drop_j.update(0.016, &erupt, true);
+        let sustain = MusicTelemetry {
+            drop_erupted: false,
+            kick_hit: false,
+            is_downbeat: false,
+            ..erupt
+        };
+        for _ in 0..18 {
+            drop_j.update(0.025, &sustain, true);
         }
-        assert!(drop_j.drop_level > 0.7);
-        assert!(drop_j.speed_smooth > buildup_speed * 3.0);
+        assert!(drop_j.drop_level > 0.80);
+        assert!(drop_j.speed_smooth > 1.8);
+        assert!(drop_j.speed_smooth > coil_speed * 8.0);
         assert!(drop_j.shake_x.abs() > 0.0 || drop_j.shake_y.abs() > 0.0);
+    }
+
+    #[test]
+    fn joker_micro_note_and_drum_reactions() {
+        let mut j = JokerState::new();
+        let note_up = MusicTelemetry {
+            mood: MusicMood::Groove,
+            energy: 0.55,
+            melody_pitch: 0.82,
+            melody_note_onset: 0.9,
+            melody_delta: 0.6,
+            chord_change: 0.7,
+            ..Default::default()
+        };
+        j.update(0.02, &note_up, true);
+        assert!(j.micro_vy < -40.0, "expected upward hop velocity, got {}", j.micro_vy);
+        assert!(j.aura_hue_phase > 0.1);
+
+        let snare = MusicTelemetry {
+            mood: MusicMood::Groove,
+            energy: 0.60,
+            snare_hit: true,
+            snare_strength: 0.95,
+            hihat_hit: true,
+            hihat_roll: 0.8,
+            crash_hit: true,
+            ..Default::default()
+        };
+        j.update(0.02, &snare, true);
+        assert!(j.snare_pop > 0.7);
+        assert!(j.crash_flash > 0.8);
+        assert!(j.micro_vx.abs() > 50.0);
     }
 
     #[test]
     fn joker_draws_cleanly_at_normal_and_mini_sizes() {
         let pal = PaletteKind::Aurora.colors_with_custom(CustomColors::default());
         let mut j = JokerState::new();
-        let drop = MusicFeatures {
-            drop_score: 0.9,
-            intensity: 0.85,
+        let drop = MusicTelemetry {
+            mood: MusicMood::Drop,
+            drop_intensity: 0.92,
+            drop_erupted: true,
+            energy: 0.88,
+            sub_sustain: 0.80,
             kick_hit: true,
+            kick_strength: 0.95,
             bpm: 140.0,
             ..Default::default()
         };
