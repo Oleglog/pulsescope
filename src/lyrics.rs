@@ -4,18 +4,24 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct LrcLibResponse {
+    #[serde(rename = "trackName")]
+    track_name: Option<String>,
+    #[serde(rename = "artistName")]
+    artist_name: Option<String>,
     #[serde(rename = "syncedLyrics")]
     synced_lyrics: Option<String>,
     #[serde(rename = "plainLyrics")]
     plain_lyrics: Option<String>,
     duration: Option<f64>,
+    instrumental: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncedLine {
     pub start_ms: u64,
+    pub end_ms: Option<u64>,
     pub text: String,
     pub words: Vec<(u64, String)>,
 }
@@ -33,7 +39,10 @@ pub struct LyricsWindow {
 enum TrackLyrics {
     #[default]
     Empty,
-    Synced(Vec<SyncedLine>),
+    Synced {
+        lines: Vec<SyncedLine>,
+        ms_per_unit: f32,
+    },
     Plain {
         lines: Vec<String>,
         fallback_duration_ms: u64,
@@ -100,16 +109,19 @@ impl LyricsMonitor {
         }
     }
 
-    pub fn current_window(&self, pos_ms: u64, duration_ms: u64) -> LyricsWindow {
+    pub fn current_window(&self, pos_ms: u64, duration_ms: u64, offset_ms: i32) -> LyricsWindow {
         let Ok(guard) = self.state.lock() else {
             return LyricsWindow::default();
         };
         if !guard.enabled {
             return LyricsWindow::default();
         }
+        let adjusted_pos = (pos_ms as i64 + offset_ms as i64).max(0) as u64;
         match &guard.active_lyrics {
             TrackLyrics::Empty => LyricsWindow::default(),
-            TrackLyrics::Synced(lines) => active_lrc_window(lines, pos_ms, duration_ms),
+            TrackLyrics::Synced { lines, ms_per_unit } => {
+                active_lrc_window(lines, *ms_per_unit, adjusted_pos, duration_ms)
+            }
             TrackLyrics::Plain {
                 lines,
                 fallback_duration_ms,
@@ -119,7 +131,7 @@ impl LyricsMonitor {
                 } else {
                     *fallback_duration_ms
                 };
-                active_plain_window(lines, pos_ms, effective_dur)
+                active_plain_window(lines, adjusted_pos, effective_dur)
             }
         }
     }
@@ -187,7 +199,8 @@ fn response_to_lyrics(resp: &LrcLibResponse) -> TrackLyrics {
     if let Some(synced) = resp.synced_lyrics.as_deref() {
         let lines = parse_lrc_lines(synced);
         if !lines.is_empty() {
-            return TrackLyrics::Synced(lines);
+            let ms_per_unit = compute_track_ms_per_unit(&lines);
+            return TrackLyrics::Synced { lines, ms_per_unit };
         }
     }
     if let Some(plain) = resp.plain_lyrics.as_deref() {
@@ -212,13 +225,141 @@ fn response_to_lyrics(resp: &LrcLibResponse) -> TrackLyrics {
     TrackLyrics::Empty
 }
 
+fn clean_track_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut depth_paren = 0usize;
+    let mut depth_brack = 0usize;
+    for ch in title.chars() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' if depth_paren > 0 => depth_paren -= 1,
+            '[' => depth_brack += 1,
+            ']' if depth_brack > 0 => depth_brack -= 1,
+            _ if depth_paren == 0 && depth_brack == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let trimmed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        title.trim().to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn tokenize_lower(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn score_lrclib_candidate(item: &LrcLibResponse, artist: &str, title: &str, duration_ms: u64) -> i32 {
+    if item.instrumental == Some(true)
+        && item.synced_lyrics.as_deref().unwrap_or("").trim().is_empty()
+        && item.plain_lyrics.as_deref().unwrap_or("").trim().is_empty()
+    {
+        return -10_000;
+    }
+
+    let mut score = 0i32;
+    let req_title = title.to_lowercase();
+    let req_title_tokens = tokenize_lower(&clean_track_title(title));
+    let cand_title = item.track_name.as_deref().unwrap_or("").to_lowercase();
+    let cand_title_tokens = tokenize_lower(&cand_title);
+    if !req_title_tokens.is_empty() && !cand_title_tokens.is_empty() {
+        let matched = req_title_tokens
+            .iter()
+            .filter(|t| cand_title_tokens.contains(*t))
+            .count();
+        let ratio = matched as f32 / req_title_tokens.len() as f32;
+        if ratio >= 0.99 {
+            score += 70;
+        } else if ratio >= 0.5 {
+            score += 30;
+        } else {
+            score -= 120;
+        }
+    }
+
+    let req_artist_tokens = tokenize_lower(artist);
+    let cand_artist = item.artist_name.as_deref().unwrap_or("").to_lowercase();
+    let cand_artist_tokens = tokenize_lower(&cand_artist);
+    if !req_artist_tokens.is_empty() && !cand_artist_tokens.is_empty() {
+        let matched = req_artist_tokens
+            .iter()
+            .filter(|t| cand_artist_tokens.contains(*t))
+            .count();
+        if matched > 0 {
+            score += 45;
+        } else {
+            score -= 90;
+        }
+    }
+
+    // Penalize mismatched edition tags (slowed/live/remix/nightcore/etc.)
+    const VARIANTS: &[&str] = &[
+        "remix",
+        "live",
+        "slowed",
+        "sped up",
+        "speed up",
+        "acoustic",
+        "karaoke",
+        "instrumental",
+        "nightcore",
+    ];
+    for v in VARIANTS {
+        let in_cand = cand_title.contains(v);
+        let in_req = req_title.contains(v);
+        if in_cand && !in_req {
+            score -= 110;
+        }
+    }
+
+    // Duration matching is critical for synced subtitle accuracy
+    if duration_ms >= 10_000 {
+        if let Some(d) = item.duration.filter(|d| d.is_finite() && *d > 0.0) {
+            let diff_ms = ((d * 1000.0).round() as i64 - duration_ms as i64).abs();
+            if diff_ms <= 2_500 {
+                score += 120;
+            } else if diff_ms <= 5_000 {
+                score += 75;
+            } else if diff_ms <= 10_000 {
+                score += 25;
+            } else if diff_ms > 30_000 {
+                score -= 200;
+            } else if diff_ms > 15_000 {
+                score -= 90;
+            }
+        }
+    }
+
+    if let Some(synced) = item.synced_lyrics.as_deref() {
+        if !synced.trim().is_empty() {
+            score += 100;
+            if synced.contains('<') && synced.contains('>') {
+                score += 40;
+            }
+        }
+    } else if let Some(plain) = item.plain_lyrics.as_deref() {
+        if !plain.trim().is_empty() {
+            score += 20;
+        }
+    } else {
+        score -= 500;
+    }
+
+    score
+}
+
 fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
-        .user_agent("PulseScope/0.11.0 (https://github.com/Oleglog/pulsescope)")
+        .user_agent("PulseScope/0.12.0 (https://github.com/Oleglog/pulsescope)")
         .build();
 
-    let mut fallback_plain: Option<TrackLyrics> = None;
+    let mut candidates: Vec<LrcLibResponse> = Vec::new();
 
     if !artist.is_empty() {
         let mut url = format!(
@@ -231,12 +372,7 @@ fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
         }
         if let Ok(resp) = agent.get(&url).call() {
             if let Ok(parsed) = resp.into_json::<LrcLibResponse>() {
-                let lyr = response_to_lyrics(&parsed);
-                match lyr {
-                    TrackLyrics::Synced(_) => return lyr,
-                    TrackLyrics::Plain { .. } => fallback_plain = Some(lyr),
-                    TrackLyrics::Empty => {}
-                }
+                candidates.push(parsed);
             }
         }
     }
@@ -249,27 +385,40 @@ fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
     let search_url = format!("https://lrclib.net/api/search?q={}", url_encode(&query));
     if let Ok(resp) = agent.get(&search_url).call() {
         if let Ok(items) = resp.into_json::<Vec<LrcLibResponse>>() {
-            for item in &items {
-                let lyr = response_to_lyrics(item);
-                if matches!(lyr, TrackLyrics::Synced(_)) {
-                    return lyr;
-                }
-            }
-            if let Some(plain) = fallback_plain {
-                return plain;
-            }
-            for item in &items {
-                let lyr = response_to_lyrics(item);
-                if !matches!(lyr, TrackLyrics::Empty) {
-                    return lyr;
-                }
+            candidates.extend(items);
+        }
+    }
+
+    // Retry with cleaned title (no "(feat. ...)" / "[Official Video]") if no synced match yet
+    let cleaned_title = clean_track_title(title);
+    let has_synced = candidates
+        .iter()
+        .any(|c| c.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty()));
+    if !has_synced && cleaned_title != title.trim() && !cleaned_title.is_empty() {
+        let q2 = if artist.is_empty() {
+            cleaned_title
+        } else {
+            format!("{artist} {cleaned_title}")
+        };
+        let url2 = format!("https://lrclib.net/api/search?q={}", url_encode(&q2));
+        if let Ok(resp) = agent.get(&url2).call() {
+            if let Ok(items) = resp.into_json::<Vec<LrcLibResponse>>() {
+                candidates.extend(items);
             }
         }
     }
-    fallback_plain.unwrap_or(TrackLyrics::Empty)
+
+    candidates.sort_by_key(|c| -score_lrclib_candidate(c, artist, title, duration_ms));
+    for cand in &candidates {
+        let lyr = response_to_lyrics(cand);
+        if !matches!(lyr, TrackLyrics::Empty) {
+            return lyr;
+        }
+    }
+    TrackLyrics::Empty
 }
 
-fn parse_inline_words(raw: &str, line_start_ms: u64) -> (String, Vec<(u64, String)>) {
+fn parse_inline_words(raw: &str, line_start_ms: u64, offset_ms: i64) -> (String, Vec<(u64, String)>) {
     let mut words: Vec<(u64, String)> = Vec::new();
     let mut clean = String::with_capacity(raw.len());
     let mut found_tag = false;
@@ -284,7 +433,8 @@ fn parse_inline_words(raw: &str, line_start_ms: u64) -> (String, Vec<(u64, Strin
             break;
         };
         let tag = &after_open[..close];
-        if let Some(ms) = parse_lrc_timestamp(tag) {
+        if let Some(raw_ms) = parse_lrc_timestamp(tag) {
+            let ms = (raw_ms as i64 - offset_ms).max(0) as u64;
             if !before.is_empty() {
                 seg.push_str(before);
                 clean.push_str(before);
@@ -317,8 +467,44 @@ fn parse_inline_words(raw: &str, line_start_ms: u64) -> (String, Vec<(u64, Strin
     (normalized, words)
 }
 
+fn parse_offset_tag(tag: &str) -> Option<i64> {
+    let rest = tag.strip_prefix("offset:")?.trim();
+    rest.parse::<i64>().ok()
+}
+
+fn validate_inline_words(words: Vec<(u64, String)>) -> Vec<(u64, String)> {
+    let non_empty = words.iter().filter(|(_, s)| !s.trim().is_empty()).count();
+    if non_empty < 2 {
+        return Vec::new();
+    }
+    for pair in words.windows(2) {
+        if pair[1].0 < pair[0].0 {
+            return Vec::new();
+        }
+    }
+    let first = words.first().map(|(t, _)| *t).unwrap_or(0);
+    let last = words.last().map(|(t, _)| *t).unwrap_or(0);
+    if last <= first.saturating_add(100) {
+        return Vec::new();
+    }
+    words
+}
+
 pub fn parse_lrc_lines(raw: &str) -> Vec<SyncedLine> {
+    let mut offset_ms: i64 = 0;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Some(val) = parse_offset_tag(inner) {
+                offset_ms = val;
+            }
+        }
+    }
+
+    let shift_ts = |ms: u64| -> u64 { (ms as i64 - offset_ms).max(0) as u64 };
+
     let mut out = Vec::new();
+    let mut breaks: Vec<u64> = Vec::new();
     for line in raw.lines() {
         let mut rest = line.trim();
         let mut stamps = Vec::new();
@@ -328,29 +514,44 @@ pub fn parse_lrc_lines(raw: &str) -> Vec<SyncedLine> {
             };
             let tag = &rest[1..end];
             if let Some(ms) = parse_lrc_timestamp(tag) {
-                stamps.push(ms);
+                stamps.push(shift_ts(ms));
                 rest = rest[end + 1..].trim_start();
             } else {
                 break;
             }
         }
+        if stamps.is_empty() {
+            continue;
+        }
         let body = rest.trim();
-        if body.is_empty() || stamps.is_empty() {
+        if body.is_empty() {
+            breaks.extend(stamps);
             continue;
         }
         for ms in stamps {
-            let (text, words) = parse_inline_words(body, ms);
+            let (text, raw_words) = parse_inline_words(body, ms, offset_ms);
             if text.is_empty() {
                 continue;
             }
+            let words = validate_inline_words(raw_words);
             out.push(SyncedLine {
                 start_ms: ms,
+                end_ms: None,
                 text,
                 words,
             });
         }
     }
     out.sort_by_key(|line| line.start_ms);
+    breaks.sort_unstable();
+
+    for i in 0..out.len() {
+        let start = out[i].start_ms;
+        let next_start = out.get(i + 1).map(|l| l.start_ms).unwrap_or(u64::MAX);
+        if let Some(&brk) = breaks.iter().find(|&&b| b > start && b < next_start) {
+            out[i].end_ms = Some(brk);
+        }
+    }
     out
 }
 
@@ -368,11 +569,49 @@ fn char_timing_weight(c: char) -> f32 {
     }
 }
 
-fn singing_duration_ms(text: &str, span_ms: u64) -> u64 {
+pub fn compute_track_ms_per_unit(lines: &[SyncedLine]) -> f32 {
+    let mut rates: Vec<f32> = Vec::new();
+    for i in 0..lines.len() {
+        let units: f32 = lines[i].text.chars().map(char_timing_weight).sum();
+        if units < 4.0 {
+            continue;
+        }
+        let next_start = lines[i]
+            .end_ms
+            .or_else(|| lines.get(i + 1).map(|l| l.start_ms));
+        let Some(end) = next_start else {
+            continue;
+        };
+        let span = end.saturating_sub(lines[i].start_ms);
+        if (700..=7_500).contains(&span) {
+            rates.push(span as f32 / units);
+        }
+    }
+    if rates.len() < 3 {
+        return 125.0;
+    }
+    rates.sort_by(f32::total_cmp);
+    rates[rates.len() / 2].clamp(60.0, 230.0)
+}
+
+fn adaptive_singing_duration_ms(
+    text: &str,
+    span_ms: u64,
+    explicit_end: Option<u64>,
+    start_ms: u64,
+    ms_per_unit: f32,
+) -> u64 {
+    if let Some(end) = explicit_end {
+        return end.saturating_sub(start_ms).max(400);
+    }
     let units: f32 = text.chars().map(char_timing_weight).sum();
-    let est = (units * 135.0).clamp(1_600.0, 7_500.0) as u64;
-    let gap_target = span_ms.saturating_mul(88) / 100;
-    gap_target.min(est).max(450)
+    if span_ms <= 7_500 {
+        let est = (units * ms_per_unit * 1.18).clamp(800.0, 8_500.0) as u64;
+        let gap_target = span_ms.saturating_mul(92) / 100;
+        gap_target.min(est).max(400)
+    } else {
+        (units * ms_per_unit * 1.15).clamp(1_200.0, 6_500.0) as u64
+    }
 }
 
 pub fn word_weighted_progress(text: &str, time_t: f32) -> f32 {
@@ -438,14 +677,17 @@ fn enhanced_word_progress(words: &[(u64, String)], pos_ms: u64, line_end_ms: u64
 fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     let (min_s, sec_s) = tag.split_once(':')?;
     let mins: u64 = min_s.trim().parse().ok()?;
-    let (whole_s, frac_ms) = if let Some((w, f)) = sec_s.split_once('.') {
+    let sep = sec_s.find(['.', ':']);
+    let (whole_s, frac_ms) = if let Some(pos) = sep {
+        let w = &sec_s[..pos];
+        let f = &sec_s[pos + 1..];
         let frac = match f.len() {
             0 => 0,
             1 => f.parse::<u64>().ok()? * 100,
             2 => f.parse::<u64>().ok()? * 10,
             _ => f[..3].parse::<u64>().ok()?,
         };
-        (w.parse::<u64>().ok()?, frac)
+        (w.trim().parse::<u64>().ok()?, frac)
     } else {
         (sec_s.trim().parse::<u64>().ok()?, 0)
     };
@@ -460,7 +702,7 @@ pub fn active_plain_window(lines: &[String], pos_ms: u64, duration_ms: u64) -> L
         return LyricsWindow {
             current: lines[0].clone(),
             line_id: 1,
-            progress: 0.5,
+            progress: 1.0,
             ..Default::default()
         };
     }
@@ -472,16 +714,13 @@ pub fn active_plain_window(lines: &[String], pos_ms: u64, duration_ms: u64) -> L
     let start_ms = total_ms / 20; // 5%
     let end_ms = total_ms.saturating_mul(19) / 20; // 95%
     let span_ms = end_ms.saturating_sub(start_ms).max(1);
-    let (idx, progress) = if pos_ms <= start_ms {
-        (0, 0.0)
+    let idx = if pos_ms <= start_ms {
+        0
     } else if pos_ms >= end_ms {
-        (lines.len() - 1, 1.0)
+        lines.len() - 1
     } else {
         let rel = (pos_ms - start_ms) as f64 / span_ms as f64;
-        let scaled = rel * lines.len() as f64;
-        let i = (scaled.floor() as usize).min(lines.len() - 1);
-        let raw_p = (scaled - i as f64).clamp(0.0, 1.0) as f32;
-        (i, word_weighted_progress(&lines[i], raw_p))
+        ((rel * lines.len() as f64).floor() as usize).min(lines.len() - 1)
     };
     LyricsWindow {
         prev: if idx > 0 {
@@ -492,11 +731,17 @@ pub fn active_plain_window(lines: &[String], pos_ms: u64, duration_ms: u64) -> L
         current: lines[idx].clone(),
         next: lines.get(idx + 1).cloned().unwrap_or_default(),
         line_id: (idx + 1) as u64,
-        progress,
+        // Plain lyrics have no timestamps, so show the full line cleanly without fake sweep.
+        progress: 1.0,
     }
 }
 
-pub fn active_lrc_window(lines: &[SyncedLine], pos_ms: u64, duration_ms: u64) -> LyricsWindow {
+pub fn active_lrc_window(
+    lines: &[SyncedLine],
+    ms_per_unit: f32,
+    pos_ms: u64,
+    duration_ms: u64,
+) -> LyricsWindow {
     if lines.is_empty() {
         return LyricsWindow::default();
     }
@@ -512,6 +757,24 @@ pub fn active_lrc_window(lines: &[SyncedLine], pos_ms: u64, duration_ms: u64) ->
     }
     let cur_i = idx - 1;
     let cur = &lines[cur_i];
+    let next_text = lines
+        .get(cur_i + 1)
+        .map(|l| l.text.clone())
+        .unwrap_or_default();
+
+    // Respect explicit empty LRC break markers during instrumental solos.
+    if let Some(break_ms) = cur.end_ms {
+        if target >= break_ms {
+            return LyricsWindow {
+                prev: cur.text.clone(),
+                current: String::new(),
+                next: next_text,
+                line_id: (lines.len() + cur_i + 1) as u64,
+                progress: 0.0,
+            };
+        }
+    }
+
     let start = cur.start_ms;
     let end = lines
         .get(cur_i + 1)
@@ -519,9 +782,9 @@ pub fn active_lrc_window(lines: &[SyncedLine], pos_ms: u64, duration_ms: u64) ->
         .unwrap_or_else(|| duration_ms.max(start + 4_000));
     let span = end.saturating_sub(start).max(500);
     let progress = if !cur.words.is_empty() {
-        enhanced_word_progress(&cur.words, pos_ms, end)
+        enhanced_word_progress(&cur.words, pos_ms, cur.end_ms.unwrap_or(end))
     } else {
-        let sing_dur = singing_duration_ms(&cur.text, span);
+        let sing_dur = adaptive_singing_duration_ms(&cur.text, span, cur.end_ms, start, ms_per_unit);
         let time_t = (target.saturating_sub(start) as f32 / sing_dur as f32).clamp(0.0, 1.0);
         word_weighted_progress(&cur.text, time_t)
     };
@@ -532,10 +795,7 @@ pub fn active_lrc_window(lines: &[SyncedLine], pos_ms: u64, duration_ms: u64) ->
             String::new()
         },
         current: cur.text.clone(),
-        next: lines
-            .get(cur_i + 1)
-            .map(|l| l.text.clone())
-            .unwrap_or_default(),
+        next: next_text,
         line_id: (cur_i + 1) as u64,
         progress,
     }
@@ -548,7 +808,7 @@ pub fn active_plain_line(lines: &[String], pos_ms: u64, duration_ms: u64) -> Str
 
 #[cfg(test)]
 pub fn active_lrc_line(lines: &[SyncedLine], pos_ms: u64) -> String {
-    active_lrc_window(lines, pos_ms, 0).current
+    active_lrc_window(lines, 125.0, pos_ms, 0).current
 }
 
 #[cfg(test)]
@@ -583,33 +843,36 @@ mod tests {
         assert_eq!(lines[0].text, "Hello world");
         assert!(!lines[0].words.is_empty());
 
-        let w_start = active_lrc_window(&lines, 9_920, 20_000);
+        let w_start = active_lrc_window(&lines, 125.0, 9_920, 20_000);
         assert_eq!(w_start.current, "Hello world");
         assert!(w_start.progress < 0.05);
 
-        let w_mid = active_lrc_window(&lines, 10_920, 20_000);
+        let w_mid = active_lrc_window(&lines, 125.0, 10_920, 20_000);
         assert!(w_mid.progress > 0.45 && w_mid.progress < 0.65);
 
-        let w_end = active_lrc_window(&lines, 12_100, 20_000);
+        let w_end = active_lrc_window(&lines, 125.0, 12_100, 20_000);
         assert!((w_end.progress - 1.0).abs() < 0.01);
     }
 
     #[test]
     fn singing_progress_finishes_before_long_instrumental_gap() {
         let lrc = parse_lrc_lines("[00:10.00] Short line\n[00:45.00] After solo\n");
-        let mid = active_lrc_window(&lrc, 10_650, 60_000);
+        let mid = active_lrc_window(&lrc, 125.0, 10_500, 60_000);
         assert!(mid.progress > 0.25 && mid.progress < 0.75);
 
-        let done = active_lrc_window(&lrc, 13_000, 60_000);
+        let done = active_lrc_window(&lrc, 125.0, 13_000, 60_000);
         assert!((done.progress - 1.0).abs() < 0.01);
     }
 
     #[test]
     fn parses_plain_lyrics_and_advances_proportionally() {
         let resp = LrcLibResponse {
+            track_name: None,
+            artist_name: None,
             synced_lyrics: None,
             plain_lyrics: Some("[Куплет 1]\nLine 1\n\n[Припев]\nLine 2\nLine 3\nLine 4\n".into()),
             duration: Some(100.0),
+            instrumental: Some(false),
         };
         let TrackLyrics::Plain {
             lines,
@@ -632,12 +895,12 @@ mod tests {
     #[test]
     fn lrc_and_plain_windows_return_neighbors_and_progress() {
         let lrc = parse_lrc_lines("[00:10.00] One\n[00:20.00] Two\n[00:30.00] Three\n");
-        let w0 = active_lrc_window(&lrc, 2_000, 40_000);
+        let w0 = active_lrc_window(&lrc, 125.0, 2_000, 40_000);
         assert_eq!(w0.current, "");
         assert_eq!(w0.next, "One");
         assert_eq!(w0.line_id, 0);
 
-        let w1 = active_lrc_window(&lrc, 20_650, 40_000);
+        let w1 = active_lrc_window(&lrc, 125.0, 20_250, 40_000);
         assert_eq!(w1.prev, "One");
         assert_eq!(w1.current, "Two");
         assert_eq!(w1.next, "Three");
@@ -650,6 +913,78 @@ mod tests {
         assert_eq!(pw.current, "B");
         assert_eq!(pw.next, "C");
         assert_eq!(pw.line_id, 2);
-        assert!((pw.progress - 0.5).abs() < 0.05);
+        assert!((pw.progress - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_offset_colon_timestamps_and_instrumental_breaks() {
+        let raw = "\
+[offset:+500]\n\
+[00:10:50] First line\n\
+[00:13:00]\n\
+[00:25:00] After break\n";
+        let lines = parse_lrc_lines(raw);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].start_ms, 10_000);
+        assert_eq!(lines[0].end_ms, Some(12_500));
+        assert_eq!(lines[1].start_ms, 24_500);
+
+        let brk = active_lrc_window(&lines, 125.0, 15_000, 40_000);
+        assert_eq!(brk.prev, "First line");
+        assert_eq!(brk.current, "");
+        assert_eq!(brk.next, "After break");
+    }
+
+    #[test]
+    fn scores_lrclib_candidates_by_duration_and_rejects_slowed_remix() {
+        let good = LrcLibResponse {
+            track_name: Some("Song".into()),
+            artist_name: Some("Artist".into()),
+            synced_lyrics: Some("[00:05.00] Hi".into()),
+            plain_lyrics: None,
+            duration: Some(180.0),
+            instrumental: Some(false),
+        };
+        let slowed = LrcLibResponse {
+            track_name: Some("Song (Slowed + Reverb)".into()),
+            artist_name: Some("Artist".into()),
+            synced_lyrics: Some("[00:05.00] Hi".into()),
+            plain_lyrics: None,
+            duration: Some(215.0),
+            instrumental: Some(false),
+        };
+        let wrong_dur = LrcLibResponse {
+            track_name: Some("Song".into()),
+            artist_name: Some("Artist".into()),
+            synced_lyrics: Some("[00:05.00] Hi".into()),
+            plain_lyrics: None,
+            duration: Some(230.0),
+            instrumental: Some(false),
+        };
+
+        let s_good = score_lrclib_candidate(&good, "Artist", "Song", 181_000);
+        let s_slowed = score_lrclib_candidate(&slowed, "Artist", "Song", 181_000);
+        let s_wrong = score_lrclib_candidate(&wrong_dur, "Artist", "Song", 181_000);
+        assert!(s_good > s_slowed + 150);
+        assert!(s_good > s_wrong + 150);
+    }
+
+    #[test]
+    fn adaptive_tempo_distinguishes_fast_rap_and_slow_ballad() {
+        let fast = parse_lrc_lines(
+            "[00:00.00] Twenty chars of rap!\n\
+             [00:01.50] Twenty chars of rap!\n\
+             [00:03.00] Twenty chars of rap!\n\
+             [00:04.50] Twenty chars of rap!\n",
+        );
+        let slow = parse_lrc_lines(
+            "[00:00.00] Twenty chars ballad!\n\
+             [00:04.50] Twenty chars ballad!\n\
+             [00:09.00] Twenty chars ballad!\n\
+             [00:13.50] Twenty chars ballad!\n",
+        );
+        let fast_rate = compute_track_ms_per_unit(&fast);
+        let slow_rate = compute_track_ms_per_unit(&slow);
+        assert!(fast_rate < slow_rate - 80.0, "fast={fast_rate}, slow={slow_rate}");
     }
 }

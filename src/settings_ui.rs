@@ -52,6 +52,7 @@ enum HoverTarget {
     Palette(usize),
     Slider,
     RandBtn,
+    OffsetBox,
     SttProvider(usize),
     PasteKeyBtn,
     ClearKeyBtn,
@@ -88,6 +89,9 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
             }
         }
         2 => {
+            if lay.offset_box.contains(x, y) {
+                return HoverTarget::OffsetBox;
+            }
             for (i, r) in lay.stt_providers.iter().enumerate() {
                 if r.contains(x, y) {
                     return HoverTarget::SttProvider(i);
@@ -176,6 +180,9 @@ struct TabLayout {
     // Tab 2: Text (LRCLIB + STT: Groq Whisper / Gemini API)
     lyrics_card: BoxRc,
     tog_lyrics: BoxRc,
+    offset_box: BoxRc,
+    offset_minus: BoxRc,
+    offset_plus: BoxRc,
     stt_card: BoxRc,
     tog_stt: BoxRc,
     stt_providers: [BoxRc; 2],
@@ -280,8 +287,12 @@ impl TabLayout {
         let rand_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
         // Tab 2: Text (LRCLIB + STT: Groq Whisper / Gemini API)
-        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(82) };
+        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(104) };
         let tog_lyrics = BoxRc { l: mx, t: lyrics_card.t + s(28), r: mx + m_inner, b: lyrics_card.t + s(56) };
+        let offset_box = BoxRc { l: mx, t: tog_lyrics.b + s(8), r: mx + m_inner, b: tog_lyrics.b + s(38) };
+        let oaw = s(34);
+        let offset_minus = BoxRc { l: offset_box.l, t: offset_box.t, r: offset_box.l + oaw, b: offset_box.b };
+        let offset_plus = BoxRc { l: offset_box.r - oaw, t: offset_box.t, r: offset_box.r, b: offset_box.b };
 
         let stt_card = BoxRc { l: pad, t: lyrics_card.b + s(10), r: pad + inner, b: h - pad };
         let tog_stt = BoxRc { l: mx, t: stt_card.t + s(28), r: mx + m_inner, b: stt_card.t + s(56) };
@@ -332,6 +343,9 @@ impl TabLayout {
             rand_btn,
             lyrics_card,
             tog_lyrics,
+            offset_box,
+            offset_minus,
+            offset_plus,
             stt_card,
             tog_stt,
             stt_providers,
@@ -875,6 +889,8 @@ unsafe fn present_settings() {
                 // Lyrics card (LRCLIB)
                 fill_round(buf, uw, uh, lay.lyrics_card, CARD_BG, BORDER, sc(12));
                 draw_toggle_anim(buf, uw, uh, lay.tog_lyrics, cur.tog_anim[4], cur.dpi);
+                let ohov = cur.hover == HoverTarget::OffsetBox;
+                fill_round(buf, uw, uh, lay.offset_box, if ohov { PILL_HOVER } else { PILL_BG }, if ohov { ACCENT } else { BORDER }, sc(8));
 
                 // STT card (Groq Whisper / Gemini API)
                 fill_round(buf, uw, uh, lay.stt_card, CARD_BG, BORDER, sc(12));
@@ -991,9 +1007,16 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_semi, "Случайная палитра", lay.rand_btn.to_rect(), TEXT_PRI, DT_CENTER);
             }
             2 => {
-                draw_text(surf.dc, cur.font_small, "СУБТИТРЫ ТРЕКОВ (LRCLIB)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "СУБТИТРЫ (LRCLIB · БЕЗ КЛЮЧА)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Текст треков (синхронно)", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.t, right: lay.tog_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_lyrics.b }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Бесплатно и без ключа · строка 1", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.b, right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.b - scale(4, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_semi, "‹", lay.offset_minus.to_rect(), TEXT_MUTED, DT_CENTER);
+                draw_text(surf.dc, cur.font_semi, "›", lay.offset_plus.to_rect(), TEXT_MUTED, DT_CENTER);
+                let off_label = if settings.lyrics_offset_ms == 0 {
+                    "Сдвиг: 0.0 с".to_string()
+                } else {
+                    format!("Сдвиг: {:+.1} с (клик — сброс)", settings.lyrics_offset_ms as f32 / 1000.0)
+                };
+                draw_text(surf.dc, cur.font_small, &off_label, RECT { left: lay.offset_minus.r, top: lay.offset_box.t, right: lay.offset_plus.l, bottom: lay.offset_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
 
                 draw_text(surf.dc, cur.font_small, "РАСПОЗНАВАНИЕ РЕЧИ", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(7, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Только речь и разговоры", RECT { left: lay.tog_stt.l, top: lay.tog_stt.t, right: lay.tog_stt.r - scale(48, cur.dpi), bottom: lay.tog_stt.b }, TEXT_PRI, DT_LEFT);
@@ -1273,6 +1296,21 @@ unsafe extern "system" fn settings_wnd_proc(
                     let (settings, _) = ui::current_settings_and_sources();
                     if lay.tog_lyrics.contains(x, y) {
                         ui::set_show_lyrics(!settings.show_lyrics);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.offset_minus.contains(x, y) {
+                        ui::adjust_lyrics_offset(-100);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.offset_plus.contains(x, y) {
+                        ui::adjust_lyrics_offset(100);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.offset_box.contains(x, y) {
+                        ui::reset_lyrics_offset();
                         sync_settings_ui();
                         return 0;
                     }
@@ -1610,6 +1648,8 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, w, h, sx, sy), HoverTarget::Slider);
         let (rx, ry) = center(lay.rand_btn);
         assert_eq!(hit_hover(&lay, 1, w, h, rx, ry), HoverTarget::RandBtn);
+        let (ox, oy) = center(lay.offset_box);
+        assert_eq!(hit_hover(&lay, 2, w, h, ox, oy), HoverTarget::OffsetBox);
         let (p0x, p0y) = center(lay.stt_providers[0]);
         assert_eq!(hit_hover(&lay, 2, w, h, p0x, p0y), HoverTarget::SttProvider(0));
         let (p1x, p1y) = center(lay.stt_providers[1]);
@@ -1672,6 +1712,7 @@ mod tests {
                 ("close", lay.close_btn),
                 ("tab_bar", lay.tab_bar),
                 ("tog_lyrics", lay.tog_lyrics),
+                ("offset_box", lay.offset_box),
                 ("tog_stt", lay.tog_stt),
                 ("stt_prov0", lay.stt_providers[0]),
                 ("stt_prov1", lay.stt_providers[1]),

@@ -332,6 +332,20 @@ pub fn set_show_lyrics(show: bool) {
     });
 }
 
+pub fn adjust_lyrics_offset(delta_ms: i32) {
+    with_state(|s| {
+        s.settings.lyrics_offset_ms = (s.settings.lyrics_offset_ms + delta_ms).clamp(-3000, 3000);
+        s.save();
+    });
+}
+
+pub fn reset_lyrics_offset() {
+    with_state(|s| {
+        s.settings.lyrics_offset_ms = 0;
+        s.save();
+    });
+}
+
 pub fn set_show_stt(show: bool) {
     with_state(|s| {
         s.settings.show_stt = show;
@@ -1014,6 +1028,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             let next_win = state.lyrics.current_window(
                 state.media_info.estimated_position_ms(),
                 state.media_info.duration_ms,
+                state.settings.lyrics_offset_ms,
             );
             if next_win.line_id != state.lyric_window.line_id && next_win.line_id > 0 {
                 state.lyric_scroll = 1.0;
@@ -1063,9 +1078,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
         state.analyzer.update(&state.samples, sr, dt, active);
         state.fx.update(dt, state.analyzer.bass, state.analyzer.energy);
         if state.settings.joker_mode {
-            state
-                .joker
-                .update(dt, state.analyzer.bass, state.analyzer.energy, active);
+            state.joker.update(dt, &state.analyzer.features, active);
         }
         (dt, true)
     })

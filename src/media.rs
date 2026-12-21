@@ -68,8 +68,8 @@ fn resolve_timeline(
 ) -> (u64, u64, TimelineAnchor) {
     let stale_lut = prev.is_some_and(|p| {
         p.track_key == track_key
-            && raw_pos_ms != p.raw_pos_ms
             && last_updated_100ns == p.last_updated_100ns
+            && (raw_pos_ms != p.raw_pos_ms || is_playing != p.is_playing)
     });
     let lut_valid = !stale_lut
         && last_updated_100ns > FILETIME_EPOCH_OFFSET_100NS
@@ -77,13 +77,22 @@ fn resolve_timeline(
         && (((now_ft_100ns - last_updated_100ns) / 10_000) as u64) < 86_400_000;
 
     let (anchor_pos_ms, anchor_mono_ms) = if lut_valid {
-        let age_ms = ((now_ft_100ns - last_updated_100ns) / 10_000) as u64;
-        let pos = if is_playing {
-            raw_pos_ms.saturating_add(age_ms)
+        if let Some(p) = prev.filter(|p| {
+            p.track_key == track_key
+                && p.raw_pos_ms == raw_pos_ms
+                && p.last_updated_100ns == last_updated_100ns
+                && p.is_playing == is_playing
+        }) {
+            (p.anchor_pos_ms, p.anchor_mono_ms)
         } else {
-            raw_pos_ms
-        };
-        (pos, now_mono_ms)
+            let age_ms = ((now_ft_100ns - last_updated_100ns) / 10_000) as u64;
+            let pos = if is_playing {
+                raw_pos_ms.saturating_add(age_ms)
+            } else {
+                raw_pos_ms
+            };
+            (pos, now_mono_ms)
+        }
     } else if let Some(p) = prev.filter(|p| p.track_key == track_key && raw_pos_ms == p.raw_pos_ms)
     {
         if is_playing == p.is_playing {
@@ -626,5 +635,35 @@ mod tests {
         let (next_pos, next_ts, _) =
             resolve_timeline(Some(&a1), "a||t2", 45_000, 0, true, 3_000, 0);
         assert_eq!((next_pos, next_ts), (45_000, 3_000));
+    }
+
+    #[test]
+    fn resolve_timeline_does_not_jump_after_pause_with_stale_last_updated_time() {
+        let base_ft = FILETIME_EPOCH_OFFSET_100NS + 1_700_000_000_000_000;
+        let (_, _, a0) = resolve_timeline(None, "a||t", 10_000, base_ft, true, 1_000, base_ft);
+
+        // Player paused at 15s (now_mono = 6_000) without updating LastUpdatedTime
+        let (p_pos, p_ts, a1) = resolve_timeline(
+            Some(&a0),
+            "a||t",
+            10_000,
+            base_ft,
+            false,
+            6_000,
+            base_ft + 5_000 * 10_000,
+        );
+        assert_eq!((p_pos, p_ts), (15_000, 6_000));
+
+        // Player resumed 20s later (now_mono = 26_000) still with stale LastUpdatedTime
+        let (r_pos, r_ts, _) = resolve_timeline(
+            Some(&a1),
+            "a||t",
+            10_000,
+            base_ft,
+            true,
+            26_000,
+            base_ft + 25_000 * 10_000,
+        );
+        assert_eq!((r_pos, r_ts), (15_000, 26_000));
     }
 }

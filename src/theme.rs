@@ -111,6 +111,8 @@ pub struct AppSettings {
     pub mini_mode: bool,
     #[serde(default)]
     pub joker_mode: bool,
+    #[serde(default)]
+    pub lyrics_offset_ms: i32,
 }
 
 fn default_opacity_pct() -> u8 {
@@ -139,6 +141,7 @@ impl Default for AppSettings {
             click_through: false,
             mini_mode: false,
             joker_mode: false,
+            lyrics_offset_ms: 0,
         }
     }
 }
@@ -159,6 +162,7 @@ impl AppSettings {
         };
         let mut s: Self = serde_json::from_str(&data).unwrap_or_default();
         s.opacity_pct = s.opacity_pct.clamp(35, 100);
+        s.lyrics_offset_ms = s.lyrics_offset_ms.clamp(-3000, 3000);
         s
     }
 
@@ -429,6 +433,7 @@ mod tests {
             click_through: false,
             mini_mode: true,
             joker_mode: true,
+            lyrics_offset_ms: -200,
         };
         s.save_to_path(&path).unwrap();
         let loaded = AppSettings::load_from_path(&path);
