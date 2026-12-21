@@ -1030,7 +1030,7 @@ pub fn composite_karaoke_mask(
     // Pass 1: subtle drop shadow and soft glow halo on the sung portion
     for my in 0..mh {
         let dy = dst_y0 + my as i32;
-        if dy < c0 - 1 || dy >= c1 + 1 {
+        if dy < c0 - 1 || dy > c1 {
             continue;
         }
         let mrow = my * mw;
