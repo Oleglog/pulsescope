@@ -1,56 +1,57 @@
+use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
 use crate::theme::{hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, PaletteKind, VizMode};
 use crate::ui;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
-    FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
-    TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
+    HBITMAP, HDC, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, HTCAPTION, HWND_TOPMOST,
-    IDC_ARROW, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW,
+    RegisterClassW, SetForegroundWindow, ShowWindow, UpdateLayeredWindow, HMENU, IDC_ARROW,
+    SW_HIDE, SW_SHOW, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
-const BASE_W: i32 = 416;
-const BASE_H: i32 = 602;
+const BASE_W: i32 = 408;
+const BASE_H: i32 = 432;
 
-const BG: (u8, u8, u8) = (22, 24, 31);
-const CARD: (u8, u8, u8) = (34, 36, 46);
-const CARD_ACTIVE: (u8, u8, u8) = (96, 205, 255);
-const BORDER: (u8, u8, u8) = (56, 60, 76);
+const BG_TOP: (u8, u8, u8) = (20, 22, 30);
+const BG_BOT: (u8, u8, u8) = (15, 16, 23);
+const CARD_BG: (u8, u8, u8) = (28, 31, 42);
+const PILL_BG: (u8, u8, u8) = (38, 41, 56);
+const PILL_HOVER: (u8, u8, u8) = (50, 54, 72);
+const BORDER: (u8, u8, u8) = (56, 62, 82);
+const ACCENT: (u8, u8, u8) = (96, 205, 255);
 const TEXT_PRI: (u8, u8, u8) = (242, 245, 252);
-const TEXT_MUTED: (u8, u8, u8) = (152, 158, 178);
+const TEXT_MUTED: (u8, u8, u8) = (152, 160, 182);
 const TEXT_DARK: (u8, u8, u8) = (10, 14, 22);
-const EXIT_BG: (u8, u8, u8) = (72, 30, 38);
+const EXIT_BG: (u8, u8, u8) = (68, 28, 36);
 const EXIT_BORDER: (u8, u8, u8) = (146, 56, 68);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragTarget {
     None,
+    Header { grab_dx: i32, grab_dy: i32 },
     Opacity,
     ColorSv,
     ColorHue,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct BoxRc {
     l: i32,
     t: i32,
@@ -76,146 +77,242 @@ impl BoxRc {
             bottom: self.b,
         }
     }
+    #[cfg(test)]
+    fn overlaps(self, other: Self) -> bool {
+        self.l < other.r && self.r > other.l && self.t < other.b && self.b > other.t
+    }
 }
 
-#[derive(Clone, Copy)]
-struct Layout {
+struct TabLayout {
     pad: i32,
     header_h: i32,
     close_btn: BoxRc,
-    modes: [BoxRc; 3],
+    tab_bar: BoxRc,
+    tabs: [BoxRc; 3],
+    // Tab 0: Effect
+    mode_card: BoxRc,
+    modes: [BoxRc; 4],
+    pal_card: BoxRc,
     pals: [BoxRc; 6],
+    alpha_card: BoxRc,
+    slider_rect: BoxRc,
+    // Tab 1: Colors
+    grad_preview: BoxRc,
     swatches: [BoxRc; 3],
     sv_rect: BoxRc,
     hue_rect: BoxRc,
-    slider_rect: BoxRc,
-    source_prev: BoxRc,
+    rand_btn: BoxRc,
+    // Tab 2: Window
+    source_card: BoxRc,
     source_box: BoxRc,
+    source_prev: BoxRc,
     source_next: BoxRc,
-    toggles: [BoxRc; 4],
+    tog_media: BoxRc,
+    win_card: BoxRc,
+    tog_mini: BoxRc,
+    tog_topmost: BoxRc,
+    tog_ct: BoxRc,
     exit_btn: BoxRc,
-    y_mode_lbl: i32,
-    y_pal_lbl: i32,
-    y_swatch_lbl: i32,
-    y_alpha_lbl: i32,
-    y_source_lbl: i32,
 }
 
-impl Layout {
+impl TabLayout {
     fn compute(w: i32, h: i32, dpi: i32) -> Self {
         let s = |v: i32| (v * dpi + 48) / 96;
-        let pad = s(20);
+        let pad = s(18);
         let inner = w - pad * 2;
         let gap = s(8);
-        let header_h = s(42);
-        let close_sz = s(26);
+        let header_h = s(44);
+        let csz = s(26);
         let close_btn = BoxRc {
-            l: w - s(14) - close_sz,
-            t: s(8),
-            r: w - s(14),
-            b: s(8) + close_sz,
+            l: w - pad - csz,
+            t: s(9),
+            r: w - pad,
+            b: s(9) + csz,
         };
 
-        let mut y = header_h + s(6);
-        let y_mode_lbl = y;
-        y += s(22);
-        let mw = (inner - gap * 2) / 3;
-        let modes = [
-            BoxRc { l: pad, t: y, r: pad + mw, b: y + s(32) },
-            BoxRc { l: pad + mw + gap, t: y, r: pad + mw * 2 + gap, b: y + s(32) },
-            BoxRc { l: pad + (mw + gap) * 2, t: y, r: pad + inner, b: y + s(32) },
-        ];
-        y += s(44);
-
-        let y_pal_lbl = y;
-        y += s(22);
-        let pw = (inner - gap * 2) / 3;
-        let pals = [
-            BoxRc { l: pad, t: y, r: pad + pw, b: y + s(30) },
-            BoxRc { l: pad + pw + gap, t: y, r: pad + pw * 2 + gap, b: y + s(30) },
-            BoxRc { l: pad + (pw + gap) * 2, t: y, r: pad + inner, b: y + s(30) },
-            BoxRc { l: pad, t: y + s(36), r: pad + pw, b: y + s(66) },
-            BoxRc { l: pad + pw + gap, t: y + s(36), r: pad + pw * 2 + gap, b: y + s(66) },
-            BoxRc { l: pad + (pw + gap) * 2, t: y + s(36), r: pad + inner, b: y + s(66) },
-        ];
-        y += s(78);
-
-        let y_swatch_lbl = y;
-        y += s(20);
-        let swatches = [
-            BoxRc { l: pad, t: y, r: pad + pw, b: y + s(28) },
-            BoxRc { l: pad + pw + gap, t: y, r: pad + pw * 2 + gap, b: y + s(28) },
-            BoxRc { l: pad + (pw + gap) * 2, t: y, r: pad + inner, b: y + s(28) },
-        ];
-        y += s(36);
-
-        let sv_rect = BoxRc { l: pad, t: y, r: pad + inner, b: y + s(86) };
-        y += s(94);
-        let hue_rect = BoxRc { l: pad, t: y, r: pad + inner, b: y + s(16) };
-        y += s(28);
-
-        let y_alpha_lbl = y;
-        y += s(24);
-        let slider_rect = BoxRc { l: pad, t: y, r: pad + inner, b: y + s(22) };
-        y += s(32);
-
-        let y_source_lbl = y;
-        y += s(22);
-        let source_box = BoxRc { l: pad, t: y, r: pad + inner, b: y + s(32) };
-        let arrow_w = s(32);
-        let source_prev = BoxRc { l: pad, t: y, r: pad + arrow_w, b: y + s(32) };
-        let source_next = BoxRc { l: pad + inner - arrow_w, t: y, r: pad + inner, b: y + s(32) };
-        y += s(44);
-
-        let row_h = s(28);
-        let toggles = [
-            BoxRc { l: pad, t: y, r: pad + inner, b: y + row_h },
-            BoxRc { l: pad, t: y + row_h + s(4), r: pad + inner, b: y + row_h * 2 + s(4) },
-            BoxRc { l: pad, t: y + (row_h + s(4)) * 2, r: pad + inner, b: y + row_h * 3 + s(8) },
-            BoxRc { l: pad, t: y + (row_h + s(4)) * 3, r: pad + inner, b: y + row_h * 4 + s(12) },
-        ];
-        let exit_btn = BoxRc {
+        let tab_bar = BoxRc {
             l: pad,
-            t: h - pad - s(34),
+            t: header_h + s(2),
             r: pad + inner,
-            b: h - pad,
+            b: header_h + s(34),
         };
+        let tab_pad = s(3);
+        let tw = (inner - tab_pad * 2) / 3;
+        let tabs = [
+            BoxRc { l: tab_bar.l + tab_pad, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw, b: tab_bar.b - tab_pad },
+            BoxRc { l: tab_bar.l + tab_pad + tw, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 2, b: tab_bar.b - tab_pad },
+            BoxRc { l: tab_bar.l + tab_pad + tw * 2, t: tab_bar.t + tab_pad, r: tab_bar.r - tab_pad, b: tab_bar.b - tab_pad },
+        ];
+
+        let top = tab_bar.b + s(12);
+
+        // Tab 0: Effect
+        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(112) };
+        let m_inner = inner - s(24);
+        let mw = (m_inner - gap) / 2;
+        let mx = pad + s(12);
+        let my = mode_card.t + s(32);
+        let modes = [
+            BoxRc { l: mx, t: my, r: mx + mw, b: my + s(32) },
+            BoxRc { l: mx + mw + gap, t: my, r: mx + m_inner, b: my + s(32) },
+            BoxRc { l: mx, t: my + s(38), r: mx + mw, b: my + s(70) },
+            BoxRc { l: mx + mw + gap, t: my + s(38), r: mx + m_inner, b: my + s(70) },
+        ];
+
+        let pal_card = BoxRc { l: pad, t: mode_card.b + s(10), r: pad + inner, b: mode_card.b + s(126) };
+        let pw = (m_inner - gap * 2) / 3;
+        let py = pal_card.t + s(32);
+        let pals = [
+            BoxRc { l: mx, t: py, r: mx + pw, b: py + s(32) },
+            BoxRc { l: mx + pw + gap, t: py, r: mx + pw * 2 + gap, b: py + s(32) },
+            BoxRc { l: mx + (pw + gap) * 2, t: py, r: mx + m_inner, b: py + s(32) },
+            BoxRc { l: mx, t: py + s(40), r: mx + pw, b: py + s(72) },
+            BoxRc { l: mx + pw + gap, t: py + s(40), r: mx + pw * 2 + gap, b: py + s(72) },
+            BoxRc { l: mx + (pw + gap) * 2, t: py + s(40), r: mx + m_inner, b: py + s(72) },
+        ];
+
+        let alpha_card = BoxRc { l: pad, t: pal_card.b + s(10), r: pad + inner, b: h - pad };
+        let slider_rect = BoxRc {
+            l: mx,
+            t: alpha_card.t + s(36),
+            r: mx + m_inner,
+            b: alpha_card.t + s(62),
+        };
+
+        // Tab 1: Colors
+        let grad_preview = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(28) };
+        let sw_w = (inner - gap * 2) / 3;
+        let sw_y = grad_preview.b + s(10);
+        let swatches = [
+            BoxRc { l: pad, t: sw_y, r: pad + sw_w, b: sw_y + s(38) },
+            BoxRc { l: pad + sw_w + gap, t: sw_y, r: pad + sw_w * 2 + gap, b: sw_y + s(38) },
+            BoxRc { l: pad + (sw_w + gap) * 2, t: sw_y, r: pad + inner, b: sw_y + s(38) },
+        ];
+        let sv_rect = BoxRc { l: pad, t: sw_y + s(48), r: pad + inner, b: sw_y + s(200) };
+        let hue_rect = BoxRc { l: pad, t: sv_rect.b + s(10), r: pad + inner, b: sv_rect.b + s(28) };
+        let rand_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
+
+        // Tab 2: Window
+        let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(112) };
+        let source_box = BoxRc { l: mx, t: source_card.t + s(32), r: mx + m_inner, b: source_card.t + s(64) };
+        let aw = s(32);
+        let source_prev = BoxRc { l: source_box.l, t: source_box.t, r: source_box.l + aw, b: source_box.b };
+        let source_next = BoxRc { l: source_box.r - aw, t: source_box.t, r: source_box.r, b: source_box.b };
+        let tog_media = BoxRc { l: mx, t: source_box.b + s(10), r: mx + m_inner, b: source_box.b + s(38) };
+
+        let win_card = BoxRc { l: pad, t: source_card.b + s(10), r: pad + inner, b: source_card.b + s(144) };
+        let wy = win_card.t + s(32);
+        let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(30) };
+        let tog_topmost = BoxRc { l: mx, t: wy + s(34), r: mx + m_inner, b: wy + s(64) };
+        let tog_ct = BoxRc { l: mx, t: wy + s(68), r: mx + m_inner, b: wy + s(98) };
+
+        let exit_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
         Self {
             pad,
             header_h,
             close_btn,
+            tab_bar,
+            tabs,
+            mode_card,
             modes,
+            pal_card,
             pals,
+            alpha_card,
+            slider_rect,
+            grad_preview,
             swatches,
             sv_rect,
             hue_rect,
-            slider_rect,
-            source_prev,
+            rand_btn,
+            source_card,
             source_box,
+            source_prev,
             source_next,
-            toggles,
+            tog_media,
+            win_card,
+            tog_mini,
+            tog_topmost,
+            tog_ct,
             exit_btn,
-            y_mode_lbl,
-            y_pal_lbl,
-            y_swatch_lbl,
-            y_alpha_lbl,
-            y_source_lbl,
         }
+    }
+}
+
+struct DibBuf {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: *mut c_void,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl DibBuf {
+    unsafe fn new(screen_dc: HDC, w: i32, h: i32) -> Option<Self> {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+        let mut bits: *mut c_void = ptr::null_mut();
+        let dc = CreateCompatibleDC(screen_dc);
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            DeleteDC(dc);
+            return None;
+        }
+        let old_bmp = SelectObject(dc, bmp);
+        Some(Self {
+            dc,
+            bmp,
+            old_bmp,
+            bits: bits as *mut u32,
+            w,
+            h,
+        })
+    }
+
+    unsafe fn destroy(self) {
+        SelectObject(self.dc, self.old_bmp);
+        DeleteObject(self.bmp);
+        DeleteDC(self.dc);
     }
 }
 
 #[derive(Clone, Copy)]
 struct SettingsState {
     hwnd: HWND,
+    win_x: i32,
+    win_y: i32,
+    win_w: i32,
+    win_h: i32,
+    dpi: i32,
+    visible: bool,
+    dirty: bool,
     font_reg: HFONT,
     font_semi: HFONT,
     font_title: HFONT,
-    dpi: i32,
+    font_small: HFONT,
+    active_tab: usize,
+    tab_anim: f32,
     active_swatch: usize,
     hue: f32,
     sat: f32,
     val: f32,
+    hover_x: i32,
+    hover_y: i32,
+    tog_anim: [f32; 4],
     drag: DragTarget,
 }
 
@@ -223,14 +320,26 @@ impl SettingsState {
     const fn empty() -> Self {
         Self {
             hwnd: ptr::null_mut(),
+            win_x: 160,
+            win_y: 160,
+            win_w: BASE_W,
+            win_h: BASE_H,
+            dpi: 96,
+            visible: false,
+            dirty: false,
             font_reg: ptr::null_mut(),
             font_semi: ptr::null_mut(),
             font_title: ptr::null_mut(),
-            dpi: 96,
+            font_small: ptr::null_mut(),
+            active_tab: 0,
+            tab_anim: 0.0,
             active_swatch: 1,
             hue: 199.0,
             sat: 0.77,
             val: 0.97,
+            hover_x: -100,
+            hover_y: -100,
+            tog_anim: [1.0, 0.0, 1.0, 0.0],
             drag: DragTarget::None,
         }
     }
@@ -238,6 +347,7 @@ impl SettingsState {
 
 thread_local! {
     static STATE: Cell<SettingsState> = const { Cell::new(SettingsState::empty()) };
+    static SURFACE: std::cell::RefCell<Option<DibBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 fn st() -> SettingsState {
@@ -256,51 +366,7 @@ fn scale(px: i32, dpi: i32) -> i32 {
     (px * dpi + 48) / 96
 }
 
-#[inline]
-fn pack_px(c: (u8, u8, u8)) -> u32 {
-    ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32)
-}
-
-#[inline]
-fn blend_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, col: (u8, u8, u8), alpha: f32) {
-    if x < 0 || y < 0 || alpha <= 0.002 {
-        return;
-    }
-    let ux = x as usize;
-    let uy = y as usize;
-    if ux >= w || uy >= h {
-        return;
-    }
-    let idx = uy * w + ux;
-    let dst = buf[idx];
-    let dr = ((dst >> 16) & 0xFF) as f32;
-    let dg = ((dst >> 8) & 0xFF) as f32;
-    let db = (dst & 0xFF) as f32;
-    let a = alpha.clamp(0.0, 1.0);
-    let inv = 1.0 - a;
-    buf[idx] = pack_px((
-        (dr * inv + col.0 as f32 * a).round() as u8,
-        (dg * inv + col.1 as f32 * a).round() as u8,
-        (db * inv + col.2 as f32 * a).round() as u8,
-    ));
-}
-
-#[inline]
-fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hw - r);
-    let qy = (py - cy).abs() - (hh - r);
-    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-fn fill_round_rect(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    rc: BoxRc,
-    fill: (u8, u8, u8),
-    border: (u8, u8, u8),
-    radius: f32,
-) {
+fn fill_round(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, fill: (u8, u8, u8), border: (u8, u8, u8), radius: f32) {
     let cx = (rc.l + rc.r) as f32 * 0.5;
     let cy = (rc.t + rc.b) as f32 * 0.5;
     let hw = rc.w() as f32 * 0.5;
@@ -311,8 +377,7 @@ fn fill_round_rect(
         for x in (rc.l - 1)..=(rc.r + 1) {
             let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
             if d < 1.0 {
-                let cov = (0.75 - d).clamp(0.0, 1.0);
-                blend_px(buf, w, h, x, y, fill, cov);
+                blend_px(buf, w, h, x, y, fill, (0.75 - d).clamp(0.0, 1.0));
                 if d.abs() < 1.0 {
                     blend_px(buf, w, h, x, y, border, (1.0 - d.abs()).clamp(0.0, 1.0) * 0.85);
                 }
@@ -321,15 +386,7 @@ fn fill_round_rect(
     }
 }
 
-fn fill_circle(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    center: (f32, f32),
-    r: f32,
-    fill: (u8, u8, u8),
-    border: (u8, u8, u8),
-) {
+fn fill_circle(buf: &mut [u32], w: usize, h: usize, center: (f32, f32), r: f32, fill: (u8, u8, u8), border: (u8, u8, u8)) {
     let (cx, cy) = center;
     for y in ((cy - r - 2.0).floor() as i32)..=((cy + r + 2.0).ceil() as i32) {
         for x in ((cx - r - 2.0).floor() as i32)..=((cx + r + 2.0).ceil() as i32) {
@@ -346,6 +403,42 @@ fn fill_circle(
     }
 }
 
+fn fill_gradient_bar(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, pal: PaletteKind, custom: crate::theme::CustomColors, radius: f32) {
+    let cx = (rc.l + rc.r) as f32 * 0.5;
+    let cy = (rc.t + rc.b) as f32 * 0.5;
+    let hw = rc.w() as f32 * 0.5;
+    let hh = rc.h() as f32 * 0.5;
+    let r = radius.min(hw).min(hh);
+    for y in rc.t..=rc.b {
+        let fy = y as f32 + 0.5;
+        for x in rc.l..=rc.r {
+            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
+            if d < 0.8 {
+                let t = ((x - rc.l) as f32 / rc.w() as f32).clamp(0.0, 1.0);
+                let col = pal.sample_color_with_custom(custom, t, 0.72, 0.5);
+                blend_px(buf, w, h, x, y, col, (0.75 - d).clamp(0.0, 1.0));
+            }
+        }
+    }
+}
+
+fn draw_toggle_anim(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, anim: f32, dpi: i32) {
+    let tw = scale(42, dpi);
+    let th = scale(22, dpi);
+    let top = rc.t + (rc.h() - th) / 2;
+    let pill = BoxRc { l: rc.r - tw, t: top, r: rc.r, b: top + th };
+    let a = anim.clamp(0.0, 1.0);
+    let fill = lerp_rgb((50, 54, 70), ACCENT, a);
+    let border = lerp_rgb(BORDER, ACCENT, a);
+    fill_round(buf, w, h, pill, fill, border, th as f32 * 0.5);
+    let kr = th as f32 * 0.5 - scale(3, dpi) as f32;
+    let x0 = pill.l as f32 + th as f32 * 0.5;
+    let x1 = pill.r as f32 - th as f32 * 0.5;
+    let kcx = x0 + (x1 - x0) * a;
+    let kcol = lerp_rgb(TEXT_PRI, TEXT_DARK, a);
+    fill_circle(buf, w, h, (kcx, (pill.t + pill.b) as f32 * 0.5), kr, kcol, kcol);
+}
+
 fn draw_text(hdc: HDC, font: HFONT, text: &str, rc: RECT, color: (u8, u8, u8), flags: u32) {
     unsafe {
         let old = SelectObject(hdc, font);
@@ -355,39 +448,6 @@ fn draw_text(hdc: HDC, font: HFONT, text: &str, rc: RECT, color: (u8, u8, u8), f
         DrawTextW(hdc, w.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         SelectObject(hdc, old);
     }
-}
-
-fn draw_toggle(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    rc: BoxRc,
-    on: bool,
-    dpi: i32,
-) {
-    let tw = scale(42, dpi);
-    let th = scale(22, dpi);
-    let top = rc.t + (rc.h() - th) / 2;
-    let pill = BoxRc {
-        l: rc.r - tw,
-        t: top,
-        r: rc.r,
-        b: top + th,
-    };
-    let (fill, border) = if on {
-        (CARD_ACTIVE, CARD_ACTIVE)
-    } else {
-        ((48, 52, 66), BORDER)
-    };
-    fill_round_rect(buf, w, h, pill, fill, border, th as f32 * 0.5);
-    let knob_r = th as f32 * 0.5 - scale(3, dpi) as f32;
-    let knob_cx = if on {
-        pill.r as f32 - th as f32 * 0.5
-    } else {
-        pill.l as f32 + th as f32 * 0.5
-    };
-    let knob_col = if on { TEXT_DARK } else { TEXT_PRI };
-    fill_circle(buf, w, h, (knob_cx, (pill.t + pill.b) as f32 * 0.5), knob_r, knob_col, knob_col);
 }
 
 fn load_hsv_from_swatch(slot: usize) {
@@ -403,34 +463,47 @@ fn load_hsv_from_swatch(slot: usize) {
     cur.hue = h;
     cur.sat = s;
     cur.val = v;
+    cur.dirty = true;
     set_st(cur);
 }
 
-fn apply_picker_color() {
-    let cur = st();
-    let col = hsv_to_rgb(cur.hue, cur.sat, cur.val);
-    ui::set_custom_color(cur.active_swatch, col);
-}
-
-fn update_drag(lay: &Layout, x: i32, y: i32) {
+fn update_drag(lay: &TabLayout, x: i32, y: i32, persist: bool) {
     let mut cur = st();
     match cur.drag {
+        DragTarget::Header { grab_dx, grab_dy } => {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+            }
+            cur.win_x = pt.x - grab_dx;
+            cur.win_y = pt.y - grab_dy;
+            cur.dirty = true;
+            set_st(cur);
+        }
         DragTarget::Opacity => {
             let t = ((x - lay.slider_rect.l) as f32 / lay.slider_rect.w() as f32).clamp(0.0, 1.0);
             let pct = (35.0 + t * 65.0).round() as u8;
-            ui::set_opacity_pct(pct);
+            ui::set_opacity_pct(pct, persist);
+            cur.dirty = true;
+            set_st(cur);
         }
         DragTarget::ColorSv => {
             cur.sat = ((x - lay.sv_rect.l) as f32 / lay.sv_rect.w() as f32).clamp(0.0, 1.0);
             cur.val = 1.0 - ((y - lay.sv_rect.t) as f32 / lay.sv_rect.h() as f32).clamp(0.0, 1.0);
+            let col = hsv_to_rgb(cur.hue, cur.sat, cur.val);
+            let slot = cur.active_swatch;
+            cur.dirty = true;
             set_st(cur);
-            apply_picker_color();
+            ui::set_custom_color(slot, col, persist);
         }
         DragTarget::ColorHue => {
             let t = ((x - lay.hue_rect.l) as f32 / lay.hue_rect.w() as f32).clamp(0.0, 1.0);
             cur.hue = t * 359.9;
+            let col = hsv_to_rgb(cur.hue, cur.sat, cur.val);
+            let slot = cur.active_swatch;
+            cur.dirty = true;
             set_st(cur);
-            apply_picker_color();
+            ui::set_custom_color(slot, col, persist);
         }
         DragTarget::None => {}
     }
@@ -439,7 +512,7 @@ fn update_drag(lay: &Layout, x: i32, y: i32) {
 fn cycle_source(dir: isize) {
     let (settings, sources) = ui::current_settings_and_sources();
     let mut options: Vec<String> = Vec::with_capacity(sources.len() + 1);
-    options.push(String::new()); // Auto
+    options.push(String::new());
     for name in sources {
         if !options.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
             options.push(name);
@@ -453,371 +526,370 @@ fn cycle_source(dir: isize) {
     ui::set_preferred_source(options[next].clone());
 }
 
-unsafe fn render_settings(hwnd: HWND, hdc_screen: HDC) {
-    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    GetClientRect(hwnd, &mut rc);
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
+unsafe fn present_settings() {
+    let cur = st();
+    if cur.hwnd.is_null() || !cur.visible {
+        return;
+    }
+    let w = cur.win_w;
+    let h = cur.win_h;
     if w <= 0 || h <= 0 {
         return;
     }
-
-    let cur = st();
-    let lay = Layout::compute(w, h, cur.dpi);
+    let lay = TabLayout::compute(w, h, cur.dpi);
     let (settings, _) = ui::current_settings_and_sources();
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
-        },
-        bmiColors: [std::mem::zeroed()],
-    };
-    let mut bits_ptr: *mut c_void = ptr::null_mut();
-    let mem_dc = CreateCompatibleDC(hdc_screen);
-    let dib: HBITMAP =
-        CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, ptr::null_mut(), 0);
-    if dib.is_null() || bits_ptr.is_null() {
-        if !dib.is_null() {
-            DeleteObject(dib);
-        }
-        DeleteDC(mem_dc);
+    let screen_dc = GetDC(ptr::null_mut());
+    if screen_dc.is_null() {
         return;
     }
-    let old_bmp = SelectObject(mem_dc, dib);
-    let buf = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (w * h) as usize);
-    let uw = w as usize;
-    let uh = h as usize;
-    let sc = |v: i32| scale(v, cur.dpi) as f32;
 
-    buf.fill(pack_px(BG));
+    SURFACE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let needs_new = opt.as_ref().map(|s| s.w != w || s.h != h).unwrap_or(true);
+        if needs_new {
+            if let Some(old) = opt.take() {
+                old.destroy();
+            }
+            *opt = DibBuf::new(screen_dc, w, h);
+        }
+        let Some(surf) = opt.as_ref() else {
+            return;
+        };
 
-    // Close button
-    fill_round_rect(buf, uw, uh, lay.close_btn, CARD, BORDER, sc(8));
+        let buf = std::slice::from_raw_parts_mut(surf.bits, (w * h) as usize);
+        let uw = w as usize;
+        let uh = h as usize;
+        let sc = |v: i32| scale(v, cur.dpi) as f32;
 
-    // Mode buttons
-    let mode_vals = [VizMode::Bars, VizMode::Mirror, VizMode::Radial];
-    for (i, &m) in mode_vals.iter().enumerate() {
-        let on = settings.mode == m;
-        fill_round_rect(
-            buf,
-            uw,
-            uh,
-            lay.modes[i],
-            if on { CARD_ACTIVE } else { CARD },
-            if on { CARD_ACTIVE } else { BORDER },
-            sc(8),
-        );
-    }
+        // Soft vertical gradient backdrop
+        for y in 0..h {
+            let t = y as f32 / h as f32;
+            let px = pack_px(lerp_rgb(BG_TOP, BG_BOT, t).0, lerp_rgb(BG_TOP, BG_BOT, t).1, lerp_rgb(BG_TOP, BG_BOT, t).2);
+            let row = y as usize * uw;
+            buf[row..row + uw].fill(px);
+        }
 
-    // Palette buttons
-    let pal_vals = [
-        PaletteKind::Aurora,
-        PaletteKind::Cyberpunk,
-        PaletteKind::Solar,
-        PaletteKind::Ocean,
-        PaletteKind::Prism,
-        PaletteKind::Custom,
-    ];
-    for (i, &p) in pal_vals.iter().enumerate() {
-        let on = settings.palette == p;
-        fill_round_rect(
-            buf,
-            uw,
-            uh,
-            lay.pals[i],
-            if on { CARD_ACTIVE } else { CARD },
-            if on { CARD_ACTIVE } else { BORDER },
-            sc(8),
-        );
-    }
+        // Close button
+        let close_fill = if lay.close_btn.contains(cur.hover_x, cur.hover_y) { PILL_HOVER } else { CARD_BG };
+        fill_round(buf, uw, uh, lay.close_btn, close_fill, BORDER, sc(8));
 
-    // 3 custom swatches
-    let swatch_cols = [
-        settings.custom_colors.stop_a,
-        settings.custom_colors.stop_b,
-        settings.custom_colors.stop_c,
-    ];
-    for (i, &col) in swatch_cols.iter().enumerate() {
-        let bcol = if i == cur.active_swatch { TEXT_PRI } else { BORDER };
-        fill_round_rect(buf, uw, uh, lay.swatches[i], col, bcol, sc(8));
-    }
+        // Segmented tab control with sliding accent pill
+        fill_round(buf, uw, uh, lay.tab_bar, CARD_BG, BORDER, sc(10));
+        let tab_w = lay.tabs[0].w() as f32;
+        let pill_l = (lay.tabs[0].l as f32 + cur.tab_anim * tab_w).round() as i32;
+        let active_pill = BoxRc {
+            l: pill_l,
+            t: lay.tabs[0].t,
+            r: pill_l + lay.tabs[0].w(),
+            b: lay.tabs[0].b,
+        };
+        fill_round(buf, uw, uh, active_pill, ACCENT, ACCENT, sc(8));
 
-    // 2D Saturation / Value square
-    let sv_r = sc(8);
-    let sv_cx = (lay.sv_rect.l + lay.sv_rect.r) as f32 * 0.5;
-    let sv_cy = (lay.sv_rect.t + lay.sv_rect.b) as f32 * 0.5;
-    for y in lay.sv_rect.t..lay.sv_rect.b {
-        let v = 1.0 - (y - lay.sv_rect.t) as f32 / lay.sv_rect.h() as f32;
-        for x in lay.sv_rect.l..lay.sv_rect.r {
-            let d = sd_round_rect(
-                x as f32 + 0.5,
-                y as f32 + 0.5,
-                sv_cx,
-                sv_cy,
-                lay.sv_rect.w() as f32 * 0.5,
-                lay.sv_rect.h() as f32 * 0.5,
-                sv_r,
-            );
-            if d < 0.8 {
-                let sat = (x - lay.sv_rect.l) as f32 / lay.sv_rect.w() as f32;
-                let col = hsv_to_rgb(cur.hue, sat, v);
-                blend_px(buf, uw, uh, x, y, col, (0.75 - d).clamp(0.0, 1.0));
-                if d.abs() < 1.0 {
-                    blend_px(buf, uw, uh, x, y, BORDER, (1.0 - d.abs()).clamp(0.0, 1.0) * 0.8);
+        let pal_vals = [
+            PaletteKind::Aurora,
+            PaletteKind::Cyberpunk,
+            PaletteKind::Solar,
+            PaletteKind::Ocean,
+            PaletteKind::Prism,
+            PaletteKind::Custom,
+        ];
+        let mode_vals = [VizMode::Bars, VizMode::Mirror, VizMode::Radial, VizMode::Particles];
+
+        match cur.active_tab {
+            0 => {
+                // Mode card
+                fill_round(buf, uw, uh, lay.mode_card, CARD_BG, BORDER, sc(12));
+                for (i, &m) in mode_vals.iter().enumerate() {
+                    let on = settings.mode == m;
+                    let hov = lay.modes[i].contains(cur.hover_x, cur.hover_y);
+                    let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
+                    let bcol = if on { ACCENT } else { BORDER };
+                    fill_round(buf, uw, uh, lay.modes[i], fill, bcol, sc(8));
+                }
+
+                // Palette card with live mini gradient strips inside each pill
+                fill_round(buf, uw, uh, lay.pal_card, CARD_BG, BORDER, sc(12));
+                for (i, &p) in pal_vals.iter().enumerate() {
+                    let on = settings.palette == p;
+                    let hov = lay.pals[i].contains(cur.hover_x, cur.hover_y);
+                    let fill = if on { (52, 62, 86) } else if hov { PILL_HOVER } else { PILL_BG };
+                    let bcol = if on { ACCENT } else { BORDER };
+                    fill_round(buf, uw, uh, lay.pals[i], fill, bcol, sc(8));
+                    let strip = BoxRc {
+                        l: lay.pals[i].l + scale(8, cur.dpi),
+                        t: lay.pals[i].b - scale(7, cur.dpi),
+                        r: lay.pals[i].r - scale(8, cur.dpi),
+                        b: lay.pals[i].b - scale(3, cur.dpi),
+                    };
+                    fill_gradient_bar(buf, uw, uh, strip, p, settings.custom_colors, sc(2));
+                }
+
+                // Opacity card
+                fill_round(buf, uw, uh, lay.alpha_card, CARD_BG, BORDER, sc(12));
+                let th = scale(6, cur.dpi);
+                let cy = (lay.slider_rect.t + lay.slider_rect.b) / 2;
+                let track = BoxRc { l: lay.slider_rect.l, t: cy - th / 2, r: lay.slider_rect.r, b: cy + th / 2 };
+                let frac = ((settings.opacity_pct as f32 - 35.0) / 65.0).clamp(0.0, 1.0);
+                let kx = track.l as f32 + frac * track.w() as f32;
+                fill_round(buf, uw, uh, track, PILL_BG, BORDER, th as f32 * 0.5);
+                let fill_tr = BoxRc { l: track.l, t: track.t, r: kx.round() as i32, b: track.b };
+                if fill_tr.r > fill_tr.l + 2 {
+                    fill_round(buf, uw, uh, fill_tr, ACCENT, ACCENT, th as f32 * 0.5);
+                }
+                let kr = if cur.drag == DragTarget::Opacity || lay.slider_rect.contains(cur.hover_x, cur.hover_y) {
+                    sc(9)
+                } else {
+                    sc(7)
+                };
+                fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
+            }
+            1 => {
+                // Live 3-stop gradient preview bar
+                fill_gradient_bar(buf, uw, uh, lay.grad_preview, PaletteKind::Custom, settings.custom_colors, sc(9));
+
+                let cols = [
+                    settings.custom_colors.stop_a,
+                    settings.custom_colors.stop_b,
+                    settings.custom_colors.stop_c,
+                ];
+                for (i, &c) in cols.iter().enumerate() {
+                    let bcol = if i == cur.active_swatch { TEXT_PRI } else { BORDER };
+                    fill_round(buf, uw, uh, lay.swatches[i], c, bcol, sc(9));
+                }
+
+                // 2D SV square
+                let sv_r = sc(10);
+                let scx = (lay.sv_rect.l + lay.sv_rect.r) as f32 * 0.5;
+                let scy = (lay.sv_rect.t + lay.sv_rect.b) as f32 * 0.5;
+                for y in lay.sv_rect.t..lay.sv_rect.b {
+                    let v = 1.0 - (y - lay.sv_rect.t) as f32 / lay.sv_rect.h() as f32;
+                    for x in lay.sv_rect.l..lay.sv_rect.r {
+                        let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, scx, scy, lay.sv_rect.w() as f32 * 0.5, lay.sv_rect.h() as f32 * 0.5, sv_r);
+                        if d < 0.8 {
+                            let s = (x - lay.sv_rect.l) as f32 / lay.sv_rect.w() as f32;
+                            blend_px(buf, uw, uh, x, y, hsv_to_rgb(cur.hue, s, v), (0.75 - d).clamp(0.0, 1.0));
+                        }
+                    }
+                }
+                let px_sv = lay.sv_rect.l as f32 + cur.sat * lay.sv_rect.w() as f32;
+                let py_sv = lay.sv_rect.t as f32 + (1.0 - cur.val) * lay.sv_rect.h() as f32;
+                fill_circle(buf, uw, uh, (px_sv, py_sv), sc(7), hsv_to_rgb(cur.hue, cur.sat, cur.val), TEXT_PRI);
+
+                // Hue slider
+                let hr = lay.hue_rect.h() as f32 * 0.5;
+                let hcx = (lay.hue_rect.l + lay.hue_rect.r) as f32 * 0.5;
+                let hcy = (lay.hue_rect.t + lay.hue_rect.b) as f32 * 0.5;
+                for y in lay.hue_rect.t..lay.hue_rect.b {
+                    for x in lay.hue_rect.l..lay.hue_rect.r {
+                        let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, hcx, hcy, lay.hue_rect.w() as f32 * 0.5, hr, hr);
+                        if d < 0.8 {
+                            let t = (x - lay.hue_rect.l) as f32 / lay.hue_rect.w() as f32;
+                            blend_px(buf, uw, uh, x, y, hsv_to_rgb(t * 360.0, 0.9, 1.0), (0.75 - d).clamp(0.0, 1.0));
+                        }
+                    }
+                }
+                let hx = lay.hue_rect.l as f32 + (cur.hue / 360.0).clamp(0.0, 1.0) * lay.hue_rect.w() as f32;
+                fill_circle(buf, uw, uh, (hx, hcy), sc(8), hsv_to_rgb(cur.hue, 0.9, 1.0), TEXT_PRI);
+
+                let rhov = lay.rand_btn.contains(cur.hover_x, cur.hover_y);
+                fill_round(buf, uw, uh, lay.rand_btn, if rhov { PILL_HOVER } else { CARD_BG }, if rhov { ACCENT } else { BORDER }, sc(10));
+            }
+            _ => {
+                // Source card
+                fill_round(buf, uw, uh, lay.source_card, CARD_BG, BORDER, sc(12));
+                let sh = lay.source_box.contains(cur.hover_x, cur.hover_y);
+                fill_round(buf, uw, uh, lay.source_box, if sh { PILL_HOVER } else { PILL_BG }, BORDER, sc(8));
+                draw_toggle_anim(buf, uw, uh, lay.tog_media, cur.tog_anim[0], cur.dpi);
+
+                // Window card
+                fill_round(buf, uw, uh, lay.win_card, CARD_BG, BORDER, sc(12));
+                draw_toggle_anim(buf, uw, uh, lay.tog_mini, cur.tog_anim[1], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_topmost, cur.tog_anim[2], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_ct, cur.tog_anim[3], cur.dpi);
+
+                let ehov = lay.exit_btn.contains(cur.hover_x, cur.hover_y);
+                fill_round(buf, uw, uh, lay.exit_btn, if ehov { (98, 36, 44) } else { EXIT_BG }, EXIT_BORDER, sc(10));
+            }
+        }
+
+        // Crisp outer 18px border
+        let wr = sc(18).min((w.min(h) as f32) * 0.45);
+        for y in 0..h {
+            if y > 20 && y < h - 20 {
+                blend_px(buf, uw, uh, 0, y, BORDER, 0.85);
+                blend_px(buf, uw, uh, w - 1, y, BORDER, 0.85);
+                continue;
+            }
+            for x in 0..w {
+                let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, w as f32 * 0.5, h as f32 * 0.5, w as f32 * 0.5 - 0.8, h as f32 * 0.5 - 0.8, wr);
+                if d.abs() < 1.1 {
+                    blend_px(buf, uw, uh, x, y, lerp_rgb(BORDER, ACCENT, 0.14), (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.9);
                 }
             }
         }
-    }
-    let px_sv = lay.sv_rect.l as f32 + cur.sat * lay.sv_rect.w() as f32;
-    let py_sv = lay.sv_rect.t as f32 + (1.0 - cur.val) * lay.sv_rect.h() as f32;
-    fill_circle(
-        buf,
-        uw,
-        uh,
-        (px_sv, py_sv),
-        sc(6),
-        hsv_to_rgb(cur.hue, cur.sat, cur.val),
-        TEXT_PRI,
-    );
 
-    // Rainbow Hue bar
-    let hr = lay.hue_rect.h() as f32 * 0.5;
-    let hcx = (lay.hue_rect.l + lay.hue_rect.r) as f32 * 0.5;
-    let hcy = (lay.hue_rect.t + lay.hue_rect.b) as f32 * 0.5;
-    for y in lay.hue_rect.t..lay.hue_rect.b {
-        for x in lay.hue_rect.l..lay.hue_rect.r {
-            let d = sd_round_rect(
-                x as f32 + 0.5,
-                y as f32 + 0.5,
-                hcx,
-                hcy,
-                lay.hue_rect.w() as f32 * 0.5,
-                hr,
-                hr,
-            );
-            if d < 0.8 {
-                let t = (x - lay.hue_rect.l) as f32 / lay.hue_rect.w() as f32;
-                let col = hsv_to_rgb(t * 360.0, 0.9, 1.0);
-                blend_px(buf, uw, uh, x, y, col, (0.75 - d).clamp(0.0, 1.0));
-            }
-        }
-    }
-    let hx = lay.hue_rect.l as f32 + (cur.hue / 360.0).clamp(0.0, 1.0) * lay.hue_rect.w() as f32;
-    fill_circle(buf, uw, uh, (hx, hcy), sc(7), hsv_to_rgb(cur.hue, 0.9, 1.0), TEXT_PRI);
-
-    // Opacity slider
-    let track_h = scale(6, cur.dpi);
-    let track_cy = (lay.slider_rect.t + lay.slider_rect.b) / 2;
-    let track = BoxRc {
-        l: lay.slider_rect.l,
-        t: track_cy - track_h / 2,
-        r: lay.slider_rect.r,
-        b: track_cy + track_h / 2,
-    };
-    let frac = ((settings.opacity_pct as f32 - 35.0) / 65.0).clamp(0.0, 1.0);
-    let knob_x = track.l as f32 + frac * track.w() as f32;
-    fill_round_rect(buf, uw, uh, track, (48, 52, 66), BORDER, track_h as f32 * 0.5);
-    let active_track = BoxRc {
-        l: track.l,
-        t: track.t,
-        r: knob_x.round() as i32,
-        b: track.b,
-    };
-    if active_track.r > active_track.l + 2 {
-        fill_round_rect(buf, uw, uh, active_track, CARD_ACTIVE, CARD_ACTIVE, track_h as f32 * 0.5);
-    }
-    fill_circle(buf, uw, uh, (knob_x, track_cy as f32), sc(8), TEXT_PRI, CARD_ACTIVE);
-
-    // Source selector pill
-    fill_round_rect(buf, uw, uh, lay.source_box, CARD, BORDER, sc(8));
-
-    // Toggles
-    draw_toggle(buf, uw, uh, lay.toggles[0], settings.show_media, cur.dpi);
-    draw_toggle(buf, uw, uh, lay.toggles[1], settings.mini_mode, cur.dpi);
-    draw_toggle(buf, uw, uh, lay.toggles[2], settings.topmost, cur.dpi);
-    draw_toggle(buf, uw, uh, lay.toggles[3], settings.click_through, cur.dpi);
-
-    // Exit button
-    fill_round_rect(buf, uw, uh, lay.exit_btn, EXIT_BG, EXIT_BORDER, sc(8));
-
-    // Outer 16px anti-aliased window border
-    let wr = sc(16).min((w.min(h) as f32) * 0.45);
-    for y in 0..h {
-        for x in 0..w {
-            if y > 18 && y < h - 18 && x > 2 && x < w - 2 {
-                continue;
-            }
-            let d = sd_round_rect(
-                x as f32 + 0.5,
-                y as f32 + 0.5,
-                w as f32 * 0.5,
-                h as f32 * 0.5,
-                w as f32 * 0.5 - 0.8,
-                h as f32 * 0.5 - 0.8,
-                wr,
-            );
-            if d.abs() < 1.1 {
-                blend_px(buf, uw, uh, x, y, lerp_rgb(BORDER, CARD_ACTIVE, 0.12), (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.9);
-            }
-        }
-    }
-
-    // ClearType labels
-    SetBkMode(mem_dc, TRANSPARENT as i32);
-    draw_text(
-        mem_dc,
-        cur.font_title,
-        "Настройки PulseScope",
-        RECT { left: lay.pad, top: scale(8, cur.dpi), right: lay.close_btn.l - 8, bottom: lay.header_h },
-        TEXT_PRI,
-        DT_LEFT,
-    );
-    draw_text(mem_dc, cur.font_semi, "×", lay.close_btn.to_rect(), TEXT_PRI, DT_CENTER);
-
-    draw_text(
-        mem_dc,
-        cur.font_semi,
-        "Режим визуализации",
-        RECT { left: lay.pad, top: lay.y_mode_lbl, right: w - lay.pad, bottom: lay.y_mode_lbl + scale(20, cur.dpi) },
-        TEXT_MUTED,
-        DT_LEFT,
-    );
-    let mode_labels = ["Спектр", "Волна", "Пульс"];
-    for (i, label) in mode_labels.iter().enumerate() {
-        let on = settings.mode == mode_vals[i];
+        // ClearType text
+        SetBkMode(surf.dc, TRANSPARENT as i32);
         draw_text(
-            mem_dc,
-            if on { cur.font_semi } else { cur.font_reg },
-            label,
-            lay.modes[i].to_rect(),
-            if on { TEXT_DARK } else { TEXT_PRI },
-            DT_CENTER,
-        );
-    }
-
-    draw_text(
-        mem_dc,
-        cur.font_semi,
-        "Цветовая палитра",
-        RECT { left: lay.pad, top: lay.y_pal_lbl, right: w - lay.pad, bottom: lay.y_pal_lbl + scale(20, cur.dpi) },
-        TEXT_MUTED,
-        DT_LEFT,
-    );
-    let pal_labels = ["Аврора", "Киберпанк", "Солнце", "Океан", "Радуга", "Своя"];
-    for (i, label) in pal_labels.iter().enumerate() {
-        let on = settings.palette == pal_vals[i];
-        draw_text(
-            mem_dc,
-            if on { cur.font_semi } else { cur.font_reg },
-            label,
-            lay.pals[i].to_rect(),
-            if on { TEXT_DARK } else { TEXT_PRI },
-            DT_CENTER,
-        );
-    }
-
-    draw_text(
-        mem_dc,
-        cur.font_reg,
-        "Свои цвета градиента (клик и тяни ниже)",
-        RECT { left: lay.pad, top: lay.y_swatch_lbl, right: w - lay.pad, bottom: lay.y_swatch_lbl + scale(18, cur.dpi) },
-        TEXT_MUTED,
-        DT_LEFT,
-    );
-    let swatch_labels = ["Цвет 1", "Цвет 2", "Цвет 3"];
-    for (i, label) in swatch_labels.iter().enumerate() {
-        let c = swatch_cols[i];
-        let lum = c.0 as u32 * 299 + c.1 as u32 * 587 + c.2 as u32 * 114;
-        draw_text(
-            mem_dc,
-            cur.font_semi,
-            label,
-            lay.swatches[i].to_rect(),
-            if lum > 140_000 { TEXT_DARK } else { TEXT_PRI },
-            DT_CENTER,
-        );
-    }
-
-    draw_text(
-        mem_dc,
-        cur.font_semi,
-        "Прозрачность окна",
-        RECT { left: lay.pad, top: lay.y_alpha_lbl, right: w - lay.pad - scale(56, cur.dpi), bottom: lay.y_alpha_lbl + scale(20, cur.dpi) },
-        TEXT_MUTED,
-        DT_LEFT,
-    );
-    draw_text(
-        mem_dc,
-        cur.font_semi,
-        &format!("{}%", settings.opacity_pct),
-        RECT { left: w - lay.pad - scale(56, cur.dpi), top: lay.y_alpha_lbl, right: w - lay.pad, bottom: lay.y_alpha_lbl + scale(20, cur.dpi) },
-        CARD_ACTIVE,
-        DT_RIGHT,
-    );
-
-    draw_text(
-        mem_dc,
-        cur.font_semi,
-        "Источник трека (плеер)",
-        RECT { left: lay.pad, top: lay.y_source_lbl, right: w - lay.pad, bottom: lay.y_source_lbl + scale(20, cur.dpi) },
-        TEXT_MUTED,
-        DT_LEFT,
-    );
-    let src_text = if settings.preferred_source.is_empty() {
-        "Авто (видимое окно)"
-    } else {
-        settings.preferred_source.as_str()
-    };
-    draw_text(mem_dc, cur.font_semi, "‹", lay.source_prev.to_rect(), TEXT_MUTED, DT_CENTER);
-    draw_text(mem_dc, cur.font_semi, "›", lay.source_next.to_rect(), TEXT_MUTED, DT_CENTER);
-    draw_text(
-        mem_dc,
-        cur.font_reg,
-        src_text,
-        RECT {
-            left: lay.source_prev.r,
-            top: lay.source_box.t,
-            right: lay.source_next.l,
-            bottom: lay.source_box.b,
-        },
-        TEXT_PRI,
-        DT_CENTER | DT_END_ELLIPSIS,
-    );
-
-    let toggle_labels = [
-        "Показывать плеер и трек",
-        "Мини-режим (фикс. размер)",
-        "Поверх всех окон",
-        "Сквозные клики (click-through)",
-    ];
-    for (i, label) in toggle_labels.iter().enumerate() {
-        draw_text(
-            mem_dc,
-            cur.font_reg,
-            label,
-            RECT {
-                left: lay.toggles[i].l,
-                top: lay.toggles[i].t,
-                right: lay.toggles[i].r - scale(50, cur.dpi),
-                bottom: lay.toggles[i].b,
-            },
+            surf.dc,
+            cur.font_title,
+            "PulseScope",
+            RECT { left: lay.pad, top: scale(8, cur.dpi), right: lay.close_btn.l - 8, bottom: lay.header_h },
             TEXT_PRI,
             DT_LEFT,
         );
+        draw_text(surf.dc, cur.font_semi, "×", lay.close_btn.to_rect(), TEXT_PRI, DT_CENTER);
+
+        let tab_names = ["Эффект", "Цвета", "Окно"];
+        for (i, name) in tab_names.iter().enumerate() {
+            let on = cur.active_tab == i;
+            draw_text(
+                surf.dc,
+                if on { cur.font_semi } else { cur.font_reg },
+                name,
+                lay.tabs[i].to_rect(),
+                if on { TEXT_DARK } else { TEXT_MUTED },
+                DT_CENTER,
+            );
+        }
+
+        match cur.active_tab {
+            0 => {
+                draw_text(surf.dc, cur.font_small, "РЕЖИМ ВИЗУАЛИЗАЦИИ", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(8, cur.dpi), right: lay.mode_card.r - scale(12, cur.dpi), bottom: lay.mode_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                let mnames = ["Спектр", "Волна", "Пульс", "Искры"];
+                for (i, name) in mnames.iter().enumerate() {
+                    let on = settings.mode == mode_vals[i];
+                    draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, lay.modes[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
+                }
+
+                draw_text(surf.dc, cur.font_small, "ЦВЕТОВАЯ ПАЛИТРА", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(8, cur.dpi), right: lay.pal_card.r - scale(12, cur.dpi), bottom: lay.pal_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                let pnames = ["Аврора", "Киберпанк", "Солнце", "Океан", "Радуга", "Своя"];
+                for (i, name) in pnames.iter().enumerate() {
+                    let on = settings.palette == pal_vals[i];
+                    let mut r = lay.pals[i].to_rect();
+                    r.bottom -= scale(5, cur.dpi);
+                    draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, r, if on { ACCENT } else { TEXT_PRI }, DT_CENTER);
+                }
+
+                draw_text(surf.dc, cur.font_small, "ПРОЗРАЧНОСТЬ", RECT { left: lay.alpha_card.l + scale(12, cur.dpi), top: lay.alpha_card.t + scale(8, cur.dpi), right: lay.alpha_card.r - scale(64, cur.dpi), bottom: lay.alpha_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_semi, &format!("{}%", settings.opacity_pct), RECT { left: lay.alpha_card.r - scale(64, cur.dpi), top: lay.alpha_card.t + scale(8, cur.dpi), right: lay.alpha_card.r - scale(12, cur.dpi), bottom: lay.alpha_card.t + scale(28, cur.dpi) }, ACCENT, DT_RIGHT);
+            }
+            1 => {
+                let stops = [
+                    ("Старт", settings.custom_colors.stop_a),
+                    ("Центр", settings.custom_colors.stop_b),
+                    ("Финиш", settings.custom_colors.stop_c),
+                ];
+                for (i, (lbl, c)) in stops.iter().enumerate() {
+                    let lum = c.0 as u32 * 299 + c.1 as u32 * 587 + c.2 as u32 * 114;
+                    let fg = if lum > 140_000 { TEXT_DARK } else { TEXT_PRI };
+                    let txt = format!("{lbl} #{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+                    draw_text(surf.dc, cur.font_small, &txt, lay.swatches[i].to_rect(), fg, DT_CENTER);
+                }
+                draw_text(surf.dc, cur.font_semi, "Случайная палитра", lay.rand_btn.to_rect(), TEXT_PRI, DT_CENTER);
+            }
+            _ => {
+                draw_text(surf.dc, cur.font_small, "ИСТОЧНИК ТРЕКА", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                let src_text = if settings.preferred_source.is_empty() {
+                    "Авто (видимое окно)"
+                } else {
+                    settings.preferred_source.as_str()
+                };
+                draw_text(surf.dc, cur.font_semi, "‹", lay.source_prev.to_rect(), TEXT_MUTED, DT_CENTER);
+                draw_text(surf.dc, cur.font_semi, "›", lay.source_next.to_rect(), TEXT_MUTED, DT_CENTER);
+                draw_text(surf.dc, cur.font_reg, src_text, RECT { left: lay.source_prev.r, top: lay.source_box.t, right: lay.source_next.l, bottom: lay.source_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_reg, "Показывать трек", RECT { left: lay.tog_media.l, top: lay.tog_media.t, right: lay.tog_media.r - scale(48, cur.dpi), bottom: lay.tog_media.b }, TEXT_PRI, DT_LEFT);
+
+                draw_text(surf.dc, cur.font_small, "УПРАВЛЕНИЕ ОКНОМ", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(8, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Мини-режим (фикс. размер) [F]", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Поверх всех окон [T]", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Сквозные клики", RECT { left: lay.tog_ct.l, top: lay.tog_ct.t, right: lay.tog_ct.r - scale(48, cur.dpi), bottom: lay.tog_ct.b }, TEXT_PRI, DT_LEFT);
+
+                draw_text(surf.dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), TEXT_PRI, DT_CENTER);
+            }
+        }
+
+        // Smooth premultiplied alpha mask for silky-smooth rounded corners
+        apply_rounded_alpha_premul(buf, uw, uh, sc(18));
+
+        let pt_dst = POINT { x: cur.win_x, y: cur.win_y };
+        let size = SIZE { cx: w, cy: h };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            cur.hwnd,
+            screen_dc,
+            &pt_dst,
+            &size,
+            surf.dc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+    });
+
+    ReleaseDC(ptr::null_mut(), screen_dc);
+}
+
+pub fn tick_and_draw(dt: f32) {
+    let mut cur = st();
+    if cur.hwnd.is_null() || !cur.visible {
+        return;
     }
 
-    draw_text(mem_dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), TEXT_PRI, DT_CENTER);
+    let (settings, _) = ui::current_settings_and_sources();
+    let k = 1.0 - (-18.0 * dt).exp();
+    let mut animating = cur.dirty;
 
-    BitBlt(hdc_screen, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(dib);
-    DeleteDC(mem_dc);
+    let tab_target = cur.active_tab as f32;
+    if (cur.tab_anim - tab_target).abs() > 0.002 {
+        cur.tab_anim += (tab_target - cur.tab_anim) * k;
+        animating = true;
+    } else {
+        cur.tab_anim = tab_target;
+    }
+
+    let targets = [
+        if settings.show_media { 1.0 } else { 0.0 },
+        if settings.mini_mode { 1.0 } else { 0.0 },
+        if settings.topmost { 1.0 } else { 0.0 },
+        if settings.click_through { 1.0 } else { 0.0 },
+    ];
+    for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
+        if (*a - *t).abs() > 0.002 {
+            *a += (*t - *a) * k;
+            animating = true;
+        } else {
+            *a = *t;
+        }
+    }
+
+    // Track hover position
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        if GetCursorPos(&mut pt) != 0 && ScreenToClient(cur.hwnd, &mut pt) != 0 {
+            if pt.x != cur.hover_x || pt.y != cur.hover_y {
+                cur.hover_x = pt.x;
+                cur.hover_y = pt.y;
+                animating = true;
+            }
+        }
+    }
+
+    if animating {
+        cur.dirty = false;
+        set_st(cur);
+        unsafe {
+            present_settings();
+        }
+    }
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -828,126 +900,148 @@ unsafe extern "system" fn settings_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            render_settings(hwnd, hdc);
-            EndPaint(hwnd, &ps);
-            0
-        }
         WM_LBUTTONDOWN => {
             let x = (lparam as i32) as i16 as i32;
             let y = ((lparam >> 16) as i32) as i16 as i32;
-            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            GetClientRect(hwnd, &mut rc);
-            let lay = Layout::compute(rc.right - rc.left, rc.bottom - rc.top, st().dpi);
+            let cur = st();
+            let lay = TabLayout::compute(cur.win_w, cur.win_h, cur.dpi);
 
             if lay.close_btn.contains(x, y) {
+                let mut c = st();
+                c.visible = false;
+                set_st(c);
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
             }
+
             if y < lay.header_h {
-                ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let mut c = st();
+                c.drag = DragTarget::Header {
+                    grab_dx: pt.x - c.win_x,
+                    grab_dy: pt.y - c.win_y,
+                };
+                set_st(c);
+                SetCapture(hwnd);
                 return 0;
             }
 
-            let mode_vals = [VizMode::Bars, VizMode::Mirror, VizMode::Radial];
-            for (i, &m) in mode_vals.iter().enumerate() {
-                if lay.modes[i].contains(x, y) {
-                    ui::set_mode(m);
-                    InvalidateRect(hwnd, ptr::null(), 0);
+            for (i, tab) in lay.tabs.iter().enumerate() {
+                if tab.contains(x, y) {
+                    let mut c = st();
+                    c.active_tab = i;
+                    c.dirty = true;
+                    set_st(c);
                     return 0;
                 }
             }
 
-            let pal_vals = [
-                PaletteKind::Aurora,
-                PaletteKind::Cyberpunk,
-                PaletteKind::Solar,
-                PaletteKind::Ocean,
-                PaletteKind::Prism,
-                PaletteKind::Custom,
-            ];
-            for (i, &p) in pal_vals.iter().enumerate() {
-                if lay.pals[i].contains(x, y) {
-                    ui::set_palette(p);
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    return 0;
+            match cur.active_tab {
+                0 => {
+                    let mode_vals = [VizMode::Bars, VizMode::Mirror, VizMode::Radial, VizMode::Particles];
+                    for (i, &m) in mode_vals.iter().enumerate() {
+                        if lay.modes[i].contains(x, y) {
+                            ui::set_mode(m);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
+                    let pal_vals = [
+                        PaletteKind::Aurora,
+                        PaletteKind::Cyberpunk,
+                        PaletteKind::Solar,
+                        PaletteKind::Ocean,
+                        PaletteKind::Prism,
+                        PaletteKind::Custom,
+                    ];
+                    for (i, &p) in pal_vals.iter().enumerate() {
+                        if lay.pals[i].contains(x, y) {
+                            ui::set_palette(p);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
+                    if lay.slider_rect.contains(x, y) {
+                        let mut c = st();
+                        c.drag = DragTarget::Opacity;
+                        set_st(c);
+                        SetCapture(hwnd);
+                        update_drag(&lay, x, y, false);
+                        return 0;
+                    }
                 }
-            }
-
-            for (i, sw) in lay.swatches.iter().enumerate() {
-                if sw.contains(x, y) {
-                    load_hsv_from_swatch(i);
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                    return 0;
+                1 => {
+                    for (i, sw) in lay.swatches.iter().enumerate() {
+                        if sw.contains(x, y) {
+                            load_hsv_from_swatch(i);
+                            return 0;
+                        }
+                    }
+                    if lay.sv_rect.contains(x, y) {
+                        let mut c = st();
+                        c.drag = DragTarget::ColorSv;
+                        set_st(c);
+                        SetCapture(hwnd);
+                        update_drag(&lay, x, y, false);
+                        return 0;
+                    }
+                    if lay.hue_rect.contains(x, y) {
+                        let mut c = st();
+                        c.drag = DragTarget::ColorHue;
+                        set_st(c);
+                        SetCapture(hwnd);
+                        update_drag(&lay, x, y, false);
+                        return 0;
+                    }
+                    if lay.rand_btn.contains(x, y) {
+                        let seed = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(42);
+                        let colors = crate::theme::CustomColors::random_pleasant(seed);
+                        ui::set_custom_palette(colors);
+                        load_hsv_from_swatch(st().active_swatch);
+                        return 0;
+                    }
                 }
-            }
-
-            if lay.sv_rect.contains(x, y) {
-                let mut cur = st();
-                cur.drag = DragTarget::ColorSv;
-                set_st(cur);
-                SetCapture(hwnd);
-                update_drag(&lay, x, y);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-            if lay.hue_rect.contains(x, y) {
-                let mut cur = st();
-                cur.drag = DragTarget::ColorHue;
-                set_st(cur);
-                SetCapture(hwnd);
-                update_drag(&lay, x, y);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-            if lay.slider_rect.contains(x, y) {
-                let mut cur = st();
-                cur.drag = DragTarget::Opacity;
-                set_st(cur);
-                SetCapture(hwnd);
-                update_drag(&lay, x, y);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-
-            if lay.source_prev.contains(x, y) {
-                cycle_source(-1);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-            if lay.source_next.contains(x, y) || lay.source_box.contains(x, y) {
-                cycle_source(1);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-
-            let (settings, _) = ui::current_settings_and_sources();
-            if lay.toggles[0].contains(x, y) {
-                ui::set_show_media(!settings.show_media);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-            if lay.toggles[1].contains(x, y) {
-                ui::set_mini_mode(!settings.mini_mode);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-            if lay.toggles[2].contains(x, y) {
-                ui::set_topmost(!settings.topmost);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-            if lay.toggles[3].contains(x, y) {
-                ui::set_click_through(!settings.click_through);
-                InvalidateRect(hwnd, ptr::null(), 0);
-                return 0;
-            }
-            if lay.exit_btn.contains(x, y) {
-                ui::request_exit();
-                return 0;
+                _ => {
+                    if lay.source_prev.contains(x, y) {
+                        cycle_source(-1);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.source_next.contains(x, y) || lay.source_box.contains(x, y) {
+                        cycle_source(1);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    let (settings, _) = ui::current_settings_and_sources();
+                    if lay.tog_media.contains(x, y) {
+                        ui::set_show_media(!settings.show_media);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_mini.contains(x, y) {
+                        ui::set_mini_mode(!settings.mini_mode);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_topmost.contains(x, y) {
+                        ui::set_topmost(!settings.topmost);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_ct.contains(x, y) {
+                        ui::set_click_through(!settings.click_through);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.exit_btn.contains(x, y) {
+                        ui::request_exit();
+                        return 0;
+                    }
+                }
             }
             0
         }
@@ -955,36 +1049,50 @@ unsafe extern "system" fn settings_wnd_proc(
             if st().drag != DragTarget::None {
                 let x = (lparam as i32) as i16 as i32;
                 let y = ((lparam >> 16) as i32) as i16 as i32;
-                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                GetClientRect(hwnd, &mut rc);
-                let lay = Layout::compute(rc.right - rc.left, rc.bottom - rc.top, st().dpi);
-                update_drag(&lay, x, y);
-                InvalidateRect(hwnd, ptr::null(), 0);
+                let cur = st();
+                let lay = TabLayout::compute(cur.win_w, cur.win_h, cur.dpi);
+                update_drag(&lay, x, y, false);
             }
             0
         }
         WM_LBUTTONUP => {
-            if st().drag != DragTarget::None {
+            let drag = st().drag;
+            if drag != DragTarget::None {
                 let mut cur = st();
                 cur.drag = DragTarget::None;
+                cur.dirty = true;
                 set_st(cur);
                 ReleaseCapture();
+                if matches!(drag, DragTarget::Opacity | DragTarget::ColorSv | DragTarget::ColorHue) {
+                    ui::save_settings();
+                }
             }
             0
         }
         WM_KEYDOWN => {
             if wparam as u32 == 0x1B {
+                let mut c = st();
+                c.visible = false;
+                set_st(c);
                 ShowWindow(hwnd, SW_HIDE);
             }
             0
         }
         WM_CLOSE => {
+            let mut c = st();
+            c.visible = false;
+            set_st(c);
             ShowWindow(hwnd, SW_HIDE);
             0
         }
         WM_DESTROY => {
+            SURFACE.with(|cell| {
+                if let Some(old) = cell.borrow_mut().take() {
+                    old.destroy();
+                }
+            });
             let cur = st();
-            for f in [cur.font_reg, cur.font_semi, cur.font_title] {
+            for f in [cur.font_reg, cur.font_semi, cur.font_title, cur.font_small] {
                 if !f.is_null() {
                     DeleteObject(f);
                 }
@@ -1033,12 +1141,12 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
 
     let title = to_wide("PulseScope — Настройки");
     let hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED_FLAG,
         cls_name.as_ptr(),
         title.as_ptr(),
         WS_POPUP,
-        140,
-        140,
+        160,
+        160,
         BASE_W,
         BASE_H,
         owner,
@@ -1054,64 +1162,63 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
         let d = GetDpiForWindow(hwnd) as i32;
         if d > 0 { d } else { 96 }
     };
-    let w = scale(BASE_W, dpi);
-    let h = scale(BASE_H, dpi);
-    SetWindowPos(hwnd, HWND_TOPMOST, 140, 140, w, h, SWP_NOACTIVATE);
+    let win_w = scale(BASE_W, dpi);
+    let win_h = scale(BASE_H, dpi);
 
-    let r = scale(16, dpi) * 2;
-    let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
-    if !rgn.is_null() {
-        SetWindowRgn(hwnd, rgn, 1);
+    // Position neatly next to or above the owner window
+    let mut orc = RECT { left: 200, top: 200, right: 860, bottom: 450 };
+    if !owner.is_null() {
+        GetWindowRect(owner, &mut orc);
     }
-
-    let dark: i32 = 1;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-        &dark as *const i32 as *const c_void,
-        std::mem::size_of::<i32>() as u32,
-    );
-    let corner: i32 = DWMWCP_ROUND;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-        &corner as *const i32 as *const c_void,
-        std::mem::size_of::<i32>() as u32,
-    );
-    let bcol = rgb(BORDER);
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_BORDER_COLOR as u32,
-        &bcol as *const u32 as *const c_void,
-        std::mem::size_of::<u32>() as u32,
-    );
+    let win_x = (orc.right - win_w).max(20);
+    let win_y = (orc.top - win_h - scale(12, dpi)).max(20);
 
     let font_reg = create_font(12, FW_NORMAL as i32, dpi);
     let font_semi = create_font(12, FW_SEMIBOLD as i32, dpi);
     let font_title = create_font(14, FW_SEMIBOLD as i32, dpi);
+    let font_small = create_font(10, FW_SEMIBOLD as i32, dpi);
 
+    let (settings, _) = ui::current_settings_and_sources();
     set_st(SettingsState {
         hwnd,
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        dpi,
+        visible: true,
+        dirty: true,
         font_reg,
         font_semi,
         font_title,
-        dpi,
+        font_small,
+        active_tab: 0,
+        tab_anim: 0.0,
         active_swatch: 1,
         hue: 199.0,
         sat: 0.77,
         val: 0.97,
+        hover_x: -100,
+        hover_y: -100,
+        tog_anim: [
+            if settings.show_media { 1.0 } else { 0.0 },
+            if settings.mini_mode { 1.0 } else { 0.0 },
+            if settings.topmost { 1.0 } else { 0.0 },
+            if settings.click_through { 1.0 } else { 0.0 },
+        ],
         drag: DragTarget::None,
     });
     load_hsv_from_swatch(1);
     hwnd
 }
 
+const WS_EX_LAYERED_FLAG: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED;
+
 pub fn sync_settings_ui() {
-    let hwnd = st().hwnd;
-    if !hwnd.is_null() {
-        unsafe {
-            InvalidateRect(hwnd, ptr::null(), 0);
-        }
+    let mut cur = st();
+    if !cur.hwnd.is_null() {
+        cur.dirty = true;
+        set_st(cur);
     }
 }
 
@@ -1125,8 +1232,12 @@ pub fn open_settings(owner: HWND) {
     if hwnd.is_null() {
         return;
     }
-    sync_settings_ui();
+    let mut cur = st();
+    cur.visible = true;
+    cur.dirty = true;
+    set_st(cur);
     unsafe {
+        present_settings();
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
@@ -1137,6 +1248,93 @@ pub fn destroy_settings() {
     if !hwnd.is_null() {
         unsafe {
             DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_in_bounds(rc: BoxRc, w: i32, h: i32, name: &str) {
+        assert!(
+            rc.l >= 0 && rc.t >= 0 && rc.r <= w && rc.b <= h && rc.l < rc.r && rc.t < rc.b,
+            "Rect {name} out of bounds: {rc:?} in {w}x{h}"
+        );
+    }
+
+    fn assert_no_overlaps(items: &[(&str, BoxRc)]) {
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                assert!(
+                    !items[i].1.overlaps(items[j].1),
+                    "Overlap between {} ({:?}) and {} ({:?})",
+                    items[i].0,
+                    items[i].1,
+                    items[j].0,
+                    items[j].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_layouts_fit_and_never_overlap() {
+        for dpi in [96, 120, 144] {
+            let w = scale(BASE_W, dpi);
+            let h = scale(BASE_H, dpi);
+            let lay = TabLayout::compute(w, h, dpi);
+
+            let tab0 = [
+                ("close", lay.close_btn),
+                ("tab_bar", lay.tab_bar),
+                ("mode0", lay.modes[0]),
+                ("mode1", lay.modes[1]),
+                ("mode2", lay.modes[2]),
+                ("mode3", lay.modes[3]),
+                ("pal0", lay.pals[0]),
+                ("pal1", lay.pals[1]),
+                ("pal2", lay.pals[2]),
+                ("pal3", lay.pals[3]),
+                ("pal4", lay.pals[4]),
+                ("pal5", lay.pals[5]),
+                ("slider", lay.slider_rect),
+            ];
+            for (n, r) in tab0 {
+                assert_in_bounds(r, w, h, n);
+            }
+            assert_no_overlaps(&tab0);
+
+            let tab1 = [
+                ("close", lay.close_btn),
+                ("tab_bar", lay.tab_bar),
+                ("grad", lay.grad_preview),
+                ("sw0", lay.swatches[0]),
+                ("sw1", lay.swatches[1]),
+                ("sw2", lay.swatches[2]),
+                ("sv", lay.sv_rect),
+                ("hue", lay.hue_rect),
+                ("rand", lay.rand_btn),
+            ];
+            for (n, r) in tab1 {
+                assert_in_bounds(r, w, h, n);
+            }
+            assert_no_overlaps(&tab1);
+
+            let tab2 = [
+                ("close", lay.close_btn),
+                ("tab_bar", lay.tab_bar),
+                ("src", lay.source_box),
+                ("tog_media", lay.tog_media),
+                ("tog_mini", lay.tog_mini),
+                ("tog_top", lay.tog_topmost),
+                ("tog_ct", lay.tog_ct),
+                ("exit", lay.exit_btn),
+            ];
+            for (n, r) in tab2 {
+                assert_in_bounds(r, w, h, n);
+            }
+            assert_no_overlaps(&tab2);
         }
     }
 }

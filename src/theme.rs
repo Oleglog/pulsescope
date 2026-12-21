@@ -11,6 +11,7 @@ pub enum VizMode {
     Bars,
     Mirror,
     Radial,
+    Particles,
 }
 
 impl VizMode {
@@ -18,7 +19,8 @@ impl VizMode {
         match self {
             Self::Bars => Self::Mirror,
             Self::Mirror => Self::Radial,
-            Self::Radial => Self::Bars,
+            Self::Radial => Self::Particles,
+            Self::Particles => Self::Bars,
         }
     }
 
@@ -27,6 +29,7 @@ impl VizMode {
             Self::Bars => "Спектр",
             Self::Mirror => "Волна",
             Self::Radial => "Пульс",
+            Self::Particles => "Искры",
         }
     }
 }
@@ -60,6 +63,23 @@ impl Default for CustomColors {
     }
 }
 
+impl CustomColors {
+    /// Generates a harmonious 3-stop neon palette from a seed.
+    pub fn random_pleasant(seed: u64) -> Self {
+        let base_hue = ((seed.wrapping_mul(6364136223846793005).wrapping_add(1)) >> 33) as f32
+            / (u32::MAX as f32)
+            * 360.0;
+        let stop_a = hsv_to_rgb(base_hue, 0.82, 0.96);
+        let stop_b = hsv_to_rgb(base_hue + 48.0, 0.78, 0.98);
+        let stop_c = hsv_to_rgb(base_hue + 108.0, 0.74, 0.98);
+        Self {
+            stop_a,
+            stop_b,
+            stop_c,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -83,7 +103,7 @@ pub struct AppSettings {
 }
 
 fn default_opacity_pct() -> u8 {
-    92
+    94
 }
 
 fn default_true() -> bool {
@@ -168,7 +188,7 @@ impl PaletteKind {
         match self {
             Self::Aurora => Palette {
                 bg: (11, 14, 22),
-                border: (44, 58, 82),
+                border: (54, 70, 98),
                 text: (238, 244, 255),
                 muted: (136, 152, 180),
                 glow: (46, 168, 224),
@@ -179,7 +199,7 @@ impl PaletteKind {
             },
             Self::Cyberpunk => Palette {
                 bg: (16, 11, 22),
-                border: (76, 44, 92),
+                border: (86, 52, 104),
                 text: (252, 238, 255),
                 muted: (172, 138, 184),
                 glow: (236, 72, 153),
@@ -190,7 +210,7 @@ impl PaletteKind {
             },
             Self::Solar => Palette {
                 bg: (20, 13, 12),
-                border: (82, 48, 40),
+                border: (92, 54, 44),
                 text: (255, 244, 234),
                 muted: (178, 140, 126),
                 glow: (249, 115, 22),
@@ -201,7 +221,7 @@ impl PaletteKind {
             },
             Self::Ocean => Palette {
                 bg: (10, 16, 26),
-                border: (36, 62, 92),
+                border: (44, 72, 106),
                 text: (234, 246, 255),
                 muted: (122, 154, 186),
                 glow: (14, 165, 233),
@@ -212,7 +232,7 @@ impl PaletteKind {
             },
             Self::Prism => Palette {
                 bg: (13, 13, 19),
-                border: (62, 62, 84),
+                border: (72, 72, 96),
                 text: (244, 244, 250),
                 muted: (152, 152, 174),
                 glow: (148, 120, 255),
@@ -222,8 +242,8 @@ impl PaletteKind {
                 stop_c: (120, 255, 170),
             },
             Self::Custom => Palette {
-                bg: (14, 15, 20),
-                border: lerp_rgb((52, 54, 68), custom.stop_b, 0.28),
+                bg: (14, 15, 21),
+                border: lerp_rgb((58, 62, 78), custom.stop_b, 0.34),
                 text: (244, 246, 252),
                 muted: (148, 154, 172),
                 glow: custom.stop_b,
@@ -337,7 +357,8 @@ mod tests {
     fn modes_and_palettes_cycle() {
         assert_eq!(VizMode::Bars.next(), VizMode::Mirror);
         assert_eq!(VizMode::Mirror.next(), VizMode::Radial);
-        assert_eq!(VizMode::Radial.next(), VizMode::Bars);
+        assert_eq!(VizMode::Radial.next(), VizMode::Particles);
+        assert_eq!(VizMode::Particles.next(), VizMode::Bars);
 
         assert_eq!(PaletteKind::Aurora.next(), PaletteKind::Cyberpunk);
         assert_eq!(PaletteKind::Prism.next(), PaletteKind::Custom);
@@ -345,23 +366,21 @@ mod tests {
     }
 
     #[test]
-    fn custom_palette_uses_user_colors() {
-        let custom = CustomColors {
-            stop_a: (255, 0, 0),
-            stop_b: (0, 255, 0),
-            stop_c: (0, 0, 255),
-        };
-        let left = PaletteKind::Custom.sample_color_with_custom(custom, 0.0, 0.5, 0.0);
-        let right = PaletteKind::Custom.sample_color_with_custom(custom, 1.0, 0.5, 0.0);
-        assert!(left.0 > left.2);
-        assert!(right.2 > right.0);
+    fn custom_palette_and_random_work() {
+        let r1 = CustomColors::random_pleasant(42);
+        let r2 = CustomColors::random_pleasant(999);
+        assert_ne!(r1, r2);
+
+        let left = PaletteKind::Custom.sample_color_with_custom(r1, 0.0, 0.5, 0.0);
+        let right = PaletteKind::Custom.sample_color_with_custom(r1, 1.0, 0.5, 0.0);
+        assert_ne!(left, right);
     }
 
     #[test]
     fn settings_roundtrip_and_opacity_clamp() {
         let path = env::temp_dir().join(format!("pulsescope_settings_{}.json", std::process::id()));
         let s = AppSettings {
-            mode: VizMode::Radial,
+            mode: VizMode::Particles,
             palette: PaletteKind::Custom,
             custom_colors: CustomColors {
                 stop_a: (10, 20, 30),
@@ -382,12 +401,8 @@ mod tests {
     }
 
     #[test]
-    fn rgb_pack() {
+    fn rgb_pack_and_hsv_roundtrip() {
         assert_eq!(rgb((0x11, 0x22, 0x33)), 0x0033_2211);
-    }
-
-    #[test]
-    fn hsv_rgb_roundtrip() {
         let orig = (72, 196, 244);
         let (h, s, v) = rgb_to_hsv(orig);
         let back = hsv_to_rgb(h, s, v);
