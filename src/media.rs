@@ -442,6 +442,7 @@ mod tests {
             is_playing: true,
             is_visible: false,
             z_rank: usize::MAX,
+            ..Default::default()
         };
         let visible_paused = MediaInfo {
             app_name: "Chrome".to_string(),
@@ -450,6 +451,7 @@ mod tests {
             is_playing: false,
             is_visible: true,
             z_rank: 0,
+            ..Default::default()
         };
         let visible_playing = MediaInfo {
             app_name: "Thorium".to_string(),
@@ -458,6 +460,7 @@ mod tests {
             is_playing: true,
             is_visible: true,
             z_rank: 1,
+            ..Default::default()
         };
 
         let sessions = vec![
