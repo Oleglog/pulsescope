@@ -7,7 +7,7 @@ use crate::lyrics::LyricsMonitor;
 use crate::media::{MediaInfo, MediaMonitor};
 use crate::render::{gear_button_rect, mini_button_rect, FrameView, FxState};
 use crate::settings_ui;
-use crate::theme::{AppSettings, CustomColors, PaletteKind, VizMode};
+use crate::theme::{AppSettings, CustomColors, PaletteKind, SttProvider, VizMode};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr;
@@ -121,7 +121,12 @@ impl AppState {
         let audio = AudioCapture::start_loopback();
         audio.set_stt_enabled(settings.show_stt);
         let stt = GeminiStt::start();
-        stt.configure(settings.show_stt, &settings.gemini_api_key);
+        stt.configure(
+            settings.show_stt,
+            settings.stt_provider,
+            &settings.gemini_api_key,
+            &settings.groq_api_key,
+        );
         Self {
             audio,
             media_monitor: MediaMonitor::start(),
@@ -257,7 +262,12 @@ pub fn set_show_stt(show: bool) {
     with_state(|s| {
         s.settings.show_stt = show;
         s.audio.set_stt_enabled(show);
-        s.stt.configure(show, &s.settings.gemini_api_key);
+        s.stt.configure(
+            show,
+            s.settings.stt_provider,
+            &s.settings.gemini_api_key,
+            &s.settings.groq_api_key,
+        );
         if !show {
             s.stt_line.clear();
         }
@@ -265,10 +275,46 @@ pub fn set_show_stt(show: bool) {
     });
 }
 
-pub fn set_gemini_api_key(key: String) {
+pub fn set_stt_provider(provider: SttProvider) {
     with_state(|s| {
-        s.settings.gemini_api_key = key.trim().to_string();
-        s.stt.configure(s.settings.show_stt, &s.settings.gemini_api_key);
+        s.settings.stt_provider = provider;
+        s.stt.configure(
+            s.settings.show_stt,
+            provider,
+            &s.settings.gemini_api_key,
+            &s.settings.groq_api_key,
+        );
+        s.stt_line.clear();
+        s.save();
+    });
+}
+
+pub fn set_stt_api_key(key: String) {
+    with_state(|s| {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            match s.settings.stt_provider {
+                SttProvider::Groq => s.settings.groq_api_key.clear(),
+                SttProvider::Gemini => s.settings.gemini_api_key.clear(),
+            }
+        } else if trimmed.starts_with("gsk_") {
+            s.settings.stt_provider = SttProvider::Groq;
+            s.settings.groq_api_key = trimmed.to_string();
+        } else if trimmed.starts_with("AIza") {
+            s.settings.stt_provider = SttProvider::Gemini;
+            s.settings.gemini_api_key = trimmed.to_string();
+        } else {
+            match s.settings.stt_provider {
+                SttProvider::Groq => s.settings.groq_api_key = trimmed.to_string(),
+                SttProvider::Gemini => s.settings.gemini_api_key = trimmed.to_string(),
+            }
+        }
+        s.stt.configure(
+            s.settings.show_stt,
+            s.settings.stt_provider,
+            &s.settings.gemini_api_key,
+            &s.settings.groq_api_key,
+        );
         s.save();
     });
 }

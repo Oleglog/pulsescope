@@ -71,6 +71,14 @@ impl CustomColors {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SttProvider {
+    #[default]
+    Groq,
+    Gemini,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -88,7 +96,11 @@ pub struct AppSettings {
     #[serde(default)]
     pub show_stt: bool,
     #[serde(default)]
+    pub stt_provider: SttProvider,
+    #[serde(default)]
     pub gemini_api_key: String,
+    #[serde(default)]
+    pub groq_api_key: String,
     #[serde(default)]
     pub preferred_source: String,
     #[serde(default = "default_true")]
@@ -117,7 +129,9 @@ impl Default for AppSettings {
             show_media: true,
             show_lyrics: true,
             show_stt: false,
+            stt_provider: SttProvider::Groq,
             gemini_api_key: String::new(),
+            groq_api_key: String::new(),
             preferred_source: String::new(),
             topmost: true,
             click_through: false,
@@ -404,7 +418,9 @@ mod tests {
             show_media: false,
             show_lyrics: true,
             show_stt: true,
+            stt_provider: SttProvider::Groq,
             gemini_api_key: "test-key".to_string(),
+            groq_api_key: "test-groq-key".to_string(),
             preferred_source: "Spotify".to_string(),
             topmost: false,
             click_through: false,

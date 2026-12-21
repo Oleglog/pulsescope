@@ -199,7 +199,7 @@ fn response_to_lyrics(resp: &LrcLibResponse) -> TrackLyrics {
 fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
-        .user_agent("PulseScope/0.7.1 (https://github.com/Oleglog/pulsescope)")
+        .user_agent("PulseScope/0.8.0 (https://github.com/Oleglog/pulsescope)")
         .build();
 
     let mut fallback_plain: Option<TrackLyrics> = None;

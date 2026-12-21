@@ -1,5 +1,5 @@
 use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
-use crate::theme::{hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, PaletteKind, VizMode};
+use crate::theme::{hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, PaletteKind, SttProvider, VizMode};
 use crate::ui;
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -52,6 +52,7 @@ enum HoverTarget {
     Palette(usize),
     Slider,
     RandBtn,
+    SttProvider(usize),
     PasteKeyBtn,
     ClearKeyBtn,
     SourceBox,
@@ -87,6 +88,11 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
             }
         }
         2 => {
+            for (i, r) in lay.stt_providers.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::SttProvider(i);
+                }
+            }
             if lay.paste_key_btn.contains(x, y) {
                 return HoverTarget::PasteKeyBtn;
             }
@@ -166,11 +172,12 @@ struct TabLayout {
     sv_rect: BoxRc,
     hue_rect: BoxRc,
     rand_btn: BoxRc,
-    // Tab 2: Text (LRCLIB + Gemini STT)
+    // Tab 2: Text (LRCLIB + STT: Groq Whisper / Gemini API)
     lyrics_card: BoxRc,
     tog_lyrics: BoxRc,
     stt_card: BoxRc,
     tog_stt: BoxRc,
+    stt_providers: [BoxRc; 2],
     key_status_rc: BoxRc,
     paste_key_btn: BoxRc,
     clear_key_btn: BoxRc,
@@ -265,13 +272,19 @@ impl TabLayout {
         let hue_rect = BoxRc { l: pad, t: sv_rect.b + s(10), r: pad + inner, b: sv_rect.b + s(28) };
         let rand_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
-        // Tab 2: Text (LRCLIB + Gemini STT)
-        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(92) };
-        let tog_lyrics = BoxRc { l: mx, t: lyrics_card.t + s(30), r: mx + m_inner, b: lyrics_card.t + s(60) };
+        // Tab 2: Text (LRCLIB + STT: Groq Whisper / Gemini API)
+        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(82) };
+        let tog_lyrics = BoxRc { l: mx, t: lyrics_card.t + s(28), r: mx + m_inner, b: lyrics_card.t + s(56) };
 
-        let stt_card = BoxRc { l: pad, t: lyrics_card.b + s(12), r: pad + inner, b: lyrics_card.b + s(188) };
-        let tog_stt = BoxRc { l: mx, t: stt_card.t + s(30), r: mx + m_inner, b: stt_card.t + s(60) };
-        let key_status_rc = BoxRc { l: mx, t: tog_stt.b + s(8), r: mx + m_inner, b: tog_stt.b + s(36) };
+        let stt_card = BoxRc { l: pad, t: lyrics_card.b + s(10), r: pad + inner, b: h - pad };
+        let tog_stt = BoxRc { l: mx, t: stt_card.t + s(28), r: mx + m_inner, b: stt_card.t + s(56) };
+        let spw = (m_inner - gap) / 2;
+        let spy = tog_stt.b + s(8);
+        let stt_providers = [
+            BoxRc { l: mx, t: spy, r: mx + spw, b: spy + s(30) },
+            BoxRc { l: mx + spw + gap, t: spy, r: mx + m_inner, b: spy + s(30) },
+        ];
+        let key_status_rc = BoxRc { l: mx, t: stt_providers[0].b + s(10), r: mx + m_inner, b: stt_providers[0].b + s(38) };
         let kw = (m_inner - gap) * 2 / 3;
         let paste_key_btn = BoxRc { l: mx, t: key_status_rc.b + s(10), r: mx + kw, b: key_status_rc.b + s(44) };
         let clear_key_btn = BoxRc { l: mx + kw + gap, t: key_status_rc.b + s(10), r: mx + m_inner, b: key_status_rc.b + s(44) };
@@ -313,6 +326,7 @@ impl TabLayout {
             tog_lyrics,
             stt_card,
             tog_stt,
+            stt_providers,
             key_status_rc,
             paste_key_btn,
             clear_key_btn,
@@ -629,19 +643,37 @@ fn read_clipboard_text(hwnd: HWND) -> String {
     }
 }
 
-fn masked_key_label(configured: &str) -> String {
-    let t = configured.trim();
-    if !t.is_empty() {
-        let prefix: String = t.chars().take(4).collect();
-        return format!("Ключ: {prefix}•••• (сохранён)");
+fn masked_key_label(provider: SttProvider, gemini_key: &str, groq_key: &str) -> String {
+    match provider {
+        SttProvider::Groq => {
+            let t = groq_key.trim();
+            if !t.is_empty() {
+                let prefix: String = t.chars().take(4).collect();
+                return format!("Groq ключ: {prefix}•••• (сохранён)");
+            }
+            if std::env::var("GROQ_API_KEY")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                return "Groq ключ: из GROQ_API_KEY".to_string();
+            }
+            "Groq ключ: не задан (console.groq.com)".to_string()
+        }
+        SttProvider::Gemini => {
+            let t = gemini_key.trim();
+            if !t.is_empty() {
+                let prefix: String = t.chars().take(4).collect();
+                return format!("Gemini ключ: {prefix}•••• (сохранён)");
+            }
+            if std::env::var("GEMINI_API_KEY")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                return "Gemini ключ: из GEMINI_API_KEY".to_string();
+            }
+            "Gemini ключ: не задан (Google AI Studio)".to_string()
+        }
     }
-    if std::env::var("GEMINI_API_KEY")
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return "Ключ: из GEMINI_API_KEY".to_string();
-    }
-    "Ключ: не задан (Google AI Studio)".to_string()
 }
 
 fn cycle_source(dir: isize) {
@@ -835,9 +867,17 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.lyrics_card, CARD_BG, BORDER, sc(12));
                 draw_toggle_anim(buf, uw, uh, lay.tog_lyrics, cur.tog_anim[4], cur.dpi);
 
-                // STT card (Gemini API)
+                // STT card (Groq Whisper / Gemini API)
                 fill_round(buf, uw, uh, lay.stt_card, CARD_BG, BORDER, sc(12));
                 draw_toggle_anim(buf, uw, uh, lay.tog_stt, cur.tog_anim[5], cur.dpi);
+                let provs = [SttProvider::Groq, SttProvider::Gemini];
+                for (i, &p) in provs.iter().enumerate() {
+                    let on = settings.stt_provider == p;
+                    let hov = cur.hover == HoverTarget::SttProvider(i);
+                    let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
+                    let bcol = if on { ACCENT } else { BORDER };
+                    fill_round(buf, uw, uh, lay.stt_providers[i], fill, bcol, sc(8));
+                }
                 fill_round(buf, uw, uh, lay.key_status_rc, PILL_BG, BORDER, sc(8));
 
                 let phov = cur.hover == HoverTarget::PasteKeyBtn;
@@ -941,17 +981,40 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_semi, "Случайная палитра", lay.rand_btn.to_rect(), TEXT_PRI, DT_CENTER);
             }
             2 => {
-                draw_text(surf.dc, cur.font_small, "СУБТИТРЫ ТРЕКОВ (LRCLIB)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(8, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "СУБТИТРЫ ТРЕКОВ (LRCLIB)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Текст треков (синхронно)", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.t, right: lay.tog_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_lyrics.b }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Бесплатно и без ключа · строка 1", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.b + scale(2, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.b - scale(6, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Бесплатно и без ключа · строка 1", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.b, right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.b - scale(4, cur.dpi) }, TEXT_MUTED, DT_LEFT);
 
-                draw_text(surf.dc, cur.font_small, "РАСПОЗНАВАНИЕ РЕЧИ (GEMINI API)", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(8, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "РАСПОЗНАВАНИЕ РЕЧИ", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(7, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Слова из звука · строка 2", RECT { left: lay.tog_stt.l, top: lay.tog_stt.t, right: lay.tog_stt.r - scale(48, cur.dpi), bottom: lay.tog_stt.b }, TEXT_PRI, DT_LEFT);
 
-                let status = masked_key_label(&settings.gemini_api_key);
+                let prov_vals = [SttProvider::Groq, SttProvider::Gemini];
+                let prov_names = ["Groq Whisper", "Gemini API"];
+                for (i, name) in prov_names.iter().enumerate() {
+                    let on = settings.stt_provider == prov_vals[i];
+                    draw_text(
+                        surf.dc,
+                        if on { cur.font_semi } else { cur.font_reg },
+                        name,
+                        lay.stt_providers[i].to_rect(),
+                        if on { TEXT_DARK } else { TEXT_PRI },
+                        DT_CENTER,
+                    );
+                }
+
+                let status = masked_key_label(
+                    settings.stt_provider,
+                    &settings.gemini_api_key,
+                    &settings.groq_api_key,
+                );
                 draw_text(surf.dc, cur.font_small, &status, RECT { left: lay.key_status_rc.l + scale(10, cur.dpi), top: lay.key_status_rc.t, right: lay.key_status_rc.r - scale(10, cur.dpi), bottom: lay.key_status_rc.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_semi, "Вставить ключ", lay.paste_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 draw_text(surf.dc, cur.font_semi, "Очистить", lay.clear_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                let hint = match settings.stt_provider {
+                    SttProvider::Groq => "whisper-large-v3-turbo · системный звук",
+                    SttProvider::Gemini => "gemini-3.5-transcribe · системный звук",
+                };
+                draw_text(surf.dc, cur.font_small, hint, RECT { left: lay.paste_key_btn.l, top: lay.paste_key_btn.b + scale(4, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.b - scale(6, cur.dpi) }, TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             _ => {
                 draw_text(surf.dc, cur.font_small, "ИСТОЧНИК ТРЕКА", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
@@ -1201,16 +1264,26 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
+                    if lay.stt_providers[0].contains(x, y) {
+                        ui::set_stt_provider(SttProvider::Groq);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.stt_providers[1].contains(x, y) {
+                        ui::set_stt_provider(SttProvider::Gemini);
+                        sync_settings_ui();
+                        return 0;
+                    }
                     if lay.paste_key_btn.contains(x, y) {
                         let key = read_clipboard_text(hwnd);
                         if !key.is_empty() {
-                            ui::set_gemini_api_key(key);
+                            ui::set_stt_api_key(key);
                             sync_settings_ui();
                         }
                         return 0;
                     }
                     if lay.clear_key_btn.contains(x, y) {
-                        ui::set_gemini_api_key(String::new());
+                        ui::set_stt_api_key(String::new());
                         sync_settings_ui();
                         return 0;
                     }
@@ -1519,6 +1592,10 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, w, h, sx, sy), HoverTarget::Slider);
         let (rx, ry) = center(lay.rand_btn);
         assert_eq!(hit_hover(&lay, 1, w, h, rx, ry), HoverTarget::RandBtn);
+        let (p0x, p0y) = center(lay.stt_providers[0]);
+        assert_eq!(hit_hover(&lay, 2, w, h, p0x, p0y), HoverTarget::SttProvider(0));
+        let (p1x, p1y) = center(lay.stt_providers[1]);
+        assert_eq!(hit_hover(&lay, 2, w, h, p1x, p1y), HoverTarget::SttProvider(1));
         let (pkx, pky) = center(lay.paste_key_btn);
         assert_eq!(hit_hover(&lay, 2, w, h, pkx, pky), HoverTarget::PasteKeyBtn);
         let (ckx, cky) = center(lay.clear_key_btn);
@@ -1577,6 +1654,8 @@ mod tests {
                 ("tab_bar", lay.tab_bar),
                 ("tog_lyrics", lay.tog_lyrics),
                 ("tog_stt", lay.tog_stt),
+                ("stt_prov0", lay.stt_providers[0]),
+                ("stt_prov1", lay.stt_providers[1]),
                 ("key_status", lay.key_status_rc),
                 ("paste_key", lay.paste_key_btn),
                 ("clear_key", lay.clear_key_btn),
