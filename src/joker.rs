@@ -738,22 +738,27 @@ impl JokerState {
             self.melody_drift *= (-5.0 * dt).exp();
         }
 
+        let motion_scale = if is_idle_signal {
+            1.0
+        } else {
+            t.motion_scale.clamp(0.70, 1.30)
+        };
         let target_speed = if is_idle_signal {
             0.035
         } else if in_drop {
-            (1.18 + self.drop_level * 1.05) * tempo.max(0.92) + self.kick_surge * 0.55
+            ((1.18 + self.drop_level * 1.05) * tempo.max(0.92) + self.kick_surge * 0.55) * motion_scale
         } else if in_buildup {
             if active_audio && t.pre_drop_armed {
                 0.04
             } else {
-                (0.13 + energy * 0.14) * (1.0 - self.buildup_level * 0.65)
+                (0.13 + energy * 0.14) * (1.0 - self.buildup_level * 0.65) * motion_scale
             }
         } else if in_groove {
-            (0.30 + energy * 0.36 + clarity * 0.12) * tempo + self.kick_surge * 0.22
+            ((0.30 + energy * 0.36 + clarity * 0.12) * tempo + self.kick_surge * 0.22) * motion_scale
         } else if self.current_face == JokerFace::Idle {
             0.09
         } else {
-            0.13 + energy * 0.14
+            (0.13 + energy * 0.14) * motion_scale
         };
         let speed_k = if is_idle_signal {
             1.0 - (-2.8 * dt).exp()

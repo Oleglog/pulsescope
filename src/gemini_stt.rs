@@ -1,4 +1,5 @@
 use crate::theme::SttProvider;
+use crate::vad::{SileroVadSession, VadChunkSummary};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ const MIN_RMS: f32 = 0.008;
 
 struct SharedState {
     enabled: bool,
+    use_silero_vad: bool,
     provider: SttProvider,
     gemini_api_key: String,
     groq_api_key: String,
@@ -25,6 +27,7 @@ impl Default for SharedState {
     fn default() -> Self {
         Self {
             enabled: false,
+            use_silero_vad: true,
             provider: SttProvider::Groq,
             gemini_api_key: String::new(),
             groq_api_key: String::new(),
@@ -56,17 +59,20 @@ impl GeminiStt {
         provider: SttProvider,
         gemini_key: &str,
         groq_key: &str,
+        use_silero_vad: bool,
     ) {
         if let Ok(mut g) = self.state.lock() {
             let g_trimmed = gemini_key.trim();
             let q_trimmed = groq_key.trim();
             let provider_changed = g.provider != provider;
             if g.enabled != enabled
+                || g.use_silero_vad != use_silero_vad
                 || provider_changed
                 || g.gemini_api_key != g_trimmed
                 || g.groq_api_key != q_trimmed
             {
                 g.enabled = enabled;
+                g.use_silero_vad = use_silero_vad;
                 g.provider = provider;
                 g.gemini_api_key = g_trimmed.to_string();
                 g.groq_api_key = q_trimmed.to_string();
@@ -151,6 +157,8 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
     let mut backoff = Duration::ZERO;
     let mut use_gemini_fallback = false;
     let mut use_groq_fallback = false;
+    let mut vad_session: Option<SileroVadSession> = None;
+    let mut vad_init_attempted = false;
 
     loop {
         thread::sleep(Duration::from_millis(250));
@@ -182,10 +190,10 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
                 return None;
             }
             let samples: Vec<f32> = g.buffer.drain(..).collect();
-            Some((g.provider, key, samples, g.sample_rate))
+            Some((g.provider, g.use_silero_vad, key, samples, g.sample_rate))
         });
 
-        let Some((provider, api_key, samples, rate)) = job else {
+        let Some((provider, use_silero_vad, api_key, samples, rate)) = job else {
             continue;
         };
         last_attempt = Instant::now();
@@ -197,11 +205,35 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
         }
 
         let pcm16 = resample_16khz_mono(&samples, rate);
-        if !is_likely_speech(&pcm16) {
+        let speech_slice: &[f32] = if use_silero_vad {
+            if !vad_init_attempted {
+                vad_init_attempted = true;
+                vad_session = SileroVadSession::new();
+            }
+            if let Some(vad) = vad_session.as_mut() {
+                let vr = voice_band_ratio(&pcm16);
+                let Some(summary) = vad.evaluate_chunk(&pcm16) else {
+                    backoff = Duration::ZERO;
+                    continue;
+                };
+                let Some(range) = silero_accept_and_trim(summary, vr, pcm16.len()) else {
+                    backoff = Duration::ZERO;
+                    continue;
+                };
+                &pcm16[range.0..range.1]
+            } else if !is_likely_speech(&pcm16) {
+                backoff = Duration::ZERO;
+                continue;
+            } else {
+                &pcm16
+            }
+        } else if !is_likely_speech(&pcm16) {
             backoff = Duration::ZERO;
             continue;
-        }
-        let wav = encode_wav_from_pcm16(&pcm16);
+        } else {
+            &pcm16
+        };
+        let wav = encode_wav_from_pcm16(speech_slice);
 
         match provider {
             SttProvider::Groq => {
@@ -513,6 +545,52 @@ pub fn resample_16khz_mono(samples: &[f32], src_rate: u32) -> Vec<f32> {
     out
 }
 
+pub fn silero_accept_and_trim(
+    summary: VadChunkSummary,
+    voice_ratio: f32,
+    total_len: usize,
+) -> Option<(usize, usize)> {
+    if summary.peak_prob < 0.48 || summary.voiced_frac < 0.10 {
+        return None;
+    }
+    if voice_ratio < 0.36 {
+        return None;
+    }
+    if summary.peak_prob < 0.72 && voice_ratio < 0.42 {
+        return None;
+    }
+    if let Some((start, end)) = summary.trim_range {
+        let s = start.min(total_len);
+        let e = end.min(total_len);
+        if e.saturating_sub(s) >= 4_000 {
+            return Some((s, e));
+        }
+    }
+    Some((0, total_len))
+}
+
+pub fn voice_band_ratio(samples_16khz: &[f32]) -> f32 {
+    let total_energy: f32 = samples_16khz.iter().map(|s| s * s).sum();
+    if total_energy <= 1e-8 {
+        return 0.0;
+    }
+    let alpha_hp = 0.903f32;
+    let alpha_lp = 0.572f32;
+    let mut prev_x = 0.0f32;
+    let mut prev_hp = 0.0f32;
+    let mut prev_lp = 0.0f32;
+    let mut voice_energy = 0.0f32;
+    for &x in samples_16khz {
+        let hp = alpha_hp * (prev_hp + x - prev_x);
+        prev_x = x;
+        prev_hp = hp;
+        let lp = prev_lp + alpha_lp * (hp - prev_lp);
+        prev_lp = lp;
+        voice_energy += lp * lp;
+    }
+    voice_energy / total_energy
+}
+
 pub fn is_likely_speech(samples_16khz: &[f32]) -> bool {
     if samples_16khz.len() < 8_000 {
         return false;
@@ -740,5 +818,33 @@ mod tests {
             "Снег падает на кровь",
             "Кровь падает на снег"
         ));
+    }
+
+    #[test]
+    fn silero_vad_gate_helper_rejects_silence_and_trims_voiced_span() {
+        let silent = VadChunkSummary {
+            peak_prob: 0.12,
+            mean_prob: 0.03,
+            voiced_frac: 0.0,
+            trim_range: None,
+        };
+        assert!(silero_accept_and_trim(silent, 0.80, 32_000).is_none());
+
+        let bass_music = VadChunkSummary {
+            peak_prob: 0.85,
+            mean_prob: 0.60,
+            voiced_frac: 0.50,
+            trim_range: Some((2_048, 18_432)),
+        };
+        assert!(silero_accept_and_trim(bass_music, 0.25, 32_000).is_none());
+
+        let borderline = VadChunkSummary {
+            peak_prob: 0.60,
+            mean_prob: 0.25,
+            voiced_frac: 0.22,
+            trim_range: Some((4_096, 20_480)),
+        };
+        assert!(silero_accept_and_trim(borderline, 0.39, 32_000).is_none());
+        assert_eq!(silero_accept_and_trim(borderline, 0.45, 32_000), Some((4_096, 20_480)));
     }
 }

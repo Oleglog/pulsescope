@@ -49,6 +49,243 @@ enum TrackLyrics {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LyricStructure {
+    pub track_key: String,
+    pub has_synced: bool,
+    pub instrumental_gaps: Vec<(u64, u64)>,
+    pub chorus_spans: Vec<(u64, u64)>,
+    pub line_starts_ms: Vec<u64>,
+    pub prompt_lines: Vec<(u64, String)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LyricMoment {
+    pub has_synced: bool,
+    pub in_chorus: bool,
+    pub chorus_eta_sec: Option<f32>,
+    pub in_instrumental: bool,
+    pub instrumental_eta_sec: Option<f32>,
+    pub vocal_density: f32,
+}
+
+impl LyricStructure {
+    pub fn from_synced_lines(track_key: String, lines: &[SyncedLine], duration_ms: u64) -> Self {
+        if lines.is_empty() {
+            return Self {
+                track_key,
+                ..Default::default()
+            };
+        }
+        let ms_per_unit = compute_track_ms_per_unit(lines);
+        let mut instrumental_gaps = Vec::new();
+        let mut line_starts_ms = Vec::with_capacity(lines.len());
+        let mut norm_lines: Vec<String> = Vec::with_capacity(lines.len());
+
+        for (i, line) in lines.iter().enumerate() {
+            line_starts_ms.push(line.start_ms);
+            let tokens = tokenize_lower(&line.text);
+            let norm = if tokens.len() >= 2 && line.text.chars().count() >= 8 {
+                tokens.join(" ")
+            } else {
+                String::new()
+            };
+            norm_lines.push(norm);
+
+            let next_start = lines.get(i + 1).map(|l| l.start_ms);
+            if let Some(next_ms) = next_start {
+                if let Some(explicit_end) = line.end_ms {
+                    if next_ms.saturating_sub(explicit_end) >= 5_000 {
+                        instrumental_gaps.push((explicit_end, next_ms));
+                    }
+                } else {
+                    let span = next_ms.saturating_sub(line.start_ms);
+                    let sing_dur =
+                        adaptive_singing_duration_ms(&line.text, span, None, line.start_ms, ms_per_unit);
+                    let est_end = line.start_ms.saturating_add(sing_dur).min(next_ms);
+                    if next_ms.saturating_sub(est_end) >= 6_500 {
+                        instrumental_gaps.push((est_end, next_ms));
+                    }
+                }
+            } else if duration_ms > line.start_ms {
+                let rem = duration_ms.saturating_sub(line.start_ms);
+                let sing_dur =
+                    adaptive_singing_duration_ms(&line.text, rem, line.end_ms, line.start_ms, ms_per_unit);
+                let est_end = line
+                    .end_ms
+                    .unwrap_or_else(|| line.start_ms.saturating_add(sing_dur))
+                    .min(duration_ms);
+                if duration_ms.saturating_sub(est_end) >= 10_000 {
+                    instrumental_gaps.push((est_end, duration_ms));
+                }
+            }
+        }
+
+        // Detect repeated multi-line or repeated-hook chorus spans (>= 15s apart).
+        let mut occurrences: HashMap<&str, (u64, u64, usize)> = HashMap::new();
+        for (idx, norm) in norm_lines.iter().enumerate() {
+            if norm.is_empty() {
+                continue;
+            }
+            let start = lines[idx].start_ms;
+            occurrences
+                .entry(norm.as_str())
+                .and_modify(|entry| {
+                    entry.0 = entry.0.min(start);
+                    entry.1 = entry.1.max(start);
+                    entry.2 += 1;
+                })
+                .or_insert((start, start, 1));
+        }
+        let is_repeated: Vec<bool> = norm_lines
+            .iter()
+            .map(|norm| {
+                if norm.is_empty() {
+                    return false;
+                }
+                occurrences
+                    .get(norm.as_str())
+                    .is_some_and(|&(min_s, max_s, cnt)| cnt >= 2 && max_s.saturating_sub(min_s) >= 15_000)
+            })
+            .collect();
+
+        let mut chorus_spans = Vec::new();
+        let mut run_start: Option<u64> = None;
+        let mut run_last_start: u64 = 0;
+        let mut run_end: u64 = 0;
+        let mut run_count: usize = 0;
+
+        let flush_run = |spans: &mut Vec<(u64, u64)>, rs: &mut Option<u64>, re: u64, cnt: &mut usize| {
+            if let Some(s) = rs.take() {
+                if *cnt >= 2 || re.saturating_sub(s) >= 6_000 {
+                    spans.push((s, re));
+                }
+            }
+            *cnt = 0;
+        };
+
+        for (i, &rep) in is_repeated.iter().enumerate() {
+            if !rep {
+                continue;
+            }
+            let start = lines[i].start_ms;
+            let next_end = lines[i]
+                .end_ms
+                .or_else(|| lines.get(i + 1).map(|l| l.start_ms))
+                .unwrap_or_else(|| start.saturating_add(3_500));
+            let line_end = next_end.min(start.saturating_add(8_000)).max(start.saturating_add(1_000));
+            if let Some(_rs) = run_start {
+                if start.saturating_sub(run_last_start) <= 8_000 {
+                    run_last_start = start;
+                    run_end = run_end.max(line_end);
+                    run_count += 1;
+                } else {
+                    flush_run(&mut chorus_spans, &mut run_start, run_end, &mut run_count);
+                    run_start = Some(start);
+                    run_last_start = start;
+                    run_end = line_end;
+                    run_count = 1;
+                }
+            } else {
+                run_start = Some(start);
+                run_last_start = start;
+                run_end = line_end;
+                run_count = 1;
+            }
+        }
+        flush_run(&mut chorus_spans, &mut run_start, run_end, &mut run_count);
+
+        // Evenly sample up to 40 lines for optional AI track profiling.
+        let max_prompt = 40usize;
+        let mut prompt_lines = Vec::with_capacity(lines.len().min(max_prompt));
+        if lines.len() <= max_prompt {
+            for line in lines {
+                prompt_lines.push((line.start_ms, truncate_chars(&line.text, 80)));
+            }
+        } else {
+            let last_idx = lines.len() - 1;
+            for slot in 0..max_prompt {
+                let idx = (slot * last_idx) / (max_prompt - 1);
+                let line = &lines[idx];
+                prompt_lines.push((line.start_ms, truncate_chars(&line.text, 80)));
+            }
+        }
+
+        Self {
+            track_key,
+            has_synced: true,
+            instrumental_gaps,
+            chorus_spans,
+            line_starts_ms,
+            prompt_lines,
+        }
+    }
+
+    pub fn moment_at(&self, pos_ms: u64) -> LyricMoment {
+        if !self.has_synced {
+            return LyricMoment::default();
+        }
+        let mut in_chorus = false;
+        let mut chorus_eta_sec: Option<f32> = None;
+        for &(s, e) in &self.chorus_spans {
+            if pos_ms >= s && pos_ms < e {
+                in_chorus = true;
+                break;
+            }
+            if s > pos_ms {
+                let diff = s - pos_ms;
+                if diff <= 3_500 {
+                    let eta = diff as f32 / 1000.0;
+                    chorus_eta_sec = Some(chorus_eta_sec.map_or(eta, |prev| prev.min(eta)));
+                }
+            }
+        }
+
+        let mut in_instrumental = false;
+        let mut instrumental_eta_sec: Option<f32> = None;
+        for &(s, e) in &self.instrumental_gaps {
+            if pos_ms >= s && pos_ms < e {
+                in_instrumental = true;
+                break;
+            }
+            if s > pos_ms {
+                let diff = s - pos_ms;
+                if diff <= 3_000 {
+                    let eta = diff as f32 / 1000.0;
+                    instrumental_eta_sec =
+                        Some(instrumental_eta_sec.map_or(eta, |prev| prev.min(eta)));
+                }
+            }
+        }
+
+        let lo = pos_ms.saturating_sub(3_000);
+        let hi = pos_ms.saturating_add(3_000);
+        let i0 = self.line_starts_ms.partition_point(|&t| t < lo);
+        let i1 = self.line_starts_ms.partition_point(|&t| t <= hi);
+        let count = i1.saturating_sub(i0);
+        let vocal_density = (count as f32 / 4.0).clamp(0.0, 1.0);
+
+        LyricMoment {
+            has_synced: true,
+            in_chorus,
+            chorus_eta_sec,
+            in_instrumental,
+            instrumental_eta_sec,
+            vocal_density,
+        }
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
+}
+
 struct SharedState {
     enabled: bool,
     desired_key: String,
@@ -57,6 +294,8 @@ struct SharedState {
     desired_duration_ms: u64,
     active_key: String,
     active_lyrics: TrackLyrics,
+    structure: LyricStructure,
+    structure_rev: u64,
 }
 
 impl Default for SharedState {
@@ -69,6 +308,8 @@ impl Default for SharedState {
             desired_duration_ms: 0,
             active_key: String::new(),
             active_lyrics: TrackLyrics::Empty,
+            structure: LyricStructure::default(),
+            structure_rev: 0,
         }
     }
 }
@@ -103,10 +344,21 @@ impl LyricsMonitor {
                 guard.desired_title = t.to_string();
                 guard.desired_duration_ms = duration_ms;
                 guard.active_lyrics = TrackLyrics::Empty;
+                guard.structure = LyricStructure::default();
+                guard.structure_rev = guard.structure_rev.wrapping_add(1);
             } else if duration_ms > 0 && guard.desired_duration_ms == 0 {
                 guard.desired_duration_ms = duration_ms;
             }
         }
+    }
+
+    pub fn structure_if_changed(&self, last_rev: &mut u64) -> Option<LyricStructure> {
+        let guard = self.state.lock().ok()?;
+        if guard.structure_rev == *last_rev {
+            return None;
+        }
+        *last_rev = guard.structure_rev;
+        Some(guard.structure.clone())
     }
 
     pub fn current_window(&self, pos_ms: u64, duration_ms: u64, offset_ms: i32) -> LyricsWindow {
@@ -174,8 +426,20 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
 
         if let Ok(mut g) = state.lock() {
             if g.desired_key == key {
+                let effective_dur = g.desired_duration_ms.max(dur_ms);
+                let structure = match &result {
+                    TrackLyrics::Synced { lines, .. } => {
+                        LyricStructure::from_synced_lines(key.clone(), lines, effective_dur)
+                    }
+                    _ => LyricStructure {
+                        track_key: key.clone(),
+                        ..Default::default()
+                    },
+                };
                 g.active_key = key;
                 g.active_lyrics = result;
+                g.structure = structure;
+                g.structure_rev = g.structure_rev.wrapping_add(1);
             }
         }
     }
@@ -356,7 +620,7 @@ fn score_lrclib_candidate(item: &LrcLibResponse, artist: &str, title: &str, dura
 fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
-        .user_agent("PulseScope/0.17.0 (https://github.com/Oleglog/pulsescope)")
+        .user_agent("PulseScope/0.18.0 (https://github.com/Oleglog/pulsescope)")
         .build();
 
     let mut candidates: Vec<LrcLibResponse> = Vec::new();
@@ -986,5 +1250,59 @@ mod tests {
         let fast_rate = compute_track_ms_per_unit(&fast);
         let slow_rate = compute_track_ms_per_unit(&slow);
         assert!(fast_rate < slow_rate - 80.0, "fast={fast_rate}, slow={slow_rate}");
+    }
+
+    #[test]
+    fn lyric_structure_detects_repeated_chorus_and_instrumental_drop_gaps() {
+        let sample = "\
+[00:05.00] Walking down the empty street tonight\n\
+[00:08.50] Shadows moving slowly in the light\n\
+[00:14.00] Turn the bass up louder now\n\
+[00:17.50] Feel the heavy thunder drop\n\
+[00:21.00]\n\
+[00:33.00] Quiet verse begins again tonight\n\
+[00:36.50] Waiting for the second wave to hit\n\
+[00:42.00] Turn the bass up louder now\n\
+[00:45.50] Feel the heavy thunder drop\n";
+        let lines = parse_lrc_lines(sample);
+        let st = LyricStructure::from_synced_lines("a||song".to_string(), &lines, 65_000);
+        assert!(st.has_synced);
+        assert_eq!(st.chorus_spans.len(), 2, "chorus_spans={:?}", st.chorus_spans);
+        assert!(
+            st.instrumental_gaps.iter().any(|&(s, e)| s == 21_000 && e == 33_000),
+            "expected explicit 12s gap, got {:?}",
+            st.instrumental_gaps
+        );
+        assert!(
+            st.instrumental_gaps.iter().any(|&(s, e)| e == 65_000 && e - s >= 10_000),
+            "expected outro gap, got {:?}",
+            st.instrumental_gaps
+        );
+
+        let before_chorus = st.moment_at(12_000);
+        assert!(!before_chorus.in_chorus);
+        assert!(before_chorus.chorus_eta_sec.is_some_and(|e| (e - 2.0).abs() < 0.05));
+
+        let in_chorus = st.moment_at(15_000);
+        assert!(in_chorus.in_chorus);
+        assert!(in_chorus.vocal_density > 0.25);
+
+        let before_gap = st.moment_at(19_000);
+        assert!(before_gap.instrumental_eta_sec.is_some_and(|e| (e - 2.0).abs() < 0.05));
+
+        let in_gap = st.moment_at(26_000);
+        assert!(in_gap.in_instrumental);
+
+        // Verify prompt_lines cap at 40
+        let many: Vec<SyncedLine> = (0..60)
+            .map(|i| SyncedLine {
+                start_ms: i * 2_000,
+                end_ms: None,
+                text: format!("Line number {i} for testing prompt sampling cap"),
+                words: Vec::new(),
+            })
+            .collect();
+        let st_many = LyricStructure::from_synced_lines("a||many".to_string(), &many, 130_000);
+        assert_eq!(st_many.prompt_lines.len(), 40);
     }
 }

@@ -1,4 +1,5 @@
 use crate::theme::MusicAiConfig;
+use crate::track_intel::{TrackGuidance, TrackSample};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
@@ -60,6 +61,7 @@ pub struct MusicTelemetry {
     pub melody_note_onset: f32,
     pub melody_delta: f32,
     pub chord_change: f32,
+    pub motion_scale: f32,
 }
 
 impl Default for MusicTelemetry {
@@ -95,6 +97,7 @@ impl Default for MusicTelemetry {
             melody_note_onset: 0.0,
             melody_delta: 0.0,
             chord_change: 0.0,
+            motion_scale: 1.0,
         }
     }
 }
@@ -579,6 +582,7 @@ pub struct MusicAi {
     pending_drop_erupted: bool,
     pending_melody_onset: f32,
     pending_melody_delta: f32,
+    guidance: TrackGuidance,
 }
 
 impl MusicAi {
@@ -718,6 +722,7 @@ impl MusicAi {
             pending_drop_erupted: false,
             pending_melody_onset: 0.0,
             pending_melody_delta: 0.0,
+            guidance: TrackGuidance::default(),
         }
     }
 
@@ -817,7 +822,45 @@ impl MusicAi {
         self.drop_hold = 0.0;
         self.drop_peak_low_db = -60.0;
         self.breakdown_timer = 0.0;
+        self.guidance = TrackGuidance::default();
         self.clear_pending();
+    }
+
+    pub fn set_guidance(&mut self, guidance: TrackGuidance) {
+        self.guidance = guidance;
+        if self.memory.count < 8 {
+            if let Some(pk) = guidance.known_peak_db {
+                if pk > self.track_peak_db {
+                    self.track_peak_db = pk;
+                }
+            }
+            if let Some(pk_low) = guidance.known_peak_low_db {
+                if pk_low > self.track_peak_low_db {
+                    self.track_peak_low_db = pk_low;
+                }
+            }
+            if self.odf_count < 160 {
+                if let Some(kb) = guidance.known_bpm {
+                    if guidance.known_bpm_conf >= 0.35 {
+                        self.bpm = kb.clamp(72.0, 185.0);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn track_sample(&self, is_silent: bool, drop_erupted: bool) -> TrackSample {
+        TrackSample {
+            energy: self.energy,
+            drop_intensity: self.drop_intensity,
+            drop_erupted,
+            total_db: self.total_db_fast,
+            low_db: self.low_db_fast,
+            bpm: self.bpm,
+            bpm_conf: self.btrack_confidence.min(self.pulse_clarity),
+            music_confidence: self.music_confidence,
+            is_silent,
+        }
     }
 
     pub fn reset_latches(&mut self) {
@@ -959,6 +1002,7 @@ impl MusicAi {
                 sub_sustain: 0.0,
                 melody_pitch: self.melody_pitch.clamp(0.0, 1.0),
                 chord_change: (self.chord_change * 0.2).clamp(0.0, 1.0),
+                motion_scale: self.guidance.speed_bias.clamp(0.70, 1.30),
                 ..Default::default()
             }
         } else {
@@ -993,6 +1037,7 @@ impl MusicAi {
                 melody_note_onset: self.pending_melody_onset.clamp(0.0, 1.0),
                 melody_delta: self.pending_melody_delta.clamp(-1.0, 1.0),
                 chord_change: self.chord_change.clamp(0.0, 1.0),
+                motion_scale: self.guidance.speed_bias.clamp(0.70, 1.30),
             }
         };
         self.clear_pending();
@@ -1570,17 +1615,42 @@ impl MusicAi {
             * (onset_rate / 3.0).clamp(0.0, 1.0);
         let base_conf = (0.42 * sub_cue + 0.34 * rhythm_cue + 0.24 * tonal_cue + 0.22 * perc_cue)
             .clamp(0.0, 1.0);
-        let looks_like_speech = self.sub_ratio_smooth < 0.04
+        let mut looks_like_speech = self.sub_ratio_smooth < 0.04
             && rhythm_cue < 0.28
             && self.vocal_mod_index > 0.20
             && self.chroma_conc_smooth < 0.48;
-        let raw_music_conf = if !music_active {
+        let silero = self.guidance.silero_speech_prob;
+        let mut raw_music_conf = if !music_active {
             0.0
-        } else if looks_like_speech {
-            (base_conf * 0.30).min(0.22)
         } else {
-            base_conf
+            if let Some(sp) = silero {
+                if sp >= 0.58
+                    && self.sub_ratio_smooth < 0.06
+                    && rhythm_cue < 0.34
+                    && self.perc_ratio_smooth < 0.42
+                {
+                    looks_like_speech = true;
+                }
+            }
+            if looks_like_speech {
+                if silero.is_some_and(|sp| sp >= 0.58) {
+                    (base_conf * 0.22).min(0.16)
+                } else {
+                    (base_conf * 0.30).min(0.22)
+                }
+            } else {
+                base_conf
+            }
         };
+        if let Some(sp) = silero {
+            if sp < 0.25
+                && music_active
+                && !looks_like_speech
+                && (sub_cue > 0.18 || rhythm_cue > 0.25 || tonal_cue > 0.35)
+            {
+                raw_music_conf = (raw_music_conf + 0.12).min(1.0);
+            }
+        }
         let conf_k = 1.0 - (-hop_dt / 0.22).exp();
         self.music_confidence += (raw_music_conf - self.music_confidence) * conf_k;
 
@@ -1681,6 +1751,36 @@ impl MusicAi {
             self.buildup_charge *= (-hop_dt / 0.85).exp();
         }
 
+        // Track memory & LRCLIB structural lookahead anticipation
+        if music_active && self.silence_timer < 0.45 {
+            if let Some(eta) = self.guidance.drop_eta_sec {
+                if (1.3..=3.2).contains(&eta) && self.mood != MusicMood::Drop {
+                    let boost = if self.guidance.drop_eta_confident {
+                        0.52
+                    } else {
+                        0.38
+                    };
+                    self.buildup_charge = self.buildup_charge.max(boost);
+                    self.buildup_hold = self.buildup_hold.max(1.2);
+                } else if (0.05..=1.25).contains(&eta)
+                    && self.mood != MusicMood::Drop
+                    && (self.guidance.drop_eta_confident || self.buildup_charge > 0.30)
+                {
+                    self.pre_drop_arm = self.pre_drop_arm.max(0.85);
+                    self.pre_drop_hold = self.pre_drop_hold.max(0.85);
+                }
+            }
+            if self.guidance.future_energy_delta > 0.28 && self.mood != MusicMood::Drop {
+                self.buildup_charge = (self.buildup_charge + hop_dt * 0.22).min(0.75);
+            }
+            if self.guidance.chorus_eta_sec.is_some_and(|e| e <= 1.5)
+                && self.mood == MusicMood::Calm
+                && self.energy > 0.22
+            {
+                self.buildup_charge = (self.buildup_charge + hop_dt * 0.18).min(0.50);
+            }
+        }
+
         let low_vs_peak = ((self.low_db_fast - (self.track_peak_low_db - 9.0)) / 9.0).clamp(0.0, 1.0);
         let low_floor_gate = ((self.low_ratio_smooth - 0.08) / 0.14).clamp(0.0, 1.0);
         let chorus_contrast = track_spread > 4.0 && total_vs_med > 1.8;
@@ -1698,7 +1798,12 @@ impl MusicAi {
 
         // 3-Path Non-Choking Drop Detector.
         let bass_impact = kick_hit || sf_sub > 0.45 || sf_kick > 0.55 || odf > 1.2;
-        let path_a = (self.buildup_charge > 0.28
+        let predicted_drop_window = self.guidance.drop_eta_confident
+            && self
+                .guidance
+                .drop_eta_sec
+                .is_some_and(|e| (-0.20..=0.45).contains(&e));
+        let path_a_standard = (self.buildup_charge > 0.28
             || self.pre_drop_arm > 0.35
             || self.quiet_bass_mem > 0.35)
             && (sub_vs_recent > 3.8 || low_vs_recent > 3.5 || total_vs_recent > 4.2)
@@ -1707,6 +1812,11 @@ impl MusicAi {
                 || (total_vs_recent > 4.5 && low_vs_recent > 3.5 && self.low_ratio_smooth > 0.11))
             && bass_impact
             && music_active;
+        let path_a_predicted = predicted_drop_window
+            && (sub_vs_recent > 1.8 || low_vs_recent > 1.8 || total_vs_recent > 2.0)
+            && bass_impact
+            && music_active;
+        let path_a = path_a_standard || path_a_predicted;
 
         let low_lift = if mem_ready {
             ((low_vs_med + 3.0) / 6.0).clamp(0.0, 1.0)
@@ -1817,12 +1927,21 @@ impl MusicAi {
             }
         }
 
-        // Hysteretic mood classification driven by MusicAiConfig thresholds.
+        // Hysteretic mood classification driven by MusicAiConfig + TrackGuidance thresholds.
+        let sens = self.guidance.drop_sensitivity.clamp(0.65, 1.35);
+        let chorus_bonus = if self.guidance.in_chorus && music_active {
+            0.04
+        } else {
+            0.0
+        };
+        let eff_drop_enter = (self.config.drop_enter_threshold / sens - chorus_bonus).clamp(0.36, 0.78);
+        let eff_drop_exit =
+            (self.config.drop_exit_threshold / sens - chorus_bonus * 0.5).clamp(0.24, 0.62);
         let prev_mood = self.mood;
         let in_drop = if prev_mood == MusicMood::Drop && self.breakdown_timer < 0.26 {
-            self.drop_intensity >= self.config.drop_exit_threshold
+            self.drop_intensity >= eff_drop_exit
         } else {
-            self.drop_intensity >= self.config.drop_enter_threshold
+            self.drop_intensity >= eff_drop_enter
         };
         let in_buildup = if prev_mood == MusicMood::Buildup {
             self.buildup_charge >= self.config.buildup_exit_threshold || self.pre_drop_arm > 0.28
@@ -1922,7 +2041,17 @@ impl MusicAi {
             let prior = (-0.5 * z * z).exp() * 0.15 + 0.85;
             let cont_z = (bpm - self.bpm) / 14.0;
             let cont = 1.0 + 0.18 * (-0.5 * cont_z * cont_z).exp();
-            let score = (r1 + 0.50 * r2 + 0.25 * r3) * prior * cont;
+            let mem_prior = if let Some(kb) = self.guidance.known_bpm {
+                if self.guidance.known_bpm_conf >= 0.35 {
+                    let kz = (bpm - kb) / 8.0;
+                    1.0 + 0.22 * self.guidance.known_bpm_conf * (-0.5 * kz * kz).exp()
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let score = (r1 + 0.50 * r2 + 0.25 * r3) * prior * cont * mem_prior;
             if score > best_score {
                 best_score = score;
                 best_raw = r1;
@@ -2642,6 +2771,137 @@ mod tests {
         assert!(
             !last_sil.pre_drop_armed,
             "expected pre_drop_armed cleared on paused silence"
+        );
+    }
+
+    #[test]
+    fn silero_vad_suppresses_pure_speech_but_preserves_singing_over_beat() {
+        let sr = 48_000u32;
+        let mut seed = 0x517E_2026u32;
+        let n = (sr as f32 * 2.5) as usize;
+        let mut speech = vec![0.0f32; n];
+        for (i, slot) in speech.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let env = 0.15 + 0.85 * (TAU * 4.0 * t).sin().max(0.0).powf(2.0);
+            let tone = (TAU * 520.0 * t).sin() * 0.22
+                + (TAU * 1_180.0 * t).sin() * 0.18
+                + lcg_noise(&mut seed) * 0.06;
+            *slot = (tone * env).clamp(-1.0, 1.0);
+        }
+
+        let mut ai_speech = MusicAi::new();
+        ai_speech.set_guidance(TrackGuidance {
+            silero_speech_prob: Some(0.90),
+            ..Default::default()
+        });
+        let sp_frames = feed_signal_raw(&mut ai_speech, &speech, sr);
+        let sp_conf = sp_frames.last().unwrap().music_confidence;
+        assert!(sp_conf < 0.25, "expected Silero pure speech conf < 0.25, got {sp_conf}");
+
+        let phonk = render_phonk_loop(sr, 3.0, 132.0);
+        let mut ai_sing = MusicAi::new();
+        ai_sing.set_guidance(TrackGuidance {
+            silero_speech_prob: Some(0.90),
+            ..Default::default()
+        });
+        let sing_frames = feed_signal_raw(&mut ai_sing, &phonk, sr);
+        let sing_conf = sing_frames.last().unwrap().music_confidence;
+        assert!(
+            sing_conf > 0.45,
+            "expected singing over beat preserved > 0.45, got {sing_conf}"
+        );
+    }
+
+    #[test]
+    fn track_memory_lookahead_arms_predrop_and_erupts_on_known_drop() {
+        let sr = 48_000u32;
+        let mut ai = MusicAi::new();
+        ai.set_guidance(TrackGuidance {
+            known_peak_db: Some(-6.0),
+            known_peak_low_db: Some(-9.0),
+            drop_eta_sec: Some(0.8),
+            drop_eta_confident: true,
+            ..Default::default()
+        });
+        let intro: Vec<f32> = (0..(sr as usize))
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.18 * (TAU * 320.0 * t).sin() + 0.12 * (TAU * 640.0 * t).sin()
+            })
+            .collect();
+        let pre_frames = feed_signal(&mut ai, &intro, sr);
+        assert!(
+            pre_frames.last().unwrap().pre_drop_armed,
+            "expected known drop ETA 0.8s to arm pre_drop"
+        );
+
+        ai.set_guidance(TrackGuidance {
+            known_peak_db: Some(-6.0),
+            known_peak_low_db: Some(-9.0),
+            drop_eta_sec: Some(0.05),
+            drop_eta_confident: true,
+            ..Default::default()
+        });
+        let hit = render_phonk_loop(sr, 0.8, 138.0);
+        let hit_frames = feed_signal(&mut ai, &hit, sr);
+        assert!(
+            hit_frames.iter().any(|f| f.drop_erupted),
+            "expected drop_erupted on known drop window"
+        );
+    }
+
+    #[test]
+    fn ai_profile_drop_sensitivity_moderates_ballads_and_sharpens_bangers() {
+        let sr = 48_000u32;
+        let mid_groove: Vec<f32> = render_phonk_loop(sr, 4.5, 128.0)
+            .into_iter()
+            .map(|s| s * 0.45)
+            .collect();
+
+        let mut ai_ballad = MusicAi::new();
+        ai_ballad.set_guidance(TrackGuidance {
+            drop_sensitivity: 0.65,
+            speed_bias: 0.78,
+            ..Default::default()
+        });
+        let ballad_frames = feed_signal(&mut ai_ballad, &mid_groove, sr);
+        assert!(
+            (ballad_frames.last().unwrap().motion_scale - 0.78).abs() < 0.01,
+            "expected motion_scale 0.78"
+        );
+
+        let mut ai_banger = MusicAi::new();
+        ai_banger.set_guidance(TrackGuidance {
+            drop_sensitivity: 1.35,
+            speed_bias: 1.25,
+            ..Default::default()
+        });
+        let banger_frames = feed_signal(&mut ai_banger, &mid_groove, sr);
+        let banger_drops = banger_frames.iter().filter(|f| f.mood == MusicMood::Drop).count();
+        let ballad_drops = ballad_frames.iter().filter(|f| f.mood == MusicMood::Drop).count();
+        assert!(
+            banger_drops >= ballad_drops,
+            "expected banger drops ({banger_drops}) >= ballad drops ({ballad_drops})"
+        );
+        assert!((banger_frames.last().unwrap().motion_scale - 1.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn track_memory_bpm_prior_stabilizes_tempo_estimate() {
+        let sr = 48_000u32;
+        let mut ai = MusicAi::new();
+        ai.set_guidance(TrackGuidance {
+            known_bpm: Some(140.0),
+            known_bpm_conf: 0.85,
+            ..Default::default()
+        });
+        assert!((ai.bpm - 140.0).abs() < 0.1);
+        let phonk = render_phonk_loop(sr, 4.0, 140.0);
+        let frames = feed_signal(&mut ai, &phonk, sr);
+        let final_bpm = frames.last().unwrap().bpm;
+        assert!(
+            (132.0..=148.0).contains(&final_bpm),
+            "expected BPM locked near 140, got {final_bpm}"
         );
     }
 }

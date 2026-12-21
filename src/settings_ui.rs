@@ -199,6 +199,8 @@ struct TabLayout {
     key_status_rc: BoxRc,
     paste_key_btn: BoxRc,
     clear_key_btn: BoxRc,
+    tog_silero_vad: BoxRc,
+    tog_ai_profile: BoxRc,
     // Tab 3: Window
     source_card: BoxRc,
     source_box: BoxRc,
@@ -327,8 +329,10 @@ impl TabLayout {
         ];
         let key_status_rc = BoxRc { l: mx, t: stt_providers[0].b + s(10), r: mx + m_inner, b: stt_providers[0].b + s(38) };
         let kw = (m_inner - gap) * 2 / 3;
-        let paste_key_btn = BoxRc { l: mx, t: key_status_rc.b + s(10), r: mx + kw, b: key_status_rc.b + s(44) };
-        let clear_key_btn = BoxRc { l: mx + kw + gap, t: key_status_rc.b + s(10), r: mx + m_inner, b: key_status_rc.b + s(44) };
+        let paste_key_btn = BoxRc { l: mx, t: key_status_rc.b + s(10), r: mx + kw, b: key_status_rc.b + s(42) };
+        let clear_key_btn = BoxRc { l: mx + kw + gap, t: key_status_rc.b + s(10), r: mx + m_inner, b: key_status_rc.b + s(42) };
+        let tog_silero_vad = BoxRc { l: mx, t: paste_key_btn.b + s(8), r: mx + m_inner, b: paste_key_btn.b + s(34) };
+        let tog_ai_profile = BoxRc { l: mx, t: tog_silero_vad.b + s(4), r: mx + m_inner, b: tog_silero_vad.b + s(30) };
 
         // Tab 3: Window
         let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(112) };
@@ -377,6 +381,8 @@ impl TabLayout {
             key_status_rc,
             paste_key_btn,
             clear_key_btn,
+            tog_silero_vad,
+            tog_ai_profile,
             source_card,
             source_box,
             source_prev,
@@ -464,7 +470,7 @@ struct SettingsState {
     sat: f32,
     val: f32,
     hover: HoverTarget,
-    tog_anim: [f32; 7],
+    tog_anim: [f32; 9],
     drag: DragTarget,
 }
 
@@ -491,7 +497,7 @@ impl SettingsState {
             sat: 0.77,
             val: 0.97,
             hover: HoverTarget::None,
-            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
             drag: DragTarget::None,
         }
     }
@@ -938,6 +944,8 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.paste_key_btn, if phov { PILL_HOVER } else { PILL_BG }, if phov { ACCENT } else { BORDER }, sc(9));
                 let chov = cur.hover == HoverTarget::ClearKeyBtn;
                 fill_round(buf, uw, uh, lay.clear_key_btn, if chov { (98, 36, 44) } else { EXIT_BG }, EXIT_BORDER, sc(9));
+                draw_toggle_anim(buf, uw, uh, lay.tog_silero_vad, cur.tog_anim[7], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_ai_profile, cur.tog_anim[8], cur.dpi);
             }
             _ => {
                 // Source card
@@ -1080,11 +1088,10 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, &status, RECT { left: lay.key_status_rc.l + scale(10, cur.dpi), top: lay.key_status_rc.t, right: lay.key_status_rc.r - scale(10, cur.dpi), bottom: lay.key_status_rc.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_semi, "Вставить ключ", lay.paste_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 draw_text(surf.dc, cur.font_semi, "Очистить", lay.clear_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
-                let hint = match settings.stt_provider {
-                    SttProvider::Groq => "whisper-large-v3-turbo · фильтр музыки",
-                    SttProvider::Gemini => "gemini-3.5-transcribe · фильтр музыки",
-                };
-                draw_text(surf.dc, cur.font_small, hint, RECT { left: lay.paste_key_btn.l, top: lay.paste_key_btn.b + scale(4, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.b - scale(6, cur.dpi) }, TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Нейро-VAD Silero (речь/музыка)", RECT { left: lay.tog_silero_vad.l, top: lay.tog_silero_vad.t, right: lay.tog_silero_vad.r - scale(48, cur.dpi), bottom: lay.tog_silero_vad.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "ИИ-профиль трека (1 зап./трек)", RECT { left: lay.tog_ai_profile.l, top: lay.tog_ai_profile.t, right: lay.tog_ai_profile.r - scale(48, cur.dpi), bottom: lay.tog_ai_profile.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                let hint = ui::intel_status_label();
+                draw_text(surf.dc, cur.font_small, &hint, RECT { left: lay.paste_key_btn.l, top: lay.tog_ai_profile.b + scale(4, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.b - scale(4, cur.dpi) }, TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             _ => {
                 draw_text(surf.dc, cur.font_small, "ИСТОЧНИК ТРЕКА", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
@@ -1161,6 +1168,8 @@ pub fn tick_and_draw(dt: f32) {
         if settings.show_lyrics { 1.0 } else { 0.0 },
         if settings.show_stt { 1.0 } else { 0.0 },
         if settings.joker_mode { 1.0 } else { 0.0 },
+        if settings.music_ai.silero_vad { 1.0 } else { 0.0 },
+        if settings.music_ai.ai_track_profile { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -1388,6 +1397,16 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
+                    if lay.tog_silero_vad.contains(x, y) {
+                        ui::set_silero_vad(!settings.music_ai.silero_vad);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_ai_profile.contains(x, y) {
+                        ui::set_ai_track_profile(!settings.music_ai.ai_track_profile);
+                        sync_settings_ui();
+                        return 0;
+                    }
                 }
                 _ => {
                     if lay.source_prev.contains(x, y) {
@@ -1600,6 +1619,8 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.show_lyrics { 1.0 } else { 0.0 },
             if settings.show_stt { 1.0 } else { 0.0 },
             if settings.joker_mode { 1.0 } else { 0.0 },
+            if settings.music_ai.silero_vad { 1.0 } else { 0.0 },
+            if settings.music_ai.ai_track_profile { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
     });
@@ -1771,6 +1792,8 @@ mod tests {
                 ("key_status", lay.key_status_rc),
                 ("paste_key", lay.paste_key_btn),
                 ("clear_key", lay.clear_key_btn),
+                ("tog_silero_vad", lay.tog_silero_vad),
+                ("tog_ai_profile", lay.tog_ai_profile),
             ];
             for (n, r) in tab2 {
                 assert_in_bounds(r, w, h, n);

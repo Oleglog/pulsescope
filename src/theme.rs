@@ -95,6 +95,10 @@ pub struct MusicAiConfig {
     pub weight_mid: f32,
     pub weight_high: f32,
     pub process_loopback: bool,
+    pub silero_vad: bool,
+    pub track_memory: bool,
+    pub lrclib_structure: bool,
+    pub ai_track_profile: bool,
 }
 
 impl Default for MusicAiConfig {
@@ -113,6 +117,10 @@ impl Default for MusicAiConfig {
             weight_mid: 1.00,
             weight_high: 0.85,
             process_loopback: true,
+            silero_vad: true,
+            track_memory: true,
+            lrclib_structure: true,
+            ai_track_profile: false,
         }
     }
 }

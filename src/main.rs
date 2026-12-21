@@ -11,7 +11,9 @@ mod music_ai;
 mod render;
 mod settings_ui;
 mod theme;
+mod track_intel;
 mod ui;
+mod vad;
 
 use std::ptr;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
