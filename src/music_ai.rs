@@ -1163,6 +1163,7 @@ impl MusicAi {
             && total_vs_peak > 0.60
             && low_vs_peak > 0.55
             && self.low_ratio_smooth > 0.12
+            && (onset_rate >= 1.2 || self.odf_smooth >= 0.25)
         {
             (total_vs_peak * (0.30 + 0.70 * rhythm_score) * 1.12).clamp(0.0, 1.0)
         } else {
@@ -1290,7 +1291,7 @@ impl MusicAi {
             *dst -= mean;
             zero_lag += *dst * *dst;
         }
-        if zero_lag / (n as f32) < 1e-4 {
+        if zero_lag / (n as f32) < 0.02 {
             self.pulse_clarity *= 0.72;
             return;
         }
