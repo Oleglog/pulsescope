@@ -1,7 +1,7 @@
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -23,6 +23,14 @@ pub struct MediaInfo {
     pub is_playing: bool,
     pub is_visible: bool,
     pub z_rank: usize,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub timeline_ts_ms: u64,
+}
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 impl Default for MediaInfo {
@@ -34,11 +42,28 @@ impl Default for MediaInfo {
             is_playing: false,
             is_visible: false,
             z_rank: usize::MAX,
+            position_ms: 0,
+            duration_ms: 0,
+            timeline_ts_ms: 0,
         }
     }
 }
 
 impl MediaInfo {
+    pub fn estimated_position_ms(&self) -> u64 {
+        let pos = if self.is_playing && self.timeline_ts_ms > 0 {
+            let elapsed = monotonic_ms().saturating_sub(self.timeline_ts_ms);
+            self.position_ms.saturating_add(elapsed)
+        } else {
+            self.position_ms
+        };
+        if self.duration_ms > 0 {
+            pos.min(self.duration_ms)
+        } else {
+            pos
+        }
+    }
+
     pub fn format_display(&self) -> String {
         let track = match (self.artist.trim(), self.title.trim()) {
             ("", "") => String::new(),
@@ -314,6 +339,22 @@ fn read_session(
         })
         .unwrap_or_default();
 
+    let (position_ms, duration_ms, timeline_ts_ms) = session
+        .GetTimelineProperties()
+        .ok()
+        .map(|tl| {
+            let pos = tl
+                .Position()
+                .map(|t| (t.Duration.max(0) as u64) / 10_000)
+                .unwrap_or(0);
+            let dur = tl
+                .EndTime()
+                .map(|t| (t.Duration.max(0) as u64) / 10_000)
+                .unwrap_or(0);
+            (pos, dur, monotonic_ms())
+        })
+        .unwrap_or((0, 0, 0));
+
     MediaInfo {
         app_name,
         title,
@@ -321,6 +362,9 @@ fn read_session(
         is_playing,
         is_visible,
         z_rank,
+        position_ms,
+        duration_ms,
+        timeline_ts_ms,
     }
 }
 

@@ -1,7 +1,9 @@
 use crate::audio::AudioCapture;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
-use crate::gpu_render::GpuRenderer;
+use crate::gemini_stt::GeminiStt;
+use crate::gpu_render::{GpuRenderer, OverlayText};
 use crate::icon::create_tray_icon;
+use crate::lyrics::LyricsMonitor;
 use crate::media::{MediaInfo, MediaMonitor};
 use crate::render::{gear_button_rect, mini_button_rect, FrameView, FxState};
 use crate::settings_ui;
@@ -82,7 +84,11 @@ enum DragAction {
 struct AppState {
     audio: AudioCapture,
     media_monitor: MediaMonitor,
+    lyrics: LyricsMonitor,
+    stt: GeminiStt,
     media_info: MediaInfo,
+    lyric_line: String,
+    stt_line: String,
     available_sources: Vec<String>,
     analyzer: SpectrumAnalyzer,
     fx: FxState,
@@ -112,10 +118,18 @@ impl AppState {
     fn new() -> Self {
         let settings_path = AppSettings::default_path();
         let settings = AppSettings::load_from_path(&settings_path);
+        let audio = AudioCapture::start_loopback();
+        audio.set_stt_enabled(settings.show_stt);
+        let stt = GeminiStt::start();
+        stt.configure(settings.show_stt, &settings.gemini_api_key);
         Self {
-            audio: AudioCapture::start_loopback(),
+            audio,
             media_monitor: MediaMonitor::start(),
+            lyrics: LyricsMonitor::start(),
+            stt,
             media_info: MediaInfo::default(),
+            lyric_line: String::new(),
+            stt_line: String::new(),
             available_sources: Vec::new(),
             analyzer: SpectrumAnalyzer::new(),
             fx: FxState::new(),
@@ -225,6 +239,36 @@ pub fn set_opacity_pct(pct: u8, persist: bool) {
 pub fn set_show_media(show: bool) {
     with_state(|s| {
         s.settings.show_media = show;
+        s.save();
+    });
+}
+
+pub fn set_show_lyrics(show: bool) {
+    with_state(|s| {
+        s.settings.show_lyrics = show;
+        if !show {
+            s.lyric_line.clear();
+        }
+        s.save();
+    });
+}
+
+pub fn set_show_stt(show: bool) {
+    with_state(|s| {
+        s.settings.show_stt = show;
+        s.audio.set_stt_enabled(show);
+        s.stt.configure(show, &s.settings.gemini_api_key);
+        if !show {
+            s.stt_line.clear();
+        }
+        s.save();
+    });
+}
+
+pub fn set_gemini_api_key(key: String) {
+    with_state(|s| {
+        s.settings.gemini_api_key = key.trim().to_string();
+        s.stt.configure(s.settings.show_stt, &s.settings.gemini_api_key);
         s.save();
     });
 }
@@ -429,7 +473,21 @@ unsafe fn present_widget(hwnd: HWND) -> bool {
             fx: &state.fx,
         };
         let win_alpha = state.settings.alpha_byte() as f32 / 255.0;
-        presented = gpu.render_and_present(&view, win_alpha, media_opt, state.media_info.is_playing);
+        let overlay = OverlayText {
+            media_title: media_opt,
+            media_playing: state.media_info.is_playing,
+            lyric_line: if state.settings.show_lyrics && !state.lyric_line.is_empty() {
+                Some(state.lyric_line.as_str())
+            } else {
+                None
+            },
+            stt_line: if state.settings.show_stt && !state.stt_line.is_empty() {
+                Some(state.stt_line.as_str())
+            } else {
+                None
+            },
+        };
+        presented = gpu.render_and_present(&view, win_alpha, &overlay);
     });
 
     presented
@@ -466,6 +524,28 @@ fn tick_frame(hwnd: HWND) -> (f32, bool) {
         };
         let snap = state.media_monitor.snapshot(pref);
         state.media_info = snap.current;
+
+        state.lyrics.update_track(
+            &state.media_info.artist,
+            &state.media_info.title,
+            state.media_info.duration_ms,
+            state.settings.show_lyrics,
+        );
+        state.lyric_line = if state.settings.show_lyrics {
+            state.lyrics.current_line(state.media_info.estimated_position_ms())
+        } else {
+            String::new()
+        };
+
+        if state.settings.show_stt {
+            let (stt_chunk, stt_sr) = state.audio.drain_stt_audio();
+            if !stt_chunk.is_empty() {
+                state.stt.push_audio(stt_chunk, stt_sr);
+            }
+            state.stt_line = state.stt.current_text();
+        } else {
+            state.stt_line.clear();
+        }
 
         let mut names: Vec<String> = Vec::new();
         for sess in &snap.sessions {

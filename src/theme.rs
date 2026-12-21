@@ -83,6 +83,12 @@ pub struct AppSettings {
     pub opacity_pct: u8,
     #[serde(default = "default_true")]
     pub show_media: bool,
+    #[serde(default = "default_true")]
+    pub show_lyrics: bool,
+    #[serde(default)]
+    pub show_stt: bool,
+    #[serde(default)]
+    pub gemini_api_key: String,
     #[serde(default)]
     pub preferred_source: String,
     #[serde(default = "default_true")]
@@ -109,6 +115,9 @@ impl Default for AppSettings {
             custom_colors: CustomColors::default(),
             opacity_pct: default_opacity_pct(),
             show_media: true,
+            show_lyrics: true,
+            show_stt: false,
+            gemini_api_key: String::new(),
             preferred_source: String::new(),
             topmost: true,
             click_through: false,

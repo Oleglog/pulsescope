@@ -1,6 +1,6 @@
 use crate::dsp::NUM_BANDS;
 use crate::render::{gear_button_rect, mini_button_rect, FrameView};
-use crate::theme::{shade_color, Palette, VizMode};
+use crate::theme::{lerp_rgb, shade_color, Palette, VizMode};
 use std::f32::consts::PI;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -35,9 +35,10 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -67,6 +68,13 @@ fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
         + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 }
 
+pub struct OverlayText<'a> {
+    pub media_title: Option<&'a str>,
+    pub media_playing: bool,
+    pub lyric_line: Option<&'a str>,
+    pub stt_line: Option<&'a str>,
+}
+
 pub struct GpuRenderer {
     _d3d_device: ID3D11Device,
     _dcomp_device: IDCompositionDevice,
@@ -80,6 +88,8 @@ pub struct GpuRenderer {
     brush: ID2D1SolidColorBrush,
     round_stroke: ID2D1StrokeStyle,
     text_format: IDWriteTextFormat,
+    lyrics_format: IDWriteTextFormat,
+    stt_format: IDWriteTextFormat,
     width: i32,
     height: i32,
     dpi: i32,
@@ -190,6 +200,36 @@ impl GpuRenderer {
             };
             text_format.SetTrimming(&trimming, &ellipsis)?;
 
+            let lyrics_format = dwrite.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.5 * scale_f,
+                w!("ru-ru"),
+            )?;
+            lyrics_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            lyrics_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            lyrics_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let l_ellipsis = dwrite.CreateEllipsisTrimmingSign(&lyrics_format)?;
+            lyrics_format.SetTrimming(&trimming, &l_ellipsis)?;
+
+            let stt_format = dwrite.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                11.5 * scale_f,
+                w!("ru-ru"),
+            )?;
+            stt_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            stt_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            stt_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let s_ellipsis = dwrite.CreateEllipsisTrimmingSign(&stt_format)?;
+            stt_format.SetTrimming(&trimming, &s_ellipsis)?;
+
             let mut renderer = Self {
                 _d3d_device: d3d_device,
                 _dcomp_device: dcomp_device,
@@ -203,6 +243,8 @@ impl GpuRenderer {
                 brush,
                 round_stroke,
                 text_format,
+                lyrics_format,
+                stt_format,
                 width: w,
                 height: h,
                 dpi,
@@ -265,8 +307,7 @@ impl GpuRenderer {
         &mut self,
         view: &FrameView<'_>,
         win_alpha: f32,
-        media_text: Option<&str>,
-        media_playing: bool,
+        overlay: &OverlayText<'_>,
     ) -> bool {
         let w = self.width as f32;
         let h = self.height as f32;
@@ -316,11 +357,13 @@ impl GpuRenderer {
                 VizMode::Particles => self.draw_particles(w, h, view, scale_f),
             }
 
-            if let Some(text) = media_text {
+            if let Some(text) = overlay.media_title {
                 if !text.is_empty() {
-                    self.draw_media_title(w, view, scale_f, pal, text, media_playing);
+                    self.draw_media_title(w, view, scale_f, pal, text, overlay.media_playing);
                 }
             }
+
+            self.draw_subtitle_lines(w, h, scale_f, pal, overlay.lyric_line, overlay.stt_line);
 
             self.draw_hover_controls(view, scale_f, pal);
 
@@ -872,6 +915,114 @@ impl GpuRenderer {
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
         );
+    }
+
+    unsafe fn draw_subtitle_lines(
+        &self,
+        w: f32,
+        h: f32,
+        scale_f: f32,
+        pal: Palette,
+        lyric_line: Option<&str>,
+        stt_line: Option<&str>,
+    ) {
+        let lyric = lyric_line.map(str::trim).filter(|s| !s.is_empty());
+        let stt = stt_line.map(str::trim).filter(|s| !s.is_empty());
+        if (lyric.is_none() && stt.is_none()) || h < 120.0 * scale_f {
+            return;
+        }
+
+        let band_h = if lyric.is_some() && stt.is_some() {
+            54.0 * scale_f
+        } else {
+            34.0 * scale_f
+        };
+        let top_y = (h - band_h).max(0.0);
+
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: color_f(pal.bg, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.45,
+                color: color_f(pal.bg, 0.72),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: color_f(pal.bg, 0.88),
+            },
+        ];
+        if let Ok(sc) = self.d2d_ctx.CreateGradientStopCollection(
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        ) {
+            let lp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: 0.0, y: top_y },
+                endPoint: D2D_POINT_2F { x: 0.0, y: h },
+            };
+            if let Ok(lg) = self.d2d_ctx.CreateLinearGradientBrush(&lp, None, &sc) {
+                self.d2d_ctx.FillRectangle(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: top_y,
+                        right: w,
+                        bottom: h,
+                    },
+                    &lg,
+                );
+            }
+        }
+
+        let pad_x = 18.0 * scale_f;
+        let line_h = 20.0 * scale_f;
+        let bottom_pad = 8.0 * scale_f;
+
+        if let Some(s) = stt {
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            let y1 = h - bottom_pad;
+            let y0 = y1 - line_h;
+            let col = lerp_rgb(pal.text, pal.accent, 0.42);
+            self.brush.SetColor(&color_f(col, 0.94));
+            self.d2d_ctx.DrawText(
+                &wide,
+                &self.stt_format,
+                &D2D_RECT_F {
+                    left: pad_x,
+                    top: y0,
+                    right: (w - pad_x).max(pad_x + 20.0),
+                    bottom: y1,
+                },
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        if let Some(l) = lyric {
+            let wide: Vec<u16> = l.encode_utf16().collect();
+            let y1 = if stt.is_some() {
+                h - bottom_pad - line_h - 1.0 * scale_f
+            } else {
+                h - bottom_pad
+            };
+            let y0 = y1 - line_h;
+            self.brush.SetColor(&color_f(pal.text, 0.98));
+            self.d2d_ctx.DrawText(
+                &wide,
+                &self.lyrics_format,
+                &D2D_RECT_F {
+                    left: pad_x,
+                    top: y0,
+                    right: (w - pad_x).max(pad_x + 20.0),
+                    bottom: y1,
+                },
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
     }
 
     unsafe fn draw_hover_button_bg(

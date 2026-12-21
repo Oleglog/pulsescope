@@ -14,7 +14,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
     HBITMAP, HDC, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -50,6 +52,8 @@ enum HoverTarget {
     Palette(usize),
     Slider,
     RandBtn,
+    PasteKeyBtn,
+    ClearKeyBtn,
     SourceBox,
     ExitBtn,
 }
@@ -80,6 +84,14 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
         1 => {
             if lay.rand_btn.contains(x, y) {
                 return HoverTarget::RandBtn;
+            }
+        }
+        2 => {
+            if lay.paste_key_btn.contains(x, y) {
+                return HoverTarget::PasteKeyBtn;
+            }
+            if lay.clear_key_btn.contains(x, y) {
+                return HoverTarget::ClearKeyBtn;
             }
         }
         _ => {
@@ -140,7 +152,7 @@ struct TabLayout {
     header_h: i32,
     close_btn: BoxRc,
     tab_bar: BoxRc,
-    tabs: [BoxRc; 3],
+    tabs: [BoxRc; 4],
     // Tab 0: Effect
     mode_card: BoxRc,
     modes: [BoxRc; 4],
@@ -154,7 +166,15 @@ struct TabLayout {
     sv_rect: BoxRc,
     hue_rect: BoxRc,
     rand_btn: BoxRc,
-    // Tab 2: Window
+    // Tab 2: Text (LRCLIB + Gemini STT)
+    lyrics_card: BoxRc,
+    tog_lyrics: BoxRc,
+    stt_card: BoxRc,
+    tog_stt: BoxRc,
+    key_status_rc: BoxRc,
+    paste_key_btn: BoxRc,
+    clear_key_btn: BoxRc,
+    // Tab 3: Window
     source_card: BoxRc,
     source_box: BoxRc,
     source_prev: BoxRc,
@@ -189,11 +209,12 @@ impl TabLayout {
             b: header_h + s(34),
         };
         let tab_pad = s(3);
-        let tw = (inner - tab_pad * 2) / 3;
+        let tw = (inner - tab_pad * 2) / 4;
         let tabs = [
             BoxRc { l: tab_bar.l + tab_pad, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw, b: tab_bar.b - tab_pad },
             BoxRc { l: tab_bar.l + tab_pad + tw, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 2, b: tab_bar.b - tab_pad },
-            BoxRc { l: tab_bar.l + tab_pad + tw * 2, t: tab_bar.t + tab_pad, r: tab_bar.r - tab_pad, b: tab_bar.b - tab_pad },
+            BoxRc { l: tab_bar.l + tab_pad + tw * 2, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 3, b: tab_bar.b - tab_pad },
+            BoxRc { l: tab_bar.l + tab_pad + tw * 3, t: tab_bar.t + tab_pad, r: tab_bar.r - tab_pad, b: tab_bar.b - tab_pad },
         ];
 
         let top = tab_bar.b + s(12);
@@ -244,7 +265,18 @@ impl TabLayout {
         let hue_rect = BoxRc { l: pad, t: sv_rect.b + s(10), r: pad + inner, b: sv_rect.b + s(28) };
         let rand_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
-        // Tab 2: Window
+        // Tab 2: Text (LRCLIB + Gemini STT)
+        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(92) };
+        let tog_lyrics = BoxRc { l: mx, t: lyrics_card.t + s(30), r: mx + m_inner, b: lyrics_card.t + s(60) };
+
+        let stt_card = BoxRc { l: pad, t: lyrics_card.b + s(12), r: pad + inner, b: lyrics_card.b + s(188) };
+        let tog_stt = BoxRc { l: mx, t: stt_card.t + s(30), r: mx + m_inner, b: stt_card.t + s(60) };
+        let key_status_rc = BoxRc { l: mx, t: tog_stt.b + s(8), r: mx + m_inner, b: tog_stt.b + s(36) };
+        let kw = (m_inner - gap) * 2 / 3;
+        let paste_key_btn = BoxRc { l: mx, t: key_status_rc.b + s(10), r: mx + kw, b: key_status_rc.b + s(44) };
+        let clear_key_btn = BoxRc { l: mx + kw + gap, t: key_status_rc.b + s(10), r: mx + m_inner, b: key_status_rc.b + s(44) };
+
+        // Tab 3: Window
         let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(112) };
         let source_box = BoxRc { l: mx, t: source_card.t + s(32), r: mx + m_inner, b: source_card.t + s(64) };
         let aw = s(32);
@@ -277,6 +309,13 @@ impl TabLayout {
             sv_rect,
             hue_rect,
             rand_btn,
+            lyrics_card,
+            tog_lyrics,
+            stt_card,
+            tog_stt,
+            key_status_rc,
+            paste_key_btn,
+            clear_key_btn,
             source_card,
             source_box,
             source_prev,
@@ -364,7 +403,7 @@ struct SettingsState {
     sat: f32,
     val: f32,
     hover: HoverTarget,
-    tog_anim: [f32; 4],
+    tog_anim: [f32; 6],
     drag: DragTarget,
 }
 
@@ -391,7 +430,7 @@ impl SettingsState {
             sat: 0.77,
             val: 0.97,
             hover: HoverTarget::None,
-            tog_anim: [1.0, 0.0, 1.0, 0.0],
+            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
             drag: DragTarget::None,
         }
     }
@@ -563,6 +602,46 @@ fn update_drag(lay: &TabLayout, x: i32, y: i32, persist: bool) {
         }
         DragTarget::None => {}
     }
+}
+
+fn read_clipboard_text(hwnd: HWND) -> String {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        let hmem = GetClipboardData(CF_UNICODETEXT);
+        if !hmem.is_null() {
+            let ptr = GlobalLock(hmem) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 512 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                out = String::from_utf16_lossy(slice).trim().to_string();
+                let _ = GlobalUnlock(hmem);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+fn masked_key_label(configured: &str) -> String {
+    let t = configured.trim();
+    if !t.is_empty() {
+        let prefix: String = t.chars().take(4).collect();
+        return format!("Ключ: {prefix}•••• (сохранён)");
+    }
+    if std::env::var("GEMINI_API_KEY")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return "Ключ: из GEMINI_API_KEY".to_string();
+    }
+    "Ключ: не задан (Google AI Studio)".to_string()
 }
 
 fn cycle_source(dir: isize) {
@@ -751,6 +830,21 @@ unsafe fn present_settings() {
                 let rhov = cur.hover == HoverTarget::RandBtn;
                 fill_round(buf, uw, uh, lay.rand_btn, if rhov { PILL_HOVER } else { CARD_BG }, if rhov { ACCENT } else { BORDER }, sc(10));
             }
+            2 => {
+                // Lyrics card (LRCLIB)
+                fill_round(buf, uw, uh, lay.lyrics_card, CARD_BG, BORDER, sc(12));
+                draw_toggle_anim(buf, uw, uh, lay.tog_lyrics, cur.tog_anim[4], cur.dpi);
+
+                // STT card (Gemini API)
+                fill_round(buf, uw, uh, lay.stt_card, CARD_BG, BORDER, sc(12));
+                draw_toggle_anim(buf, uw, uh, lay.tog_stt, cur.tog_anim[5], cur.dpi);
+                fill_round(buf, uw, uh, lay.key_status_rc, PILL_BG, BORDER, sc(8));
+
+                let phov = cur.hover == HoverTarget::PasteKeyBtn;
+                fill_round(buf, uw, uh, lay.paste_key_btn, if phov { PILL_HOVER } else { PILL_BG }, if phov { ACCENT } else { BORDER }, sc(9));
+                let chov = cur.hover == HoverTarget::ClearKeyBtn;
+                fill_round(buf, uw, uh, lay.clear_key_btn, if chov { (98, 36, 44) } else { EXIT_BG }, EXIT_BORDER, sc(9));
+            }
             _ => {
                 // Source card
                 fill_round(buf, uw, uh, lay.source_card, CARD_BG, BORDER, sc(12));
@@ -798,7 +892,7 @@ unsafe fn present_settings() {
         );
         draw_text(surf.dc, cur.font_semi, "×", lay.close_btn.to_rect(), TEXT_PRI, DT_CENTER);
 
-        let tab_names = ["Эффект", "Цвета", "Окно"];
+        let tab_names = ["Эффект", "Цвета", "Текст", "Окно"];
         for (i, name) in tab_names.iter().enumerate() {
             let on = cur.active_tab == i;
             draw_text(
@@ -845,6 +939,19 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, cur.font_small, &txt, lay.swatches[i].to_rect(), fg, DT_CENTER);
                 }
                 draw_text(surf.dc, cur.font_semi, "Случайная палитра", lay.rand_btn.to_rect(), TEXT_PRI, DT_CENTER);
+            }
+            2 => {
+                draw_text(surf.dc, cur.font_small, "СУБТИТРЫ ТРЕКОВ (LRCLIB)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(8, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Текст треков (синхронно)", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.t, right: lay.tog_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_lyrics.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Бесплатно и без ключа · строка 1", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.b + scale(2, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.b - scale(6, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+
+                draw_text(surf.dc, cur.font_small, "РАСПОЗНАВАНИЕ РЕЧИ (GEMINI API)", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(8, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Слова из звука · строка 2", RECT { left: lay.tog_stt.l, top: lay.tog_stt.t, right: lay.tog_stt.r - scale(48, cur.dpi), bottom: lay.tog_stt.b }, TEXT_PRI, DT_LEFT);
+
+                let status = masked_key_label(&settings.gemini_api_key);
+                draw_text(surf.dc, cur.font_small, &status, RECT { left: lay.key_status_rc.l + scale(10, cur.dpi), top: lay.key_status_rc.t, right: lay.key_status_rc.r - scale(10, cur.dpi), bottom: lay.key_status_rc.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_semi, "Вставить ключ", lay.paste_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_text(surf.dc, cur.font_semi, "Очистить", lay.clear_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
             }
             _ => {
                 draw_text(surf.dc, cur.font_small, "ИСТОЧНИК ТРЕКА", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
@@ -918,6 +1025,8 @@ pub fn tick_and_draw(dt: f32) {
         if settings.mini_mode { 1.0 } else { 0.0 },
         if settings.topmost { 1.0 } else { 0.0 },
         if settings.click_through { 1.0 } else { 0.0 },
+        if settings.show_lyrics { 1.0 } else { 0.0 },
+        if settings.show_stt { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -1077,6 +1186,32 @@ unsafe extern "system" fn settings_wnd_proc(
                         let colors = crate::theme::CustomColors::random_pleasant(seed);
                         ui::set_custom_palette(colors);
                         load_hsv_from_swatch(st().active_swatch);
+                        return 0;
+                    }
+                }
+                2 => {
+                    let (settings, _) = ui::current_settings_and_sources();
+                    if lay.tog_lyrics.contains(x, y) {
+                        ui::set_show_lyrics(!settings.show_lyrics);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_stt.contains(x, y) {
+                        ui::set_show_stt(!settings.show_stt);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.paste_key_btn.contains(x, y) {
+                        let key = read_clipboard_text(hwnd);
+                        if !key.is_empty() {
+                            ui::set_gemini_api_key(key);
+                            sync_settings_ui();
+                        }
+                        return 0;
+                    }
+                    if lay.clear_key_btn.contains(x, y) {
+                        ui::set_gemini_api_key(String::new());
+                        sync_settings_ui();
                         return 0;
                     }
                 }
@@ -1288,6 +1423,8 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.mini_mode { 1.0 } else { 0.0 },
             if settings.topmost { 1.0 } else { 0.0 },
             if settings.click_through { 1.0 } else { 0.0 },
+            if settings.show_lyrics { 1.0 } else { 0.0 },
+            if settings.show_stt { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
     });
@@ -1382,10 +1519,14 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, w, h, sx, sy), HoverTarget::Slider);
         let (rx, ry) = center(lay.rand_btn);
         assert_eq!(hit_hover(&lay, 1, w, h, rx, ry), HoverTarget::RandBtn);
+        let (pkx, pky) = center(lay.paste_key_btn);
+        assert_eq!(hit_hover(&lay, 2, w, h, pkx, pky), HoverTarget::PasteKeyBtn);
+        let (ckx, cky) = center(lay.clear_key_btn);
+        assert_eq!(hit_hover(&lay, 2, w, h, ckx, cky), HoverTarget::ClearKeyBtn);
         let (bx, by) = center(lay.source_box);
-        assert_eq!(hit_hover(&lay, 2, w, h, bx, by), HoverTarget::SourceBox);
+        assert_eq!(hit_hover(&lay, 3, w, h, bx, by), HoverTarget::SourceBox);
         let (ex, ey) = center(lay.exit_btn);
-        assert_eq!(hit_hover(&lay, 2, w, h, ex, ey), HoverTarget::ExitBtn);
+        assert_eq!(hit_hover(&lay, 3, w, h, ex, ey), HoverTarget::ExitBtn);
     }
 
     #[test]
@@ -1434,6 +1575,20 @@ mod tests {
             let tab2 = [
                 ("close", lay.close_btn),
                 ("tab_bar", lay.tab_bar),
+                ("tog_lyrics", lay.tog_lyrics),
+                ("tog_stt", lay.tog_stt),
+                ("key_status", lay.key_status_rc),
+                ("paste_key", lay.paste_key_btn),
+                ("clear_key", lay.clear_key_btn),
+            ];
+            for (n, r) in tab2 {
+                assert_in_bounds(r, w, h, n);
+            }
+            assert_no_overlaps(&tab2);
+
+            let tab3 = [
+                ("close", lay.close_btn),
+                ("tab_bar", lay.tab_bar),
                 ("src", lay.source_box),
                 ("tog_media", lay.tog_media),
                 ("tog_mini", lay.tog_mini),
@@ -1441,10 +1596,10 @@ mod tests {
                 ("tog_ct", lay.tog_ct),
                 ("exit", lay.exit_btn),
             ];
-            for (n, r) in tab2 {
+            for (n, r) in tab3 {
                 assert_in_bounds(r, w, h, n);
             }
-            assert_no_overlaps(&tab2);
+            assert_no_overlaps(&tab3);
         }
     }
 }
