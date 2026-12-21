@@ -29,7 +29,45 @@ pub struct FxState {
     ring_cooldown: f32,
 }
 
+#[derive(Clone, Copy)]
+pub struct ParticleView {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub hue_t: f32,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct ShockRingView {
+    pub radius: f32,
+    pub alpha: f32,
+}
+
 impl FxState {
+    pub fn particles_slice(&self) -> Vec<ParticleView> {
+        self.particles
+            .iter()
+            .map(|p| ParticleView {
+                x: p.x,
+                y: p.y,
+                size: p.size,
+                hue_t: p.hue_t,
+                alpha: p.alpha,
+            })
+            .collect()
+    }
+
+    pub fn rings_slice(&self) -> Vec<ShockRingView> {
+        self.rings
+            .iter()
+            .map(|r| ShockRingView {
+                radius: r.radius,
+                alpha: r.alpha,
+            })
+            .collect()
+    }
+
     pub fn new() -> Self {
         let mut particles = [Particle {
             x: 0.5,
@@ -223,6 +261,7 @@ pub fn apply_rounded_alpha_premul(buf: &mut [u32], w: usize, h: usize, radius: f
 
 /// Restores opaque alpha only for the top `text_bottom_y` rows touched by GDI `DrawTextW`,
 /// then applies sub-pixel premultiplied rounded-corner alpha only on the 4 corner squares.
+#[allow(dead_code)]
 pub fn apply_rounded_alpha_premul_with_text_rows(
     buf: &mut [u32],
     w: usize,
@@ -864,6 +903,7 @@ fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, radius
     }
 }
 
+#[allow(dead_code)]
 pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
     if w == 0 || h == 0 || buf.len() < w * h {
         return;

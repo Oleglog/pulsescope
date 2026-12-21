@@ -2,6 +2,7 @@
 
 mod audio;
 mod dsp;
+mod gpu_render;
 mod icon;
 mod media;
 mod render;

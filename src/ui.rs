@@ -1,28 +1,18 @@
 use crate::audio::AudioCapture;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
+use crate::gpu_render::GpuRenderer;
 use crate::icon::create_tray_icon;
 use crate::media::{MediaInfo, MediaMonitor};
-use crate::render::{
-    apply_rounded_alpha_premul_with_text_rows, gear_button_rect, mini_button_rect,
-    render_frame_pixels, FrameView, FxState,
-};
+use crate::render::{gear_button_rect, mini_button_rect, FrameView, FxState};
 use crate::settings_ui;
-use crate::theme::{rgb, AppSettings, CustomColors, PaletteKind, VizMode};
+use crate::theme::{AppSettings, CustomColors, PaletteKind, VizMode};
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-    DrawTextW, Ellipse, GetDC, GetStockObject, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD,
-    HBITMAP, HDC, HFONT, NULL_PEN, OUT_DEFAULT_PRECIS, TRANSPARENT,
-};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -34,16 +24,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, WaitMessage, GWL_EXSTYLE, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, WaitMessage,
+    GWL_EXSTYLE, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_VISIBLE,
 };
 
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
@@ -90,57 +79,6 @@ enum DragAction {
     },
 }
 
-struct DibSurface {
-    dc: HDC,
-    bmp: HBITMAP,
-    old_bmp: *mut c_void,
-    bits: *mut u32,
-    w: i32,
-    h: i32,
-}
-
-impl DibSurface {
-    unsafe fn new(screen_dc: HDC, w: i32, h: i32) -> Option<Self> {
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..std::mem::zeroed()
-            },
-            bmiColors: [std::mem::zeroed()],
-        };
-        let mut bits_ptr: *mut c_void = ptr::null_mut();
-        let dc = CreateCompatibleDC(screen_dc);
-        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, ptr::null_mut(), 0);
-        if bmp.is_null() || bits_ptr.is_null() {
-            if !bmp.is_null() {
-                DeleteObject(bmp);
-            }
-            DeleteDC(dc);
-            return None;
-        }
-        let old_bmp = SelectObject(dc, bmp);
-        Some(Self {
-            dc,
-            bmp,
-            old_bmp,
-            bits: bits_ptr as *mut u32,
-            w,
-            h,
-        })
-    }
-
-    unsafe fn destroy(self) {
-        SelectObject(self.dc, self.old_bmp);
-        DeleteObject(self.bmp);
-        DeleteDC(self.dc);
-    }
-}
-
 struct AppState {
     audio: AudioCapture,
     media_monitor: MediaMonitor,
@@ -155,8 +93,10 @@ struct AppState {
     win_y: i32,
     win_w: i32,
     win_h: i32,
+    pos_dirty: bool,
+    size_dirty: bool,
     normal_size: (i32, i32),
-    surface: Option<DibSurface>,
+    gpu: Option<GpuRenderer>,
     visible: bool,
     hovered: bool,
     hover_anim: f32,
@@ -166,7 +106,6 @@ struct AppState {
     active_audio: bool,
     last_tick: Instant,
     tray_icon: HICON,
-    font_title: HFONT,
 }
 
 impl AppState {
@@ -187,8 +126,10 @@ impl AppState {
             win_y: 200,
             win_w: BASE_WIDTH,
             win_h: BASE_HEIGHT,
+            pos_dirty: false,
+            size_dirty: false,
             normal_size: (BASE_WIDTH, BASE_HEIGHT),
-            surface: None,
+            gpu: None,
             visible: true,
             hovered: false,
             hover_anim: 0.0,
@@ -198,7 +139,6 @@ impl AppState {
             active_audio: false,
             last_tick: Instant::now(),
             tray_icon: ptr::null_mut(),
-            font_title: ptr::null_mut(),
         }
     }
 
@@ -327,34 +267,14 @@ pub fn set_mini_mode(enabled: bool) {
         };
         s.win_w = nw;
         s.win_h = nh;
+        s.size_dirty = true;
+        s.pos_dirty = true;
     });
 }
 
 pub fn request_exit() {
     unsafe {
         PostQuitMessage(0);
-    }
-}
-
-fn create_font(px_height: i32, weight: i32, dpi: i32) -> HFONT {
-    let face = to_wide("Segoe UI Variable Text");
-    unsafe {
-        CreateFontW(
-            -scale(px_height, dpi),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            face.as_ptr(),
-        )
     }
 }
 
@@ -368,11 +288,8 @@ fn apply_topmost(hwnd: HWND, topmost: bool) {
 fn apply_click_through(hwnd: HWND, enabled: bool) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_ex = if enabled {
-            ex | WS_EX_TRANSPARENT as isize
-        } else {
-            ex & !(WS_EX_TRANSPARENT as isize)
-        };
+        let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+        let new_ex = if enabled { ex | mask } else { ex & !mask };
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
         SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -455,12 +372,9 @@ fn cursor_hover_state(hwnd: HWND, hover_anim: f32, win_w: i32, win_h: i32) -> (b
     (true, on_gear, on_mini)
 }
 
-unsafe fn present_widget(hwnd: HWND) {
-    let screen_dc = GetDC(ptr::null_mut());
-    if screen_dc.is_null() {
-        return;
-    }
+unsafe fn present_widget(hwnd: HWND) -> bool {
     let dpi = DPI_CELL.with(Cell::get);
+    let mut presented = false;
 
     with_state(|state| {
         if !state.visible {
@@ -472,22 +386,33 @@ unsafe fn present_widget(hwnd: HWND) {
             return;
         }
 
-        let needs_new = state
-            .surface
-            .as_ref()
-            .map(|s| s.w != w || s.h != h)
-            .unwrap_or(true);
-        if needs_new {
-            if let Some(old) = state.surface.take() {
-                old.destroy();
+        if state.pos_dirty || state.size_dirty {
+            let flags = if state.size_dirty {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            } else {
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            };
+            SetWindowPos(hwnd, ptr::null_mut(), state.win_x, state.win_y, w, h, flags);
+            if state.size_dirty {
+                if let Some(gpu) = state.gpu.as_mut() {
+                    let _ = gpu.resize(w, h);
+                }
             }
-            state.surface = DibSurface::new(screen_dc, w, h);
+            state.pos_dirty = false;
+            state.size_dirty = false;
         }
-        let Some(surf) = state.surface.as_ref() else {
+
+        let Some(gpu) = state.gpu.as_mut() else {
             return;
         };
 
-        let pixels = std::slice::from_raw_parts_mut(surf.bits, (w as usize) * (h as usize));
+        let media_text = state.media_info.format_display();
+        let media_opt = if state.settings.show_media && !media_text.is_empty() {
+            Some(media_text.as_str())
+        } else {
+            None
+        };
+
         let view = FrameView {
             bands: &state.analyzer.bands,
             peaks: &state.analyzer.peaks,
@@ -503,88 +428,14 @@ unsafe fn present_widget(hwnd: HWND) {
             mini_mode: state.settings.mini_mode,
             fx: &state.fx,
         };
-        render_frame_pixels(pixels, w as usize, h as usize, &view);
-
-        // Clean Now Playing track ONLY (no FPS / mode / LIVE / PulseScope clutter)
-        let media_text = state.media_info.format_display();
-        let drew_media = state.settings.show_media && !media_text.is_empty();
-        if drew_media {
-            let pal = state
-                .settings
-                .palette
-                .colors_with_custom(state.settings.custom_colors);
-            SetBkMode(surf.dc, TRANSPARENT as i32);
-
-            let (mini_left, _, _, _) = mini_button_rect(w, dpi, state.hover_anim);
-            let right_edge = (mini_left - scale(8, dpi)).min(w - scale(14, dpi));
-
-            let dot_r = scale(4, dpi).max(3);
-            let dot_x = scale(18, dpi);
-            let dot_y = scale(21, dpi);
-            let dot_color = if state.media_info.is_playing {
-                pal.accent
-            } else {
-                pal.muted
-            };
-            let dot_brush = CreateSolidBrush(rgb(dot_color));
-            let null_pen = GetStockObject(NULL_PEN);
-            let ob = SelectObject(surf.dc, dot_brush);
-            let op = SelectObject(surf.dc, null_pen);
-            Ellipse(surf.dc, dot_x - dot_r, dot_y - dot_r, dot_x + dot_r, dot_y + dot_r);
-            SelectObject(surf.dc, ob);
-            SelectObject(surf.dc, op);
-            DeleteObject(dot_brush);
-
-            let old_f = SelectObject(surf.dc, state.font_title);
-            SetTextColor(surf.dc, rgb(pal.text));
-            let mut left_rc = RECT {
-                left: scale(28, dpi),
-                top: scale(9, dpi),
-                right: right_edge.max(scale(60, dpi)),
-                bottom: scale(33, dpi),
-            };
-            let wide = to_wide(&media_text);
-            DrawTextW(
-                surf.dc,
-                wide.as_ptr(),
-                -1,
-                &mut left_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            SelectObject(surf.dc, old_f);
-        }
-
-        // Smooth sub-pixel premultiplied rounded corners AFTER GDI text drawing
-        let radius = (18.0 * (dpi.max(72) as f32 / 96.0)).min((w.min(h) as f32) * 0.45);
-        let text_rows = if drew_media { scale(38, dpi) as usize } else { 0 };
-        apply_rounded_alpha_premul_with_text_rows(pixels, w as usize, h as usize, radius, text_rows);
-
-        let pt_dst = POINT { x: state.win_x, y: state.win_y };
-        let size = SIZE { cx: w, cy: h };
-        let pt_src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: state.settings.alpha_byte(),
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            screen_dc,
-            &pt_dst,
-            &size,
-            surf.dc,
-            &pt_src,
-            0,
-            &blend,
-            ULW_ALPHA,
-        );
+        let win_alpha = state.settings.alpha_byte() as f32 / 255.0;
+        presented = gpu.render_and_present(&view, win_alpha, media_opt, state.media_info.is_playing);
     });
 
-    ReleaseDC(ptr::null_mut(), screen_dc);
+    presented
 }
 
-fn tick_frame(hwnd: HWND) -> f32 {
+fn tick_frame(hwnd: HWND) -> (f32, bool) {
     let (prev_anim, win_w, win_h) = with_state(|s| (s.hover_anim, s.win_w, s.win_h)).unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT));
     let (hovered, gear_hovered, mini_hovered) = cursor_hover_state(hwnd, prev_anim, win_w, win_h);
 
@@ -632,12 +483,12 @@ fn tick_frame(hwnd: HWND) -> f32 {
     })
     .unwrap_or((0.016, false));
 
-    if should_draw {
-        unsafe {
-            present_widget(hwnd);
-        }
-    }
-    dt
+    let presented = if should_draw {
+        unsafe { present_widget(hwnd) }
+    } else {
+        false
+    };
+    (dt, presented)
 }
 
 fn show_tray_menu(hwnd: HWND) {
@@ -763,8 +614,13 @@ unsafe extern "system" fn wnd_proc(
 
             with_state(|s| match drag {
                 DragAction::Move { grab_x, grab_y, start_x, start_y } => {
-                    s.win_x = start_x + (pt.x - grab_x);
-                    s.win_y = start_y + (pt.y - grab_y);
+                    let nx = start_x + (pt.x - grab_x);
+                    let ny = start_y + (pt.y - grab_y);
+                    if nx != s.win_x || ny != s.win_y {
+                        s.win_x = nx;
+                        s.win_y = ny;
+                        s.pos_dirty = true;
+                    }
                 }
                 DragAction::Resize { edge, grab_x, grab_y, start_x, start_y, start_w, start_h } => {
                     let dx = pt.x - grab_x;
@@ -784,11 +640,18 @@ unsafe extern "system" fn wnd_proc(
                     if matches!(edge, ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight) {
                         nh = (start_h + dy).max(min_h);
                     }
-                    s.win_x = nx;
-                    s.win_y = ny;
-                    s.win_w = nw;
-                    s.win_h = nh;
-                    s.normal_size = (nw, nh);
+                    if nx != s.win_x || ny != s.win_y {
+                        s.win_x = nx;
+                        s.win_y = ny;
+                        s.pos_dirty = true;
+                    }
+                    if nw != s.win_w || nh != s.win_h {
+                        s.win_w = nw;
+                        s.win_h = nh;
+                        s.normal_size = (nw, nh);
+                        s.size_dirty = true;
+                        s.pos_dirty = true;
+                    }
                 }
                 DragAction::None => {}
             });
@@ -902,22 +765,15 @@ unsafe extern "system" fn wnd_proc(
             };
             Shell_NotifyIconW(NIM_DELETE, &nid);
 
-            let res = with_state(|s| {
-                if let Some(surf) = s.surface.take() {
-                    surf.destroy();
-                }
+            let icon = with_state(|s| {
+                s.gpu = None;
                 let icon = s.tray_icon;
-                let ft = s.font_title;
                 s.tray_icon = ptr::null_mut();
-                s.font_title = ptr::null_mut();
-                (icon, ft)
+                icon
             });
-            if let Some((icon, ft)) = res {
+            if let Some(icon) = icon {
                 if !icon.is_null() {
                     DestroyIcon(icon);
-                }
-                if !ft.is_null() {
-                    DeleteObject(ft);
                 }
             }
             PostQuitMessage(0);
@@ -959,7 +815,7 @@ pub fn run() {
         let title = to_wide("PulseScope");
 
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             class_name.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_VISIBLE,
@@ -994,7 +850,8 @@ pub fn run() {
         let x = ((screen_w - w) / 2).max(20);
         let y = (screen_h - h - scale(72, dpi)).max(20);
 
-        let font_title = create_font(13, FW_SEMIBOLD as i32, dpi);
+        SetWindowPos(hwnd, ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let gpu = GpuRenderer::new(hwnd, w, h, dpi).ok();
         let tray_icon = create_tray_icon();
 
         with_state(|s| {
@@ -1003,7 +860,7 @@ pub fn run() {
             s.win_y = y;
             s.win_w = w;
             s.win_h = h;
-            s.font_title = font_title;
+            s.gpu = gpu;
             s.tray_icon = tray_icon;
         });
 
@@ -1026,7 +883,7 @@ pub fn run() {
         nid.szTip[..len].copy_from_slice(&tip[..len]);
         Shell_NotifyIconW(NIM_ADD, &nid);
 
-        present_widget(hwnd);
+        let _ = present_widget(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         'main: loop {
@@ -1038,14 +895,14 @@ pub fn run() {
                 DispatchMessageW(&msg);
             }
 
-            let dt = tick_frame(hwnd);
+            let (dt, presented) = tick_frame(hwnd);
             settings_ui::tick_and_draw(dt);
 
             let is_vis = with_state(|s| s.visible).unwrap_or(false);
-            if is_vis {
-                let _ = DwmFlush();
-            } else {
+            if !is_vis {
                 WaitMessage();
+            } else if !presented {
+                let _ = DwmFlush();
             }
         }
 
