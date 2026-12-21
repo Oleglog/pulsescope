@@ -38,8 +38,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -89,6 +89,7 @@ pub struct GpuRenderer {
     clip_geom: Option<ID2D1RoundedRectangleGeometry>,
     brush: ID2D1SolidColorBrush,
     round_stroke: ID2D1StrokeStyle,
+    dwrite: IDWriteFactory,
     text_format: IDWriteTextFormat,
     lyrics_active_format: IDWriteTextFormat,
     lyrics_side_format: IDWriteTextFormat,
@@ -209,7 +210,7 @@ impl GpuRenderer {
                 DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                22.0 * scale_f,
+                23.0 * scale_f,
                 w!("ru-ru"),
             )?;
             lyrics_active_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -224,7 +225,7 @@ impl GpuRenderer {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                14.5 * scale_f,
+                15.0 * scale_f,
                 w!("ru-ru"),
             )?;
             lyrics_side_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -260,6 +261,7 @@ impl GpuRenderer {
                 clip_geom: None,
                 brush,
                 round_stroke,
+                dwrite,
                 text_format,
                 lyrics_active_format,
                 lyrics_side_format,
@@ -940,6 +942,131 @@ impl GpuRenderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_karaoke_line(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        pad_x: f32,
+        max_w: f32,
+        center_y: f32,
+        box_h: f32,
+        progress: f32,
+        enter: f32,
+        scale_f: f32,
+        pal: Palette,
+    ) {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let Ok(layout) = self.dwrite.CreateTextLayout(&wide, format, max_w, box_h) else {
+            return;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let _ = layout.GetMetrics(&mut metrics);
+
+        let origin = D2D_POINT_2F {
+            x: pad_x,
+            y: center_y - box_h * 0.5,
+        };
+        let text_left = (pad_x + metrics.left).max(pad_x);
+        let text_w = metrics.width.min(max_w).max(1.0);
+        let p = progress.clamp(0.0, 1.0);
+        let s_off = 1.5 * scale_f;
+
+        // Subtle drop shadow for legibility over visualizer bars
+        self.brush.SetColor(&color_f(pal.bg, 0.55));
+        self.d2d_ctx.DrawTextLayout(
+            D2D_POINT_2F {
+                x: origin.x + s_off,
+                y: origin.y + s_off,
+            },
+            &layout,
+            &self.brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+
+        // Pass 1: dimmed un-sung base text
+        self.brush
+            .SetColor(&color_f(pal.text, (0.28 * enter.max(0.45)).clamp(0.0, 1.0)));
+        self.d2d_ctx
+            .DrawTextLayout(origin, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        // Pass 2 & 3: soft-feathered glow + crisp bright left-to-right sweep
+        if p > 0.001 {
+            let feather = (36.0 * scale_f).min(text_w * 0.24).max(12.0 * scale_f);
+            let clear_x = text_left + (text_w + feather) * p;
+            let solid_x = clear_x - feather;
+            let lp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F {
+                    x: solid_x,
+                    y: center_y,
+                },
+                endPoint: D2D_POINT_2F {
+                    x: clear_x,
+                    y: center_y,
+                },
+            };
+
+            let glow_col = lerp_rgb(pal.text, pal.accent, 0.45);
+            let glow_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: color_f(glow_col, (0.14 * enter).clamp(0.0, 1.0)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: color_f(glow_col, 0.0),
+                },
+            ];
+            if let Ok(sc) = self.d2d_ctx.CreateGradientStopCollection(
+                &glow_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                if let Ok(glow_brush) = self.d2d_ctx.CreateLinearGradientBrush(&lp, None, &sc) {
+                    let ox = 1.3 * scale_f;
+                    let oy = 1.0 * scale_f;
+                    for (dx, dy) in [(-ox, -oy), (ox, -oy), (-ox, oy), (ox, oy)] {
+                        self.d2d_ctx.DrawTextLayout(
+                            D2D_POINT_2F {
+                                x: origin.x + dx,
+                                y: origin.y + dy,
+                            },
+                            &layout,
+                            &glow_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
+            }
+
+            let lit_col = lerp_rgb(pal.text, (255, 255, 255), 0.35);
+            let lit_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: color_f(lit_col, (0.72 + 0.28 * enter).clamp(0.0, 1.0)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: color_f(pal.text, 0.0),
+                },
+            ];
+            if let Ok(sc) = self.d2d_ctx.CreateGradientStopCollection(
+                &lit_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                if let Ok(lit_brush) = self.d2d_ctx.CreateLinearGradientBrush(&lp, None, &sc) {
+                    self.d2d_ctx.DrawTextLayout(
+                        origin,
+                        &layout,
+                        &lit_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
+        }
+    }
+
     unsafe fn draw_dynamic_lyrics(
         &self,
         w: f32,
@@ -956,6 +1083,7 @@ impl GpuRenderer {
         }
         let pad_x = 22.0 * scale_f;
         let max_r = (w - pad_x).max(pad_x + 20.0);
+        let max_w = (max_r - pad_x).max(20.0);
         let stage_top = 38.0 * scale_f;
         let compact = h < 165.0 * scale_f;
         let stage_h = if compact {
@@ -974,51 +1102,45 @@ impl GpuRenderer {
             .PushAxisAlignedClip(&stage_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         if compact {
-            let line = if !lyrics.current.trim().is_empty() {
-                lyrics.current.as_str()
+            let cur = lyrics.current.trim();
+            if !cur.is_empty() {
+                let box_h = (stage_rect.bottom - stage_rect.top).max(20.0 * scale_f);
+                let cy = (stage_rect.top + stage_rect.bottom) * 0.5;
+                self.draw_karaoke_line(
+                    cur,
+                    &self.lyrics_side_format,
+                    pad_x,
+                    max_w,
+                    cy,
+                    box_h,
+                    lyrics.progress,
+                    1.0,
+                    scale_f,
+                    pal,
+                );
             } else {
-                lyrics.next.as_str()
-            };
-            let wide: Vec<u16> = line.encode_utf16().collect();
-            let alpha = if lyrics.current.trim().is_empty() {
-                0.50
-            } else {
-                0.96
-            };
-            let shadow_rc = D2D_RECT_F {
-                left: pad_x,
-                top: stage_rect.top + 1.0 * scale_f,
-                right: max_r,
-                bottom: stage_rect.bottom + 1.0 * scale_f,
-            };
-            self.brush.SetColor(&color_f(pal.bg, 0.55));
-            self.d2d_ctx.DrawText(
-                &wide,
-                &self.lyrics_side_format,
-                &shadow_rc,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-            );
-            self.brush.SetColor(&color_f(pal.text, alpha));
-            self.d2d_ctx.DrawText(
-                &wide,
-                &self.lyrics_side_format,
-                &D2D_RECT_F {
-                    left: pad_x,
-                    top: stage_rect.top,
-                    right: max_r,
-                    bottom: stage_rect.bottom,
-                },
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-            );
+                let next = lyrics.next.trim();
+                let wide: Vec<u16> = next.encode_utf16().collect();
+                self.brush.SetColor(&color_f(pal.text, 0.36));
+                self.d2d_ctx.DrawText(
+                    &wide,
+                    &self.lyrics_side_format,
+                    &D2D_RECT_F {
+                        left: pad_x,
+                        top: stage_rect.top,
+                        right: max_r,
+                        bottom: stage_rect.bottom,
+                    },
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
         } else {
             let sc = scroll.clamp(0.0, 1.0);
             let enter = 1.0 - sc;
             let center_y = stage_top + stage_h * 0.48;
-            let line_gap = (30.0 * scale_f).min(stage_h * 0.34);
+            let line_gap = (31.0 * scale_f).min(stage_h * 0.34);
             let shift = sc * line_gap;
 
             // Previous line drifting upward and fading
@@ -1026,8 +1148,8 @@ impl GpuRenderer {
             if !prev.is_empty() {
                 let wide: Vec<u16> = prev.encode_utf16().collect();
                 let py = center_y - line_gap + shift;
-                let a = (0.36 * (1.0 - sc * 0.45)).clamp(0.0, 1.0);
-                self.brush.SetColor(&color_f(pal.muted, a));
+                let a = (0.28 * (1.0 - sc * 0.45)).clamp(0.0, 1.0);
+                self.brush.SetColor(&color_f(pal.text, a));
                 self.d2d_ctx.DrawText(
                     &wide,
                     &self.lyrics_side_format,
@@ -1043,77 +1165,23 @@ impl GpuRenderer {
                 );
             }
 
-            // Active line large and bright with subtle shadow
+            // Active line with Liner-style feathered left-to-right karaoke fill + soft glow
             let cur = lyrics.current.trim();
             if !cur.is_empty() {
-                let wide: Vec<u16> = cur.encode_utf16().collect();
-                let cy = center_y + shift;
-                let box_h = 16.0 * scale_f;
-                let s_off = 1.5 * scale_f;
-                self.brush.SetColor(&color_f(pal.bg, 0.62));
-                self.d2d_ctx.DrawText(
-                    &wide,
+                let cy = center_y + shift - 1.5 * scale_f * enter;
+                let box_h = 34.0 * scale_f;
+                self.draw_karaoke_line(
+                    cur,
                     &self.lyrics_active_format,
-                    &D2D_RECT_F {
-                        left: pad_x + s_off,
-                        top: cy - box_h + s_off,
-                        right: max_r + s_off,
-                        bottom: cy + box_h + s_off,
-                    },
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    pad_x,
+                    max_w,
+                    cy,
+                    box_h,
+                    lyrics.progress,
+                    enter,
+                    scale_f,
+                    pal,
                 );
-                let col = lerp_rgb(pal.text, pal.accent, 0.12);
-                let a = (0.60 + 0.40 * enter).clamp(0.0, 1.0);
-                self.brush.SetColor(&color_f(col, a));
-                self.d2d_ctx.DrawText(
-                    &wide,
-                    &self.lyrics_active_format,
-                    &D2D_RECT_F {
-                        left: pad_x,
-                        top: cy - box_h,
-                        right: max_r,
-                        bottom: cy + box_h,
-                    },
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
-
-                // Sleek 2px progress bar under the active lyric line
-                let bar_w = (w * 0.24).clamp(90.0 * scale_f, 200.0 * scale_f);
-                let bar_x = (w - bar_w) * 0.5;
-                let bar_y = cy + 17.0 * scale_f;
-                let bar_h = 2.0 * scale_f;
-                let track = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: bar_x,
-                        top: bar_y,
-                        right: bar_x + bar_w,
-                        bottom: bar_y + bar_h,
-                    },
-                    radiusX: bar_h * 0.5,
-                    radiusY: bar_h * 0.5,
-                };
-                self.brush.SetColor(&color_f(pal.border, 0.28));
-                self.d2d_ctx.FillRoundedRectangle(&track, &self.brush);
-
-                let fill_w = (bar_w * lyrics.progress.clamp(0.0, 1.0)).max(0.0);
-                if fill_w > 1.0 {
-                    let prog = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: bar_x,
-                            top: bar_y,
-                            right: bar_x + fill_w,
-                            bottom: bar_y + bar_h,
-                        },
-                        radiusX: bar_h * 0.5,
-                        radiusY: bar_h * 0.5,
-                    };
-                    self.brush.SetColor(&color_f(pal.accent, 0.78 * enter));
-                    self.d2d_ctx.FillRoundedRectangle(&prog, &self.brush);
-                }
             }
 
             // Upcoming line rising gently underneath
@@ -1121,8 +1189,8 @@ impl GpuRenderer {
             if !next.is_empty() {
                 let wide: Vec<u16> = next.encode_utf16().collect();
                 let ny = center_y + line_gap + shift;
-                let a = (0.42 * enter).clamp(0.0, 1.0);
-                self.brush.SetColor(&color_f(pal.muted, a));
+                let a = (0.30 * enter).clamp(0.0, 1.0);
+                self.brush.SetColor(&color_f(pal.text, a));
                 self.d2d_ctx.DrawText(
                     &wide,
                     &self.lyrics_side_format,
