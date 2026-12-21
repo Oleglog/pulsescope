@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES,
 };
@@ -286,7 +286,7 @@ impl GpuRenderer {
             let layer_res: Result<ID2D1Layer> = self.d2d_ctx.CreateLayer(None);
             let pushed_layer = if let (Ok(layer), Some(geom)) = (layer_res, self.clip_geom.as_ref()) {
                 let mask: Option<ID2D1Geometry> = geom.cast().ok();
-                let mut params = D2D1_LAYER_PARAMETERS1 {
+                let mut params = D2D1_LAYER_PARAMETERS {
                     contentBounds: D2D_RECT_F {
                         left: 0.0,
                         top: 0.0,
@@ -298,7 +298,7 @@ impl GpuRenderer {
                     maskTransform: Matrix3x2::identity(),
                     opacity: win_alpha.clamp(0.0, 1.0),
                     opacityBrush: ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
                 };
                 self.d2d_ctx.PushLayer(&params, &layer);
                 ManuallyDrop::drop(&mut params.geometricMask);
