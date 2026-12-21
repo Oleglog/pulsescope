@@ -3,8 +3,8 @@ use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::icon::create_tray_icon;
 use crate::media::{MediaInfo, MediaMonitor};
 use crate::render::{
-    apply_rounded_alpha_premul, gear_button_rect, mini_button_rect, render_frame_pixels,
-    FrameView, FxState,
+    apply_rounded_alpha_premul_with_text_rows, gear_button_rect, mini_button_rect,
+    render_frame_pixels, FrameView, FxState,
 };
 use crate::settings_ui;
 use crate::theme::{rgb, AppSettings, CustomColors, PaletteKind, VizMode};
@@ -507,7 +507,8 @@ unsafe fn present_widget(hwnd: HWND) {
 
         // Clean Now Playing track ONLY (no FPS / mode / LIVE / PulseScope clutter)
         let media_text = state.media_info.format_display();
-        if state.settings.show_media && !media_text.is_empty() {
+        let drew_media = state.settings.show_media && !media_text.is_empty();
+        if drew_media {
             let pal = state
                 .settings
                 .palette
@@ -555,7 +556,8 @@ unsafe fn present_widget(hwnd: HWND) {
 
         // Smooth sub-pixel premultiplied rounded corners AFTER GDI text drawing
         let radius = (18.0 * (dpi.max(72) as f32 / 96.0)).min((w.min(h) as f32) * 0.45);
-        apply_rounded_alpha_premul(pixels, w as usize, h as usize, radius);
+        let text_rows = if drew_media { scale(38, dpi) as usize } else { 0 };
+        apply_rounded_alpha_premul_with_text_rows(pixels, w as usize, h as usize, radius, text_rows);
 
         let pt_dst = POINT { x: state.win_x, y: state.win_y };
         let size = SIZE { cx: w, cy: h };

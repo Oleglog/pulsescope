@@ -246,14 +246,9 @@ impl PaletteKind {
         }
     }
 
-    pub fn sample_color_with_custom(
-        self,
-        custom: CustomColors,
-        t: f32,
-        v: f32,
-        phase: f32,
-    ) -> (u8, u8, u8) {
-        let base = if self == Self::Prism {
+    #[inline]
+    pub fn sample_base_color(self, custom: CustomColors, t: f32, phase: f32) -> (u8, u8, u8) {
+        if self == Self::Prism {
             let hue = (t * 0.85 + phase * 0.08).rem_euclid(1.0) * 360.0;
             hsv_to_rgb(hue, 0.78, 0.98)
         } else {
@@ -264,15 +259,28 @@ impl PaletteKind {
             } else {
                 lerp_rgb(pal.stop_b, pal.stop_c, (k - 0.5) * 2.0)
             }
-        };
-
-        let vk = v.clamp(0.0, 1.0);
-        let dark_base = lerp_rgb((18, 22, 32), base, 0.62 + vk * 0.38);
-        if vk > 0.65 {
-            lerp_rgb(dark_base, (255, 255, 255), (vk - 0.65) * 0.55)
-        } else {
-            dark_base
         }
+    }
+
+    pub fn sample_color_with_custom(
+        self,
+        custom: CustomColors,
+        t: f32,
+        v: f32,
+        phase: f32,
+    ) -> (u8, u8, u8) {
+        shade_color(self.sample_base_color(custom, t, phase), v)
+    }
+}
+
+#[inline]
+pub fn shade_color(base: (u8, u8, u8), v: f32) -> (u8, u8, u8) {
+    let vk = v.clamp(0.0, 1.0);
+    let dark_base = lerp_rgb((18, 22, 32), base, 0.62 + vk * 0.38);
+    if vk > 0.65 {
+        lerp_rgb(dark_base, (255, 255, 255), (vk - 0.65) * 0.55)
+    } else {
+        dark_base
     }
 }
 
@@ -293,9 +301,14 @@ pub const fn rgb(c: (u8, u8, u8)) -> u32 {
     (c.0 as u32) | ((c.1 as u32) << 8) | ((c.2 as u32) << 16)
 }
 
+#[inline]
 pub fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
-    let k = t.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * k).round() as u8 };
+    let k = (t.clamp(0.0, 1.0) * 256.0 + 0.5) as i32;
+    let mix = |x: u8, y: u8| -> u8 {
+        let xi = x as i32;
+        let yi = y as i32;
+        (xi + (((yi - xi) * k + 128) >> 8)).clamp(0, 255) as u8
+    };
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 

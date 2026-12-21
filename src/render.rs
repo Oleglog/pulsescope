@@ -1,5 +1,5 @@
 use crate::dsp::NUM_BANDS;
-use crate::theme::{CustomColors, Palette, PaletteKind, VizMode};
+use crate::theme::{shade_color, CustomColors, Palette, PaletteKind, VizMode};
 use std::f32::consts::PI;
 
 const MAX_PARTICLES: usize = 52;
@@ -150,15 +150,15 @@ pub fn blend_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8,
     }
     let idx = uy * w + ux;
     let dst = buf[idx];
-    let dr = ((dst >> 16) & 0xFF) as f32;
-    let dg = ((dst >> 8) & 0xFF) as f32;
-    let db = (dst & 0xFF) as f32;
-    let a = alpha.clamp(0.0, 1.0);
-    let inv = 1.0 - a;
-    let nr = (dr * inv + color.0 as f32 * a).round() as u8;
-    let ng = (dg * inv + color.1 as f32 * a).round() as u8;
-    let nb = (db * inv + color.2 as f32 * a).round() as u8;
-    buf[idx] = pack_px(nr, ng, nb);
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    let inv = 256 - a;
+    let nr = (dr * inv + color.0 as u32 * a + 128) >> 8;
+    let ng = (dg * inv + color.1 as u32 * a + 128) >> 8;
+    let nb = (db * inv + color.2 as u32 * a + 128) >> 8;
+    buf[idx] = pack_px(nr.min(255) as u8, ng.min(255) as u8, nb.min(255) as u8);
 }
 
 #[inline]
@@ -173,14 +173,14 @@ fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u
     }
     let idx = uy * w + ux;
     let dst = buf[idx];
-    let dr = ((dst >> 16) & 0xFF) as f32;
-    let dg = ((dst >> 8) & 0xFF) as f32;
-    let db = (dst & 0xFF) as f32;
-    let a = alpha.clamp(0.0, 1.0);
-    let nr = (dr + color.0 as f32 * a).min(255.0).round() as u8;
-    let ng = (dg + color.1 as f32 * a).min(255.0).round() as u8;
-    let nb = (db + color.2 as f32 * a).min(255.0).round() as u8;
-    buf[idx] = pack_px(nr, ng, nb);
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    let nr = (dr + ((color.0 as u32 * a + 128) >> 8)).min(255);
+    let ng = (dg + ((color.1 as u32 * a + 128) >> 8)).min(255);
+    let nb = (db + ((color.2 as u32 * a + 128) >> 8)).min(255);
+    buf[idx] = pack_px(nr as u8, ng as u8, nb as u8);
 }
 
 #[inline]
@@ -218,79 +218,115 @@ fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
 /// Applies a silky sub-pixel anti-aliased rounded-rect alpha mask in premultiplied BGRA format
 /// for `UpdateLayeredWindow`. Call AFTER all GDI `DrawTextW` calls (since GDI zeroes alpha).
 pub fn apply_rounded_alpha_premul(buf: &mut [u32], w: usize, h: usize, radius: f32) {
+    apply_rounded_alpha_premul_with_text_rows(buf, w, h, radius, h);
+}
+
+/// Restores opaque alpha only for the top `text_bottom_y` rows touched by GDI `DrawTextW`,
+/// then applies sub-pixel premultiplied rounded-corner alpha only on the 4 corner squares.
+pub fn apply_rounded_alpha_premul_with_text_rows(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    radius: f32,
+    text_bottom_y: usize,
+) {
     if w == 0 || h == 0 || buf.len() < w * h {
         return;
     }
+    let text_rows = text_bottom_y.min(h);
+    for y in 0..text_rows {
+        let row = y * w;
+        for px in &mut buf[row..row + w] {
+            *px |= 0xFF00_0000;
+        }
+    }
+
     let r = radius.min((w.min(h) as f32) * 0.48);
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     let hw = w as f32 * 0.5;
     let hh = h as f32 * 0.5;
     let corner_band = (r + 2.0).ceil() as usize;
+    let band_y = corner_band.min(h);
+    let band_x = corner_band.min(w);
 
-    for y in 0..h {
-        let row = y * w;
-        let near_y = y < corner_band || y >= h.saturating_sub(corner_band);
-        if !near_y {
-            // Fast path: middle rows are 100% opaque
-            for px in &mut buf[row..row + w] {
-                *px |= 0xFF00_0000;
-            }
-            continue;
+    let y_bot_start = h.saturating_sub(band_y).max(band_y);
+    let x_right_start = w.saturating_sub(band_x).max(band_x);
+
+    let mask_pixel = |buf: &mut [u32], x: usize, y: usize| {
+        let idx = y * w + x;
+        let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hw, hh, r);
+        let cov = (0.5 - d).clamp(0.0, 1.0);
+        if cov >= 0.996 {
+            buf[idx] |= 0xFF00_0000;
+        } else if cov <= 0.004 {
+            buf[idx] = 0;
+        } else {
+            let px = buf[idx];
+            let a = (cov * 255.0).round() as u32;
+            let pr = ((((px >> 16) & 0xFF) as f32) * cov).round() as u32;
+            let pg = ((((px >> 8) & 0xFF) as f32) * cov).round() as u32;
+            let pb = (((px & 0xFF) as f32) * cov).round() as u32;
+            buf[idx] = (a << 24) | (pr << 16) | (pg << 8) | pb;
         }
-        let fy = y as f32 + 0.5;
-        for x in 0..w {
-            let near_x = x < corner_band || x >= w.saturating_sub(corner_band);
-            let idx = row + x;
-            if !near_x {
-                buf[idx] |= 0xFF00_0000;
-                continue;
-            }
-            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov >= 0.996 {
-                buf[idx] |= 0xFF00_0000;
-            } else if cov <= 0.004 {
-                buf[idx] = 0;
-            } else {
-                let px = buf[idx];
-                let a = (cov * 255.0).round() as u32;
-                let pr = ((((px >> 16) & 0xFF) as f32) * cov).round() as u32;
-                let pg = ((((px >> 8) & 0xFF) as f32) * cov).round() as u32;
-                let pb = (((px & 0xFF) as f32) * cov).round() as u32;
-                buf[idx] = (a << 24) | (pr << 16) | (pg << 8) | pb;
-            }
+    };
+
+    for y in (0..band_y).chain(y_bot_start..h) {
+        for x in (0..band_x).chain(x_right_start..w) {
+            mask_pixel(buf, x, y);
         }
     }
 }
 
 fn draw_ambient_glow(buf: &mut [u32], w: usize, h: usize, pal: Palette, bass: f32, phase: f32) {
     let bg_px = pack_px(pal.bg.0, pal.bg.1, pal.bg.2);
-    buf.fill(bg_px);
 
     let cx = w as f32 * (0.5 + 0.09 * (phase * 0.35).sin());
     let cy = h as f32 * 0.72;
     let max_r = (w as f32 * 0.64).max(100.0);
+    let max_r2 = max_r * max_r;
     let strength = (0.14 + bass * 0.28).clamp(0.0, 0.44);
     let glow_r = pal.glow.0 as f32;
     let glow_g = pal.glow.1 as f32;
     let glow_b = pal.glow.2 as f32;
-    let inv_r2 = 1.0 / (max_r * max_r);
+    let inv_r2 = 1.0 / max_r2;
+
+    let mut lut = [bg_px; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let d2 = i as f32 / 255.0;
+        let t = 1.0 - d2;
+        let falloff = t * t * strength;
+        let r = (pal.bg.0 as f32 + glow_r * falloff).min(255.0) as u8;
+        let g = (pal.bg.1 as f32 + glow_g * falloff).min(255.0) as u8;
+        let b = (pal.bg.2 as f32 + glow_b * falloff).min(255.0) as u8;
+        *slot = pack_px(r, g, b);
+    }
 
     for y in 0..h {
         let dy = y as f32 - cy;
         let dy2 = dy * dy;
         let row = y * w;
-        for x in 0..w {
+        if dy2 >= max_r2 {
+            buf[row..row + w].fill(bg_px);
+            continue;
+        }
+        let span = (max_r2 - dy2).sqrt();
+        let x0 = (cx - span).floor().max(0.0) as usize;
+        let x1 = (cx + span).ceil().min(w as f32) as usize;
+        let x0 = x0.min(w);
+        let x1 = x1.max(x0).min(w);
+
+        if x0 > 0 {
+            buf[row..row + x0].fill(bg_px);
+        }
+        for x in x0..x1 {
             let dx = x as f32 - cx;
             let d2 = (dx * dx + dy2) * inv_r2;
-            if d2 < 1.0 {
-                let falloff = (1.0 - d2) * (1.0 - d2) * strength;
-                let r = (pal.bg.0 as f32 + glow_r * falloff).min(255.0) as u8;
-                let g = (pal.bg.1 as f32 + glow_g * falloff).min(255.0) as u8;
-                let b = (pal.bg.2 as f32 + glow_b * falloff).min(255.0) as u8;
-                buf[row + x] = pack_px(r, g, b);
-            }
+            let idx = (d2 * 255.0).min(255.0) as usize;
+            buf[row + x] = lut[idx];
+        }
+        if x1 < w {
+            buf[row + x1..row + w].fill(bg_px);
         }
     }
 }
@@ -312,40 +348,63 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
     let cap_h = (3.0 * scale_f).max(2.0);
     let refl_max = 18.0 * scale_f;
 
+    let wi = w as i32;
+    let hi = h as i32;
+
     for b in 0..NUM_BANDS {
         let t = b as f32 / (NUM_BANDS - 1) as f32;
+        let base_col = view.palette.sample_base_color(view.custom_colors, t, view.phase);
         let cx = pad_x + (b as f32 + 0.5) * slot_w;
         let bar_h = (view.bands[b] * area_h).max(4.0 * scale_f);
         let hh = bar_h * 0.5;
         let cy = base_y - hh;
         let y_top = base_y - bar_h;
 
-        let x0 = (cx - hw - 1.5).floor() as i32;
-        let x1 = (cx + hw + 1.5).ceil() as i32;
-        let y0 = (y_top - 1.5).floor() as i32;
-        let y1 = (base_y + 1.5).ceil() as i32;
+        let x0 = ((cx - hw - 1.5).floor() as i32).max(0);
+        let x1 = ((cx + hw + 1.5).ceil() as i32).min(wi - 1);
+        let y0 = ((y_top - 1.5).floor() as i32).max(0);
+        let y1 = ((base_y + 1.5).ceil() as i32).min(hi - 1);
+        let ix0 = ((cx - hw + 1.0).ceil() as i32).max(x0);
+        let ix1 = ((cx + hw - 1.0).floor() as i32).min(x1);
 
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             let v = ((base_y - fy) / area_h).clamp(0.0, 1.0);
-            let col = view
-                .palette
-                .sample_color_with_custom(view.custom_colors, t, v, view.phase);
-            for px in x0..=x1 {
-                let d = sd_round_rect(px as f32 + 0.5, fy, cx, cy, hw, hh, radius);
-                if d < 1.0 {
-                    blend_px(buf, w, h, px, py, col, (0.75 - d).clamp(0.0, 1.0));
+            let col = shade_color(base_col, v);
+            let packed = pack_px(col.0, col.1, col.2);
+            let row = py as usize * w;
+
+            if fy >= y_top + radius && fy <= base_y - radius && ix0 <= ix1 {
+                for px in x0..ix0 {
+                    let d = sd_round_rect(px as f32 + 0.5, fy, cx, cy, hw, hh, radius);
+                    if d < 1.0 {
+                        blend_px(buf, w, h, px, py, col, (0.75 - d).clamp(0.0, 1.0));
+                    }
+                }
+                buf[row + ix0 as usize..=row + ix1 as usize].fill(packed);
+                for px in (ix1 + 1)..=x1 {
+                    let d = sd_round_rect(px as f32 + 0.5, fy, cx, cy, hw, hh, radius);
+                    if d < 1.0 {
+                        blend_px(buf, w, h, px, py, col, (0.75 - d).clamp(0.0, 1.0));
+                    }
+                }
+            } else {
+                for px in x0..=x1 {
+                    let d = sd_round_rect(px as f32 + 0.5, fy, cx, cy, hw, hh, radius);
+                    if d <= -0.25 {
+                        buf[row + px as usize] = packed;
+                    } else if d < 1.0 {
+                        blend_px(buf, w, h, px, py, col, (0.75 - d).clamp(0.0, 1.0));
+                    }
                 }
             }
         }
 
         if !compact {
             let refl_h = (bar_h * 0.28).min(refl_max);
-            let ry0 = base_y.ceil() as i32;
-            let ry1 = (base_y + refl_h).ceil() as i32;
-            let refl_col = view
-                .palette
-                .sample_color_with_custom(view.custom_colors, t, 0.25, view.phase);
+            let ry0 = (base_y.ceil() as i32).max(0);
+            let ry1 = ((base_y + refl_h).ceil() as i32).min(hi - 1);
+            let refl_col = shade_color(base_col, 0.25);
             for py in ry0..=ry1 {
                 let dy = py as f32 + 0.5 - base_y;
                 if dy < 0.0 || dy > refl_h {
@@ -365,13 +424,13 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
         let peak_y = (base_y - view.peaks[b] * area_h - cap_h - 3.0 * scale_f).max(pad_top - cap_h);
         if view.peaks[b] > 0.06 && peak_y + cap_h < y_top + 0.5 {
             let pc_y = peak_y + cap_h * 0.5;
-            let peak_col = view
-                .palette
-                .sample_color_with_custom(view.custom_colors, t, 0.95, view.phase);
-            let py0 = (peak_y - 3.0).floor() as i32;
-            let py1 = (peak_y + cap_h + 3.0).ceil() as i32;
+            let peak_col = shade_color(base_col, 0.95);
+            let py0 = ((peak_y - 3.0).floor() as i32).max(0);
+            let py1 = ((peak_y + cap_h + 3.0).ceil() as i32).min(hi - 1);
+            let px0 = (x0 - 1).max(0);
+            let px1 = (x1 + 1).min(wi - 1);
             for py in py0..=py1 {
-                for px in (x0 - 1)..=(x1 + 1) {
+                for px in px0..=px1 {
                     let d = sd_round_rect(
                         px as f32 + 0.5,
                         py as f32 + 0.5,
@@ -412,6 +471,7 @@ fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
 
     let x_start = pad_x.floor() as usize;
     let x_end = (pad_x + area_w).ceil().min(w as f32) as usize;
+    let inv_span_scale = 1.0 / half_h;
 
     for x in x_start..x_end {
         let t = ((x as f32 - pad_x) / area_w).clamp(0.0, 1.0);
@@ -423,43 +483,38 @@ fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
         let i3 = (i1 + 2).min(NUM_BANDS - 1);
         let amp = catmull_rom(sym[i0], sym[i1], sym[i2], sym[i3], frac).clamp(0.02, 1.0);
         let span = (amp * half_h).max(2.5 * scale_f);
-        // Subtle secondary harmonic echo ribbon
         let echo_span = span * (0.62 + 0.12 * (t * 8.0 + view.phase * 1.4).sin());
+
+        let base_col = view.palette.sample_base_color(view.custom_colors, t, view.phase);
+        let echo_col = shade_color(
+            view.palette
+                .sample_base_color(view.custom_colors, (t + 0.22).rem_euclid(1.0), view.phase),
+            0.85,
+        );
+        let bright_col = shade_color(base_col, 0.96);
 
         let y_top = (center_y - span - 5.0).max(0.0) as i32;
         let y_bot = (center_y + span + 5.0).min(h as f32 - 1.0) as i32;
+        let inv_span = 1.0 / span;
         for y in y_top..=y_bot {
             let dy = (y as f32 + 0.5 - center_y).abs();
-            let v = (dy / half_h).clamp(0.0, 1.0);
-            let col = view.palette.sample_color_with_custom(
-                view.custom_colors,
-                t,
-                0.22 + v * 0.78,
-                view.phase,
-            );
+            let v = (dy * inv_span_scale).clamp(0.0, 1.0);
+            let col = shade_color(base_col, 0.22 + v * 0.78);
 
             if dy <= span {
-                let inner_alpha = 0.24 + (dy / span).powf(1.5) * 0.44;
+                let u = dy * inv_span;
+                let inner_alpha = 0.24 + u * u.sqrt() * 0.44;
                 blend_px(buf, w, h, x as i32, y, col, inner_alpha);
             }
 
             let echo_d = (dy - echo_span).abs();
             if echo_d < 1.5 {
-                let echo_col = view.palette.sample_color_with_custom(
-                    view.custom_colors,
-                    (t + 0.22).rem_euclid(1.0),
-                    0.85,
-                    view.phase,
-                );
                 add_px(buf, w, h, x as i32, y, echo_col, (1.0 - echo_d / 1.5) * 0.35);
             }
 
             let edge_dist = (dy - span).abs();
             if edge_dist < 1.8 {
-                let bright = view
-                    .palette
-                    .sample_color_with_custom(view.custom_colors, t, 0.96, view.phase);
-                blend_px(buf, w, h, x as i32, y, bright, (1.0 - edge_dist / 1.8) * 0.95);
+                blend_px(buf, w, h, x as i32, y, bright_col, (1.0 - edge_dist / 1.8) * 0.95);
             } else if edge_dist < 5.5 {
                 add_px(buf, w, h, x as i32, y, col, (1.0 - edge_dist / 5.5) * 0.24);
             }
@@ -481,45 +536,102 @@ fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
     let max_len = min_dim * 0.22;
     let pal = view.palette.colors_with_custom(view.custom_colors);
 
-    // Expanding bass shockwave rings
+    // Expanding bass shockwave rings (skip empty interior chords)
     for ring in &view.fx.rings {
         if ring.alpha <= 0.01 {
             continue;
         }
         let rr = base_r + ring.radius * min_dim * 0.34;
-        let x0 = (cx - rr - 3.0).floor().max(0.0) as i32;
-        let x1 = (cx + rr + 3.0).ceil().min(w as f32 - 1.0) as i32;
-        let y0 = (cy - rr - 3.0).floor().max(0.0) as i32;
-        let y1 = (cy + rr + 3.0).ceil().min(h as f32 - 1.0) as i32;
+        let r_out = rr + 2.2;
+        let r_in = (rr - 2.2).max(0.0);
+        let r_out2 = r_out * r_out;
+        let r_in2 = r_in * r_in;
+        let y0 = (cy - r_out).floor().max(0.0) as i32;
+        let y1 = (cy + r_out).ceil().min(h as f32 - 1.0) as i32;
         for y in y0..=y1 {
             let dy = y as f32 + 0.5 - cy;
-            for x in x0..=x1 {
-                let dx = x as f32 + 0.5 - cx;
-                let d = ((dx * dx + dy * dy).sqrt() - rr).abs();
-                if d < 2.2 {
-                    add_px(buf, w, h, x, y, pal.accent, (1.0 - d / 2.2) * ring.alpha * 0.55);
+            let dy2 = dy * dy;
+            if dy2 >= r_out2 {
+                continue;
+            }
+            let x_out = (r_out2 - dy2).sqrt();
+            let lx0 = (cx - x_out).floor().max(0.0) as i32;
+            let rx1 = (cx + x_out).ceil().min(w as f32 - 1.0) as i32;
+            if dy2 < r_in2 {
+                let x_in = (r_in2 - dy2).sqrt();
+                let lx1 = (cx - x_in).ceil().min(w as f32 - 1.0) as i32;
+                let rx0 = (cx + x_in).floor().max(0.0) as i32;
+                for x in lx0..=lx1 {
+                    let dx = x as f32 + 0.5 - cx;
+                    let d = ((dx * dx + dy2).sqrt() - rr).abs();
+                    if d < 2.2 {
+                        add_px(buf, w, h, x, y, pal.accent, (1.0 - d / 2.2) * ring.alpha * 0.55);
+                    }
+                }
+                for x in rx0..=rx1 {
+                    let dx = x as f32 + 0.5 - cx;
+                    let d = ((dx * dx + dy2).sqrt() - rr).abs();
+                    if d < 2.2 {
+                        add_px(buf, w, h, x, y, pal.accent, (1.0 - d / 2.2) * ring.alpha * 0.55);
+                    }
+                }
+            } else {
+                for x in lx0..=rx1 {
+                    let dx = x as f32 + 0.5 - cx;
+                    let d = ((dx * dx + dy2).sqrt() - rr).abs();
+                    if d < 2.2 {
+                        add_px(buf, w, h, x, y, pal.accent, (1.0 - d / 2.2) * ring.alpha * 0.55);
+                    }
                 }
             }
         }
     }
 
-    // Core halo ring
-    let outer_halo = base_r + 14.0 * scale_f;
-    let hx0 = (cx - outer_halo).floor().max(0.0) as i32;
-    let hx1 = (cx + outer_halo).ceil().min(w as f32 - 1.0) as i32;
-    let hy0 = (cy - outer_halo).floor().max(0.0) as i32;
-    let hy1 = (cy + outer_halo).ceil().min(h as f32 - 1.0) as i32;
+    // Core halo ring (skip empty interior chord)
+    let halo_w = 11.0 * scale_f;
+    let r_out = base_r + halo_w;
+    let r_in = (base_r - halo_w).max(0.0);
+    let r_out2 = r_out * r_out;
+    let r_in2 = r_in * r_in;
+    let inv_halo = 1.0 / halo_w;
+    let halo_strength = 0.14 + view.bass * 0.18;
+    let hy0 = (cy - r_out).floor().max(0.0) as i32;
+    let hy1 = (cy + r_out).ceil().min(h as f32 - 1.0) as i32;
     for y in hy0..=hy1 {
         let dy = y as f32 + 0.5 - cy;
-        for x in hx0..=hx1 {
+        let dy2 = dy * dy;
+        if dy2 >= r_out2 {
+            continue;
+        }
+        let x_out = (r_out2 - dy2).sqrt();
+        let lx0 = (cx - x_out).floor().max(0.0) as i32;
+        let rx1 = (cx + x_out).ceil().min(w as f32 - 1.0) as i32;
+
+        let mut shade_pt = |x: i32| {
             let dx = x as f32 + 0.5 - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
+            let dist = (dx * dx + dy2).sqrt();
             let ring_d = (dist - base_r).abs();
             if ring_d < 1.6 {
                 blend_px(buf, w, h, x, y, pal.accent, (1.0 - ring_d / 1.6) * 0.72);
-            } else if ring_d < 11.0 * scale_f {
-                let a = (1.0 - ring_d / (11.0 * scale_f)).powf(2.0) * (0.14 + view.bass * 0.18);
-                add_px(buf, w, h, x, y, pal.glow, a);
+            } else if ring_d < halo_w {
+                let u = 1.0 - ring_d * inv_halo;
+                add_px(buf, w, h, x, y, pal.glow, u * u * halo_strength);
+            }
+        };
+
+        if dy2 < r_in2 {
+            let x_in = (r_in2 - dy2).sqrt();
+            let lx1 = (cx - x_in).ceil().min(w as f32 - 1.0) as i32;
+            let rx0 = (cx + x_in).floor().max(0.0) as i32;
+            for x in lx0..=lx1 {
+                shade_pt(x);
+            }
+            for x in rx0..=rx1 {
+                shade_pt(x);
+            }
+        } else {
+            for x in lx0..=rx1 {
+                shade_pt(x);
             }
         }
     }
@@ -527,6 +639,8 @@ fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
     let half_thick = (1.8 * scale_f).max(1.2);
     for (b, &amp) in view.bands.iter().enumerate() {
         let t = b as f32 / (NUM_BANDS - 1) as f32;
+        let base_col = view.palette.sample_base_color(view.custom_colors, t, view.phase);
+        let glow_col = shade_color(base_col, 0.65);
         let angle = t * 2.0 * PI - PI * 0.5 + view.phase * 0.08;
         let dir_x = angle.cos();
         let dir_y = angle.sin();
@@ -538,31 +652,20 @@ fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
         let by = cy + dir_y * r1;
 
         let pad = half_thick + 2.0;
-        let sx0 = ax.min(bx) - pad;
-        let sx1 = ax.max(bx) + pad;
-        let sy0 = ay.min(by) - pad;
-        let sy1 = ay.max(by) + pad;
+        let sx0 = (ax.min(bx) - pad).floor().max(0.0) as i32;
+        let sx1 = (ax.max(bx) + pad).ceil().min(w as f32 - 1.0) as i32;
+        let sy0 = (ay.min(by) - pad).floor().max(0.0) as i32;
+        let sy1 = (ay.max(by) + pad).ceil().min(h as f32 - 1.0) as i32;
 
-        for y in (sy0.floor() as i32)..=(sy1.ceil() as i32) {
-            for x in (sx0.floor() as i32)..=(sx1.ceil() as i32) {
+        for y in sy0..=sy1 {
+            for x in sx0..=sx1 {
                 let (dist, seg_t) = sd_segment(x as f32 + 0.5, y as f32 + 0.5, ax, ay, bx, by);
                 if dist < half_thick + 1.0 {
                     let cov = (half_thick + 0.6 - dist).clamp(0.0, 1.0);
-                    let col = view.palette.sample_color_with_custom(
-                        view.custom_colors,
-                        t,
-                        0.2 + seg_t * 0.8,
-                        view.phase,
-                    );
+                    let col = shade_color(base_col, 0.2 + seg_t * 0.8);
                     blend_px(buf, w, h, x, y, col, cov);
                 } else if dist < half_thick + 3.0 {
-                    let col = view.palette.sample_color_with_custom(
-                        view.custom_colors,
-                        t,
-                        0.65,
-                        view.phase,
-                    );
-                    add_px(buf, w, h, x, y, col, (1.0 - (dist - half_thick) / 3.0) * 0.16);
+                    add_px(buf, w, h, x, y, glow_col, (1.0 - (dist - half_thick) / 3.0) * 0.16);
                 }
             }
         }
@@ -727,19 +830,36 @@ fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, radius
     let hw = w as f32 * 0.5 - 0.8;
     let hh = h as f32 * 0.5 - 0.8;
     let border_band = (radius + 3.0).ceil() as usize;
+    let band_y = border_band.min(h);
+    let band_x = border_band.min(w);
+    let y_bot_start = h.saturating_sub(band_y).max(band_y);
+    let x_right_start = w.saturating_sub(band_x).max(band_x);
 
-    for y in 0..h {
-        let fy = y as f32 + 0.5;
-        let near_v = y < border_band || y >= h.saturating_sub(border_band);
-        for x in 0..w {
-            if !near_v && x >= 2 && x < w.saturating_sub(2) {
-                continue;
-            }
-            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, radius);
-            if d.abs() < 1.1 {
-                let cov = (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.85;
-                blend_px(buf, w, h, x as i32, y as i32, pal.border, cov);
-            }
+    let mut shade_border = |x: usize, y: usize| {
+        let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hw, hh, radius);
+        if d.abs() < 1.1 {
+            let cov = (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.85;
+            blend_px(buf, w, h, x as i32, y as i32, pal.border, cov);
+        }
+    };
+
+    for y in (0..band_y).chain(y_bot_start..h) {
+        for x in (0..band_x).chain(x_right_start..w) {
+            shade_border(x, y);
+        }
+    }
+    let top_edge = 2.min(band_y);
+    let bot_edge = h.saturating_sub(2).max(y_bot_start);
+    for y in (0..top_edge).chain(bot_edge..h) {
+        for x in band_x..x_right_start {
+            shade_border(x, y);
+        }
+    }
+    let left_edge = 2.min(band_x);
+    let right_edge = w.saturating_sub(2).max(x_right_start);
+    for y in band_y..y_bot_start {
+        for x in (0..left_edge).chain(right_edge..w) {
+            shade_border(x, y);
         }
     }
 }
@@ -823,6 +943,51 @@ mod tests {
                 assert_eq!(corner_alpha, 0);
                 assert_eq!(center_alpha, 255);
             }
+        }
+    }
+
+    #[test]
+    fn large_frame_and_text_row_mask_are_valid() {
+        let w = 1600usize;
+        let h = 900usize;
+        let mut buf = vec![0u32; w * h];
+        let mut bands = [0.0f32; NUM_BANDS];
+        let mut peaks = [0.0f32; NUM_BANDS];
+        for i in 0..NUM_BANDS {
+            bands[i] = ((i as f32) / NUM_BANDS as f32).cos().abs() * 0.9;
+            peaks[i] = (bands[i] + 0.08).min(1.0);
+        }
+        let mut fx = FxState::new();
+        fx.update(0.016, 0.7, 0.6);
+
+        for mode in [
+            VizMode::Bars,
+            VizMode::Mirror,
+            VizMode::Radial,
+            VizMode::Particles,
+        ] {
+            let view = FrameView {
+                bands: &bands,
+                peaks: &peaks,
+                bass: 0.7,
+                mode,
+                palette: PaletteKind::Aurora,
+                custom_colors: CustomColors::default(),
+                phase: 0.8,
+                dpi: 96,
+                hover_anim: 1.0,
+                gear_hovered: false,
+                mini_hovered: true,
+                mini_mode: false,
+                fx: &fx,
+            };
+            render_frame_pixels(&mut buf, w, h, &view);
+            // Simulate GDI zeroing alpha in top strip
+            buf[10 * w + 100] &= 0x00FF_FFFF;
+            apply_rounded_alpha_premul_with_text_rows(&mut buf, w, h, 18.0, 38);
+            assert_eq!((buf[0] >> 24) & 0xFF, 0);
+            assert_eq!((buf[10 * w + 100] >> 24) & 0xFF, 255);
+            assert_eq!((buf[(h / 2) * w + (w / 2)] >> 24) & 0xFF, 255);
         }
     }
 }
