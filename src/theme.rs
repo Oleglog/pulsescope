@@ -164,17 +164,6 @@ impl PaletteKind {
         }
     }
 
-    pub fn label_ru(self) -> &'static str {
-        match self {
-            Self::Aurora => "Аврора",
-            Self::Cyberpunk => "Киберпанк",
-            Self::Solar => "Солнце",
-            Self::Ocean => "Океан",
-            Self::Prism => "Радуга",
-            Self::Custom => "Своя",
-        }
-    }
-
     pub fn colors_with_custom(self, custom: CustomColors) -> Palette {
         match self {
             Self::Aurora => Palette {

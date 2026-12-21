@@ -576,10 +576,7 @@ unsafe fn make_label(
     parent: HWND,
     hinst: HINSTANCE,
     text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: (i32, i32, i32, i32),
     id: isize,
     font: HFONT,
 ) -> HWND {
@@ -590,10 +587,10 @@ unsafe fn make_label(
         cls.as_ptr(),
         t.as_ptr(),
         WS_CHILD | WS_VISIBLE,
-        x,
-        y,
-        w,
-        h,
+        rect.0,
+        rect.1,
+        rect.2,
+        rect.3,
         parent,
         id as HMENU,
         hinst,
@@ -607,10 +604,7 @@ unsafe fn make_btn(
     parent: HWND,
     hinst: HINSTANCE,
     text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: (i32, i32, i32, i32),
     id: isize,
 ) -> HWND {
     let cls = to_wide("BUTTON");
@@ -620,10 +614,10 @@ unsafe fn make_btn(
         cls.as_ptr(),
         t.as_ptr(),
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
-        x,
-        y,
-        w,
-        h,
+        rect.0,
+        rect.1,
+        rect.2,
+        rect.3,
         parent,
         id as HMENU,
         hinst,
@@ -715,43 +709,43 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
     let mut y = s(14);
 
     // 1. Mode section
-    make_label(hwnd, hinst, "Режим визуализации", pad, y, inner_w, s(20), -1, font_semi);
+    make_label(hwnd, hinst, "Режим визуализации", (pad, y, inner_w, s(20)), -1, font_semi);
     y += s(24);
     let mode_w = (inner_w - gap * 2) / 3;
     let btn_modes = [
-        make_btn(hwnd, hinst, "Спектр", pad, y, mode_w, s(32), ID_MODE_BARS),
-        make_btn(hwnd, hinst, "Волна", pad + mode_w + gap, y, mode_w, s(32), ID_MODE_MIRROR),
-        make_btn(hwnd, hinst, "Пульс", pad + (mode_w + gap) * 2, y, mode_w, s(32), ID_MODE_RADIAL),
+        make_btn(hwnd, hinst, "Спектр", (pad, y, mode_w, s(32)), ID_MODE_BARS),
+        make_btn(hwnd, hinst, "Волна", (pad + mode_w + gap, y, mode_w, s(32)), ID_MODE_MIRROR),
+        make_btn(hwnd, hinst, "Пульс", (pad + (mode_w + gap) * 2, y, mode_w, s(32)), ID_MODE_RADIAL),
     ];
     y += s(44);
 
     // 2. Palette section
-    make_label(hwnd, hinst, "Цветовая палитра", pad, y, inner_w, s(20), -1, font_semi);
+    make_label(hwnd, hinst, "Цветовая палитра", (pad, y, inner_w, s(20)), -1, font_semi);
     y += s(24);
     let pal_w = (inner_w - gap * 2) / 3;
     let btn_pals = [
-        make_btn(hwnd, hinst, "Аврора", pad, y, pal_w, s(30), ID_PAL_AURORA),
-        make_btn(hwnd, hinst, "Киберпанк", pad + pal_w + gap, y, pal_w, s(30), ID_PAL_CYBER),
-        make_btn(hwnd, hinst, "Солнце", pad + (pal_w + gap) * 2, y, pal_w, s(30), ID_PAL_SOLAR),
-        make_btn(hwnd, hinst, "Океан", pad, y + s(36), pal_w, s(30), ID_PAL_OCEAN),
-        make_btn(hwnd, hinst, "Радуга", pad + pal_w + gap, y + s(36), pal_w, s(30), ID_PAL_PRISM),
-        make_btn(hwnd, hinst, "Своя", pad + (pal_w + gap) * 2, y + s(36), pal_w, s(30), ID_PAL_CUSTOM),
+        make_btn(hwnd, hinst, "Аврора", (pad, y, pal_w, s(30)), ID_PAL_AURORA),
+        make_btn(hwnd, hinst, "Киберпанк", (pad + pal_w + gap, y, pal_w, s(30)), ID_PAL_CYBER),
+        make_btn(hwnd, hinst, "Солнце", (pad + (pal_w + gap) * 2, y, pal_w, s(30)), ID_PAL_SOLAR),
+        make_btn(hwnd, hinst, "Океан", (pad, y + s(36), pal_w, s(30)), ID_PAL_OCEAN),
+        make_btn(hwnd, hinst, "Радуга", (pad + pal_w + gap, y + s(36), pal_w, s(30)), ID_PAL_PRISM),
+        make_btn(hwnd, hinst, "Своя", (pad + (pal_w + gap) * 2, y + s(36), pal_w, s(30)), ID_PAL_CUSTOM),
     ];
     y += s(76);
 
     // Custom 3-stop swatches
-    make_label(hwnd, hinst, "Свои цвета градиента (клик — выбрать)", pad, y, inner_w, s(18), -1, font_reg);
+    make_label(hwnd, hinst, "Свои цвета градиента (клик — выбрать)", (pad, y, inner_w, s(18)), -1, font_reg);
     y += s(22);
     let btn_swatches = [
-        make_btn(hwnd, hinst, "Цвет 1", pad, y, pal_w, s(30), ID_COLOR_A),
-        make_btn(hwnd, hinst, "Цвет 2", pad + pal_w + gap, y, pal_w, s(30), ID_COLOR_B),
-        make_btn(hwnd, hinst, "Цвет 3", pad + (pal_w + gap) * 2, y, pal_w, s(30), ID_COLOR_C),
+        make_btn(hwnd, hinst, "Цвет 1", (pad, y, pal_w, s(30)), ID_COLOR_A),
+        make_btn(hwnd, hinst, "Цвет 2", (pad + pal_w + gap, y, pal_w, s(30)), ID_COLOR_B),
+        make_btn(hwnd, hinst, "Цвет 3", (pad + (pal_w + gap) * 2, y, pal_w, s(30)), ID_COLOR_C),
     ];
     y += s(42);
 
     // 3. Opacity slider
-    make_label(hwnd, hinst, "Прозрачность окна", pad, y, inner_w - s(56), s(20), -1, font_semi);
-    let label_alpha = make_label(hwnd, hinst, "92%", pad + inner_w - s(50), y, s(50), s(20), ID_LABEL_ALPHA, font_semi);
+    make_label(hwnd, hinst, "Прозрачность окна", (pad, y, inner_w - s(56), s(20)), -1, font_semi);
+    let label_alpha = make_label(hwnd, hinst, "92%", (pad + inner_w - s(50), y, s(50), s(20)), ID_LABEL_ALPHA, font_semi);
     y += s(24);
     let slider_cls = to_wide("msctls_trackbar32");
     let empty = to_wide("");
@@ -774,7 +768,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
     y += s(38);
 
     // 4. Media source selector
-    make_label(hwnd, hinst, "Источник трека (плеер)", pad, y, inner_w, s(20), -1, font_semi);
+    make_label(hwnd, hinst, "Источник трека (плеер)", (pad, y, inner_w, s(20)), -1, font_semi);
     y += s(24);
     let combo_cls = to_wide("COMBOBOX");
     let combo_source = CreateWindowExW(
@@ -866,7 +860,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
     apply_font(chk_mini, font_reg);
     y += s(36);
 
-    make_btn(hwnd, hinst, "Выход из PulseScope", pad, y, inner_w, s(32), ID_BTN_EXIT);
+    make_btn(hwnd, hinst, "Выход из PulseScope", (pad, y, inner_w, s(32)), ID_BTN_EXIT);
 
     HANDLES.with(|c| {
         c.set(SettingsHandles {
