@@ -911,7 +911,7 @@ impl MusicAi {
         if self.odf_count < ODF_RING_LEN {
             self.odf_count += 1;
         }
-        if self.hop_count % 16 == 0 && self.odf_count >= 160 {
+        if self.hop_count.is_multiple_of(16) && self.odf_count >= 160 {
             self.update_tempo_autocorr(sr);
         }
         self.beat_phase = (self.beat_phase + hop_dt * (self.bpm / 60.0)).rem_euclid(1.0);
