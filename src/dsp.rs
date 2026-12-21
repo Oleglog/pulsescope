@@ -387,13 +387,18 @@ impl SpectrumAnalyzer {
         let flux_norm = (self.track_rms_ref * 1.4).max(0.02);
         let band_flux = |lo: usize, hi: usize| -> f32 {
             let mut sum = 0.0f32;
+            let mut peak = 0.0f32;
             for b in lo..hi {
                 let d = raw[b] - self.prev_raw[b];
                 if d > 0.0 {
                     sum += d;
+                    if d > peak {
+                        peak = d;
+                    }
                 }
             }
-            (sum / ((hi - lo).max(1) as f32) / flux_norm).clamp(0.0, 3.0)
+            let mean = sum / ((hi - lo).max(1) as f32);
+            ((mean + 0.35 * peak) / flux_norm).clamp(0.0, 3.0)
         };
         let sub_bass_flux = band_flux(0, 7);
         let snare_flux = band_flux(10, 28);
