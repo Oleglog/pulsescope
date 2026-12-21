@@ -2778,15 +2778,18 @@ mod tests {
     fn silero_vad_suppresses_pure_speech_but_preserves_singing_over_beat() {
         let sr = 48_000u32;
         let mut seed = 0x517E_2026u32;
-        let n = (sr as f32 * 2.5) as usize;
+        let n = (sr as f32 * 3.0) as usize;
         let mut speech = vec![0.0f32; n];
         for (i, slot) in speech.iter_mut().enumerate() {
             let t = i as f32 / sr as f32;
-            let env = 0.15 + 0.85 * (TAU * 4.0 * t).sin().max(0.0).powf(2.0);
-            let tone = (TAU * 520.0 * t).sin() * 0.22
-                + (TAU * 1_180.0 * t).sin() * 0.18
-                + lcg_noise(&mut seed) * 0.06;
-            *slot = (tone * env).clamp(-1.0, 1.0);
+            // Irregular syllabic modulation across vocal formants (no sub-bass or metronomic pulse).
+            let env = (0.10 + 0.90 * (TAU * 3.7 * t).sin().max(0.0).powf(2.0))
+                * (0.45 + 0.55 * (TAU * 1.3 * t + 0.6).sin().max(0.0));
+            let mut formant = 0.0f32;
+            for f in [360.0f32, 610.0, 940.0, 1_310.0, 1_780.0, 2_290.0] {
+                formant += (TAU * f * t + lcg_noise(&mut seed) * 0.25).sin() * 0.12;
+            }
+            *slot = (formant * env * 0.55).clamp(-1.0, 1.0);
         }
 
         let mut ai_speech = MusicAi::new();
@@ -2796,7 +2799,7 @@ mod tests {
         });
         let sp_frames = feed_signal_raw(&mut ai_speech, &speech, sr);
         let sp_conf = sp_frames.last().unwrap().music_confidence;
-        assert!(sp_conf < 0.25, "expected Silero pure speech conf < 0.25, got {sp_conf}");
+        assert!(sp_conf < 0.20, "expected Silero pure speech conf < 0.20, got {sp_conf}");
 
         let phonk = render_phonk_loop(sr, 3.0, 132.0);
         let mut ai_sing = MusicAi::new();
