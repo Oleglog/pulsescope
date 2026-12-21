@@ -2,6 +2,7 @@ use crate::audio::AudioCapture;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::gemini_stt::{is_lyric_duplicate, GeminiStt};
 use crate::icon::create_tray_icon;
+use crate::joker::JokerState;
 use crate::lyrics::{LyricsMonitor, LyricsWindow};
 use crate::media::{MediaInfo, MediaMonitor};
 use crate::render::{
@@ -155,6 +156,7 @@ struct AppState {
     available_sources: Vec<String>,
     analyzer: SpectrumAnalyzer,
     fx: FxState,
+    joker: JokerState,
     samples: [f32; FFT_SIZE],
     settings: AppSettings,
     settings_path: PathBuf,
@@ -205,6 +207,7 @@ impl AppState {
             available_sources: Vec::new(),
             analyzer: SpectrumAnalyzer::new(),
             fx: FxState::new(),
+            joker: JokerState::new(),
             samples: [0.0; FFT_SIZE],
             settings,
             settings_path,
@@ -428,6 +431,13 @@ pub fn set_mini_mode(enabled: bool) {
         };
         s.win_w = nw;
         s.win_h = nh;
+    });
+}
+
+pub fn set_joker_mode(enabled: bool) {
+    with_state(|s| {
+        s.settings.joker_mode = enabled;
+        s.save();
     });
 }
 
@@ -664,6 +674,11 @@ unsafe fn present_widget(hwnd: HWND) {
             mini_hovered: state.mini_hovered,
             mini_mode: state.settings.mini_mode,
             fx: &state.fx,
+            joker: if state.settings.joker_mode {
+                Some(&state.joker)
+            } else {
+                None
+            },
         };
         render_frame_pixels(pixels, w as usize, h as usize, &view);
 
@@ -1047,6 +1062,11 @@ fn tick_frame(hwnd: HWND) -> f32 {
 
         state.analyzer.update(&state.samples, sr, dt, active);
         state.fx.update(dt, state.analyzer.bass, state.analyzer.energy);
+        if state.settings.joker_mode {
+            state
+                .joker
+                .update(dt, state.analyzer.bass, state.analyzer.energy, active);
+        }
         (dt, true)
     })
     .unwrap_or((0.016, false));
@@ -1261,6 +1281,11 @@ unsafe extern "system" fn wnd_proc(
                 0x46 => {
                     let next = with_state(|s| !s.settings.mini_mode).unwrap_or(false);
                     set_mini_mode(next);
+                    settings_ui::sync_settings_ui();
+                }
+                0x4A => {
+                    let next = with_state(|s| !s.settings.joker_mode).unwrap_or(false);
+                    set_joker_mode(next);
                     settings_ui::sync_settings_ui();
                 }
                 0x4D => {

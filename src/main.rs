@@ -4,6 +4,7 @@ mod audio;
 mod dsp;
 mod gemini_stt;
 mod icon;
+mod joker;
 mod lyrics;
 mod media;
 mod render;

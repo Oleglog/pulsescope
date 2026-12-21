@@ -109,6 +109,8 @@ pub struct AppSettings {
     pub click_through: bool,
     #[serde(default)]
     pub mini_mode: bool,
+    #[serde(default)]
+    pub joker_mode: bool,
 }
 
 fn default_opacity_pct() -> u8 {
@@ -136,6 +138,7 @@ impl Default for AppSettings {
             topmost: true,
             click_through: false,
             mini_mode: false,
+            joker_mode: false,
         }
     }
 }
@@ -425,6 +428,7 @@ mod tests {
             topmost: false,
             click_through: false,
             mini_mode: true,
+            joker_mode: true,
         };
         s.save_to_path(&path).unwrap();
         let loaded = AppSettings::load_from_path(&path);

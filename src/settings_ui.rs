@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 const BASE_W: i32 = 408;
-const BASE_H: i32 = 432;
+const BASE_H: i32 = 462;
 
 const BG_TOP: (u8, u8, u8) = (20, 22, 30);
 const BG_BOT: (u8, u8, u8) = (15, 16, 23);
@@ -166,6 +166,7 @@ struct TabLayout {
     pals: [BoxRc; 6],
     alpha_card: BoxRc,
     slider_rect: BoxRc,
+    tog_joker: BoxRc,
     // Tab 1: Colors
     grad_preview: BoxRc,
     swatches: [BoxRc; 3],
@@ -254,9 +255,15 @@ impl TabLayout {
         let alpha_card = BoxRc { l: pad, t: pal_card.b + s(10), r: pad + inner, b: h - pad };
         let slider_rect = BoxRc {
             l: mx,
-            t: alpha_card.t + s(36),
+            t: alpha_card.t + s(32),
             r: mx + m_inner,
-            b: alpha_card.t + s(62),
+            b: alpha_card.t + s(56),
+        };
+        let tog_joker = BoxRc {
+            l: mx,
+            t: slider_rect.b + s(10),
+            r: mx + m_inner,
+            b: slider_rect.b + s(40),
         };
 
         // Tab 1: Colors
@@ -317,6 +324,7 @@ impl TabLayout {
             pals,
             alpha_card,
             slider_rect,
+            tog_joker,
             grad_preview,
             swatches,
             sv_rect,
@@ -417,7 +425,7 @@ struct SettingsState {
     sat: f32,
     val: f32,
     hover: HoverTarget,
-    tog_anim: [f32; 6],
+    tog_anim: [f32; 7],
     drag: DragTarget,
 }
 
@@ -444,7 +452,7 @@ impl SettingsState {
             sat: 0.77,
             val: 0.97,
             hover: HoverTarget::None,
-            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
             drag: DragTarget::None,
         }
     }
@@ -810,6 +818,7 @@ unsafe fn present_settings() {
                     sc(7)
                 };
                 fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
+                draw_toggle_anim(buf, uw, uh, lay.tog_joker, cur.tog_anim[6], cur.dpi);
             }
             1 => {
                 // Live 3-stop gradient preview bar
@@ -965,6 +974,7 @@ unsafe fn present_settings() {
 
                 draw_text(surf.dc, cur.font_small, "ПРОЗРАЧНОСТЬ", RECT { left: lay.alpha_card.l + scale(12, cur.dpi), top: lay.alpha_card.t + scale(8, cur.dpi), right: lay.alpha_card.r - scale(64, cur.dpi), bottom: lay.alpha_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_semi, &format!("{}%", settings.opacity_pct), RECT { left: lay.alpha_card.r - scale(64, cur.dpi), top: lay.alpha_card.t + scale(8, cur.dpi), right: lay.alpha_card.r - scale(12, cur.dpi), bottom: lay.alpha_card.t + scale(28, cur.dpi) }, ACCENT, DT_RIGHT);
+                draw_text(surf.dc, cur.font_reg, "Джокер (реакция на бит) [J]", RECT { left: lay.tog_joker.l, top: lay.tog_joker.t, right: lay.tog_joker.r - scale(48, cur.dpi), bottom: lay.tog_joker.b }, TEXT_PRI, DT_LEFT);
             }
             1 => {
                 let stops = [
@@ -1090,6 +1100,7 @@ pub fn tick_and_draw(dt: f32) {
         if settings.click_through { 1.0 } else { 0.0 },
         if settings.show_lyrics { 1.0 } else { 0.0 },
         if settings.show_stt { 1.0 } else { 0.0 },
+        if settings.joker_mode { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -1215,6 +1226,12 @@ unsafe extern "system" fn settings_wnd_proc(
                         set_st(c);
                         SetCapture(hwnd);
                         update_drag(&lay, x, y, false);
+                        return 0;
+                    }
+                    let (settings, _) = ui::current_settings_and_sources();
+                    if lay.tog_joker.contains(x, y) {
+                        ui::set_joker_mode(!settings.joker_mode);
+                        sync_settings_ui();
                         return 0;
                     }
                 }
@@ -1498,6 +1515,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.click_through { 1.0 } else { 0.0 },
             if settings.show_lyrics { 1.0 } else { 0.0 },
             if settings.show_stt { 1.0 } else { 0.0 },
+            if settings.joker_mode { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
     });
@@ -1627,6 +1645,7 @@ mod tests {
                 ("pal4", lay.pals[4]),
                 ("pal5", lay.pals[5]),
                 ("slider", lay.slider_rect),
+                ("tog_joker", lay.tog_joker),
             ];
             for (n, r) in tab0 {
                 assert_in_bounds(r, w, h, n);

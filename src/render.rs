@@ -112,6 +112,7 @@ pub struct FrameView<'a> {
     pub mini_hovered: bool,
     pub mini_mode: bool,
     pub fx: &'a FxState,
+    pub joker: Option<&'a crate::joker::JokerState>,
 }
 
 pub fn gear_button_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32) {
@@ -1099,6 +1100,10 @@ pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView
         VizMode::Particles => draw_particles(buf, w, h, view, scale_f),
     }
 
+    if let Some(joker) = view.joker {
+        joker.draw(buf, w, h, scale_f, pal);
+    }
+
     draw_hover_controls(buf, w, h, view, scale_f);
     draw_rounded_border(buf, w, h, pal, radius);
 }
@@ -1153,6 +1158,7 @@ mod tests {
                     mini_hovered: false,
                     mini_mode: false,
                     fx: &fx,
+                    joker: None,
                 };
                 render_frame_pixels(&mut buf, w, h, &view);
                 apply_rounded_alpha_premul(&mut buf, w, h, 18.0);
@@ -1198,6 +1204,7 @@ mod tests {
                 mini_hovered: true,
                 mini_mode: false,
                 fx: &fx,
+                joker: None,
             };
             render_frame_pixels(&mut buf, w, h, &view);
             // Simulate GDI zeroing alpha in top strip
@@ -1245,6 +1252,7 @@ mod tests {
             mini_hovered: false,
             mini_mode: false,
             fx: &fx,
+            joker: None,
         };
         draw_ambient_glow(&mut bar_buf, 400, 200, pal, 0.6, 0.2);
         let bg_sample = bar_buf[180 * 400 + 200];
