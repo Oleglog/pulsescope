@@ -3,6 +3,8 @@
 mod audio;
 mod dsp;
 mod icon;
+mod media;
+mod render;
 mod theme;
 mod ui;
 

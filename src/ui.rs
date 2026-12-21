@@ -1,9 +1,10 @@
 use crate::audio::AudioCapture;
-use crate::dsp::{SpectrumAnalyzer, FFT_SIZE, NUM_BANDS};
+use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::icon::create_tray_icon;
-use crate::theme::{lerp_rgb, rgb, Palette, PaletteKind, VizMode};
+use crate::media::{MediaInfo, MediaMonitor};
+use crate::render::render_frame_pixels;
+use crate::theme::{rgb, Palette, PaletteKind, VizMode};
 use std::cell::{Cell, RefCell};
-use std::f32::consts::PI;
 use std::ffi::c_void;
 use std::ptr;
 use std::time::Instant;
@@ -13,14 +14,15 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetStockObject, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
-    FW_SEMIBOLD, HBITMAP, HDC, HFONT, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, GetStockObject, InvalidateRect,
+    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
+    FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SRCCOPY, TRANSPARENT,
 };
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -47,32 +49,37 @@ pub const WINDOW_CLASS_NAME: &str = "PulseScopeMainClass";
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
-const FRAME_MS: u32 = 16;
+const FRAME_MS: u32 = 12;
 
-const BASE_WIDTH: i32 = 640;
-const BASE_HEIGHT: i32 = 240;
+const BASE_WIDTH: i32 = 660;
+const BASE_HEIGHT: i32 = 250;
 
 const ID_MENU_TOGGLE_VIS: usize = 1001;
 const ID_MENU_MODE_BARS: usize = 1010;
 const ID_MENU_MODE_MIRROR: usize = 1011;
 const ID_MENU_MODE_RADIAL: usize = 1012;
-const ID_MENU_PAL_CYAN: usize = 1020;
-const ID_MENU_PAL_SUNSET: usize = 1021;
-const ID_MENU_PAL_EMERALD: usize = 1022;
-const ID_MENU_PAL_MONO: usize = 1023;
+const ID_MENU_PAL_AURORA: usize = 1020;
+const ID_MENU_PAL_CYBER: usize = 1021;
+const ID_MENU_PAL_SOLAR: usize = 1022;
+const ID_MENU_PAL_OCEAN: usize = 1023;
+const ID_MENU_PAL_PRISM: usize = 1024;
+const ID_MENU_MEDIA: usize = 1029;
 const ID_MENU_TOPMOST: usize = 1030;
 const ID_MENU_CLICK_THROUGH: usize = 1031;
 const ID_MENU_ALPHA_100: usize = 1040;
-const ID_MENU_ALPHA_85: usize = 1041;
-const ID_MENU_ALPHA_70: usize = 1042;
+const ID_MENU_ALPHA_90: usize = 1041;
+const ID_MENU_ALPHA_75: usize = 1042;
 const ID_MENU_EXIT: usize = 1099;
 
 struct AppState {
     audio: AudioCapture,
+    media_monitor: MediaMonitor,
+    media_info: MediaInfo,
     analyzer: SpectrumAnalyzer,
     samples: [f32; FFT_SIZE],
     mode: VizMode,
     palette_kind: PaletteKind,
+    show_media: bool,
     topmost: bool,
     click_through: bool,
     alpha: u8,
@@ -90,13 +97,16 @@ impl AppState {
     fn new() -> Self {
         Self {
             audio: AudioCapture::start_loopback(),
+            media_monitor: MediaMonitor::start(),
+            media_info: MediaInfo::default(),
             analyzer: SpectrumAnalyzer::new(),
             samples: [0.0; FFT_SIZE],
             mode: VizMode::Bars,
-            palette_kind: PaletteKind::CyanNeon,
+            palette_kind: PaletteKind::Aurora,
+            show_media: true,
             topmost: true,
             click_through: false,
-            alpha: 232,
+            alpha: 236,
             visible: true,
             hovered: false,
             active_audio: false,
@@ -256,196 +266,6 @@ fn check_hovered(hwnd: HWND) -> bool {
     pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
 }
 
-unsafe fn draw_bars(
-    hdc: HDC,
-    rc: &RECT,
-    bands: &[f32; NUM_BANDS],
-    peaks: &[f32; NUM_BANDS],
-    pal: Palette,
-    dpi: i32,
-) {
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
-    let pad_x = scale(22, dpi);
-    let pad_top = scale(34, dpi);
-    let pad_bottom = scale(24, dpi);
-
-    let area_w = (w - pad_x * 2).max(10);
-    let area_h = (h - pad_top - pad_bottom).max(10);
-    let base_y = h - pad_bottom;
-
-    let slot_w = area_w as f32 / NUM_BANDS as f32;
-    let gap = (slot_w * 0.24).max(1.0);
-    let bar_w = (slot_w - gap).max(2.0).round() as i32;
-    let radius = (bar_w / 2).clamp(2, scale(6, dpi));
-
-    let null_pen = GetStockObject(NULL_PEN);
-    let old_pen = SelectObject(hdc, null_pen);
-    let peak_brush = CreateSolidBrush(rgb(pal.peak));
-    let cap_h = scale(3, dpi).max(2);
-
-    for b in 0..NUM_BANDS {
-        let t = b as f32 / (NUM_BANDS - 1) as f32;
-        let color = lerp_rgb(pal.start, pal.end, t);
-        let brush = CreateSolidBrush(rgb(color));
-        let old_b = SelectObject(hdc, brush);
-
-        let x = pad_x + (b as f32 * slot_w + gap * 0.5).round() as i32;
-        let bar_h = (bands[b] * area_h as f32).round() as i32;
-        let bar_h = bar_h.max(scale(4, dpi));
-        let y_top = (base_y - bar_h).max(pad_top);
-
-        RoundRect(hdc, x, y_top, x + bar_w, base_y, radius, radius);
-
-        SelectObject(hdc, old_b);
-        DeleteObject(brush);
-
-        // Peak cap
-        let peak_y = (base_y - (peaks[b] * area_h as f32).round() as i32 - cap_h - scale(2, dpi))
-            .max(pad_top - cap_h);
-        if peaks[b] > 0.08 && peak_y + cap_h < y_top {
-            let old_pb = SelectObject(hdc, peak_brush);
-            RoundRect(
-                hdc,
-                x,
-                peak_y,
-                x + bar_w,
-                peak_y + cap_h,
-                scale(2, dpi),
-                scale(2, dpi),
-            );
-            SelectObject(hdc, old_pb);
-        }
-    }
-
-    DeleteObject(peak_brush);
-    SelectObject(hdc, old_pen);
-}
-
-unsafe fn draw_mirror(hdc: HDC, rc: &RECT, bands: &[f32; NUM_BANDS], pal: Palette, dpi: i32) {
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
-    let pad_x = scale(22, dpi);
-    let pad_y = scale(32, dpi);
-    let center_y = h / 2 + scale(4, dpi);
-    let half_h = ((h / 2) - pad_y).max(10);
-    let area_w = (w - pad_x * 2).max(10);
-
-    let slot_w = area_w as f32 / NUM_BANDS as f32;
-    let gap = (slot_w * 0.28).max(1.0);
-    let bar_w = (slot_w - gap).max(2.0).round() as i32;
-    let radius = (bar_w / 2).clamp(2, scale(6, dpi));
-
-    let line_pen = CreatePen(PS_SOLID, 1, rgb(pal.border));
-    let old_p = SelectObject(hdc, line_pen);
-    MoveToEx(hdc, pad_x, center_y, ptr::null_mut());
-    LineTo(hdc, w - pad_x, center_y);
-    SelectObject(hdc, old_p);
-    DeleteObject(line_pen);
-
-    let null_pen = GetStockObject(NULL_PEN);
-    let old_pen = SelectObject(hdc, null_pen);
-
-    for b in 0..NUM_BANDS {
-        let t = b as f32 / (NUM_BANDS - 1) as f32;
-        let color = lerp_rgb(pal.start, pal.end, t);
-        let brush = CreateSolidBrush(rgb(color));
-        let old_b = SelectObject(hdc, brush);
-
-        // Mirror symmetrically from the center outward
-        let idx = if b < NUM_BANDS / 2 {
-            NUM_BANDS / 2 - 1 - b
-        } else {
-            b - NUM_BANDS / 2
-        };
-        let amp = bands[idx.min(NUM_BANDS - 1)];
-        let span = (amp * half_h as f32).round() as i32;
-        let span = span.max(scale(3, dpi));
-        let x = pad_x + (b as f32 * slot_w + gap * 0.5).round() as i32;
-
-        RoundRect(
-            hdc,
-            x,
-            center_y - span,
-            x + bar_w,
-            center_y + span,
-            radius,
-            radius,
-        );
-
-        SelectObject(hdc, old_b);
-        DeleteObject(brush);
-    }
-
-    SelectObject(hdc, old_pen);
-}
-
-unsafe fn draw_radial(
-    hdc: HDC,
-    rc: &RECT,
-    bands: &[f32; NUM_BANDS],
-    bass: f32,
-    pal: Palette,
-    dpi: i32,
-) {
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
-    let cx = w / 2;
-    let cy = h / 2 + scale(4, dpi);
-    let min_dim = w.min(h) as f32;
-    let base_r = min_dim * 0.24 + bass * scale(10, dpi) as f32;
-    let max_len = min_dim * 0.21;
-
-    // Subtle pulsing core halo
-    let halo_r = (base_r * 1.12).round() as i32;
-    let halo_brush = CreateSolidBrush(rgb(pal.glow));
-    let null_pen = GetStockObject(NULL_PEN);
-    let old_b = SelectObject(hdc, halo_brush);
-    let old_p = SelectObject(hdc, null_pen);
-    Ellipse(hdc, cx - halo_r, cy - halo_r, cx + halo_r, cy + halo_r);
-    SelectObject(hdc, old_b);
-    DeleteObject(halo_brush);
-
-    // Dark inner circle
-    let core_r = (base_r * 0.88).round() as i32;
-    let core_brush = CreateSolidBrush(rgb(pal.bg));
-    let core_pen = CreatePen(PS_SOLID, scale(2, dpi).max(1), rgb(pal.border));
-    let old_cb = SelectObject(hdc, core_brush);
-    let old_cp = SelectObject(hdc, core_pen);
-    Ellipse(hdc, cx - core_r, cy - core_r, cx + core_r, cy + core_r);
-    SelectObject(hdc, old_cb);
-    SelectObject(hdc, old_cp);
-    DeleteObject(core_brush);
-    DeleteObject(core_pen);
-
-    SelectObject(hdc, old_p);
-
-    // Radial spokes
-    let spoke_w = scale(3, dpi).max(2);
-    for (b, &amp) in bands.iter().enumerate() {
-        let t = b as f32 / (NUM_BANDS - 1) as f32;
-        let angle = t * 2.0 * PI - PI * 0.5;
-        let r0 = base_r;
-        let r1 = base_r + (amp * max_len).max(scale(4, dpi) as f32);
-
-        let x0 = cx + (angle.cos() * r0).round() as i32;
-        let y0 = cy + (angle.sin() * r0).round() as i32;
-        let x1 = cx + (angle.cos() * r1).round() as i32;
-        let y1 = cy + (angle.sin() * r1).round() as i32;
-
-        let color = lerp_rgb(pal.start, pal.end, t);
-        let pen = CreatePen(PS_SOLID, spoke_w, rgb(color));
-        let old_sp = SelectObject(hdc, pen);
-        MoveToEx(hdc, x0, y0, ptr::null_mut());
-        LineTo(hdc, x1, y1);
-        SelectObject(hdc, old_sp);
-        DeleteObject(pen);
-    }
-
-    let null_brush = GetStockObject(NULL_BRUSH);
-    SelectObject(hdc, null_brush);
-}
-
 unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
     let mut rc = RECT {
         left: 0,
@@ -461,17 +281,42 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
     }
 
     let dpi = DPI_CELL.with(Cell::get);
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        },
+        bmiColors: [std::mem::zeroed()],
+    };
+
+    let mut bits_ptr: *mut c_void = ptr::null_mut();
     let mem_dc = CreateCompatibleDC(hdc_screen);
-    let mem_bmp: HBITMAP = CreateCompatibleBitmap(hdc_screen, w, h);
-    let old_bmp = SelectObject(mem_dc, mem_bmp);
+    let dib: HBITMAP = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, ptr::null_mut(), 0);
+    if dib.is_null() || bits_ptr.is_null() {
+        if !dib.is_null() {
+            DeleteObject(dib);
+        }
+        DeleteDC(mem_dc);
+        return;
+    }
+    let old_bmp = SelectObject(mem_dc, dib);
 
     let snapshot = with_state(|state| {
         (
             state.analyzer.bands,
             state.analyzer.peaks,
             state.analyzer.bass,
+            state.analyzer.phase(),
             state.mode,
             state.palette_kind,
+            state.show_media,
+            state.media_info.clone(),
             state.hovered,
             state.active_audio,
             state.status_label.clone(),
@@ -480,32 +325,89 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
         )
     });
 
-    if let Some((bands, peaks, bass, mode, pal_kind, hovered, active, status, font_small, font_title)) =
-        snapshot
+    if let Some((
+        bands,
+        peaks,
+        bass,
+        phase,
+        mode,
+        pal_kind,
+        show_media,
+        media_info,
+        hovered,
+        active,
+        status,
+        font_small,
+        font_title,
+    )) = snapshot
     {
+        let pixel_count = (w as usize) * (h as usize);
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
+        render_frame_pixels(
+            pixels,
+            w as usize,
+            h as usize,
+            &bands,
+            &peaks,
+            bass,
+            mode,
+            pal_kind,
+            phase,
+            dpi,
+        );
+
         let pal = pal_kind.colors();
-        let bg_brush = CreateSolidBrush(rgb(pal.bg));
-        FillRect(mem_dc, &rc, bg_brush);
-        DeleteObject(bg_brush);
+        SetBkMode(mem_dc, TRANSPARENT as i32);
 
-        match mode {
-            VizMode::Bars => draw_bars(mem_dc, &rc, &bands, &peaks, pal, dpi),
-            VizMode::Mirror => draw_mirror(mem_dc, &rc, &bands, pal, dpi),
-            VizMode::Radial => draw_radial(mem_dc, &rc, &bands, bass, pal, dpi),
-        }
+        let right_reserve = if hovered { scale(235, dpi) } else { scale(18, dpi) };
+        let media_text = media_info.format_display();
+        let show_np = show_media && !media_text.is_empty();
 
-        // Minimal top overlay bar (always shows subtle title on hover)
-        if hovered {
-            SetBkMode(mem_dc, TRANSPARENT as i32);
+        if show_np {
+            let dot_r = scale(4, dpi).max(3);
+            let dot_x = scale(22, dpi);
+            let dot_y = scale(18, dpi);
+            let dot_color = if media_info.is_playing {
+                pal.accent
+            } else {
+                pal.muted
+            };
+            let dot_brush = CreateSolidBrush(rgb(dot_color));
+            let null_pen = GetStockObject(NULL_PEN);
+            let ob = SelectObject(mem_dc, dot_brush);
+            let op = SelectObject(mem_dc, null_pen);
+            Ellipse(mem_dc, dot_x - dot_r, dot_y - dot_r, dot_x + dot_r, dot_y + dot_r);
+            SelectObject(mem_dc, ob);
+            SelectObject(mem_dc, op);
+            DeleteObject(dot_brush);
+
             let old_f = SelectObject(mem_dc, font_title);
             SetTextColor(mem_dc, rgb(pal.text));
-            let title = to_wide("PulseScope");
             let mut left_rc = RECT {
-                left: scale(18, dpi),
-                top: scale(8, dpi),
-                right: w / 2,
-                bottom: scale(28, dpi),
+                left: scale(32, dpi),
+                top: scale(7, dpi),
+                right: (w - right_reserve).max(scale(100, dpi)),
+                bottom: scale(29, dpi),
             };
+            let wide = to_wide(&media_text);
+            DrawTextW(
+                mem_dc,
+                wide.as_ptr(),
+                -1,
+                &mut left_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(mem_dc, old_f);
+        } else if hovered {
+            let old_f = SelectObject(mem_dc, font_title);
+            SetTextColor(mem_dc, rgb(pal.text));
+            let mut left_rc = RECT {
+                left: scale(20, dpi),
+                top: scale(7, dpi),
+                right: (w - right_reserve).max(scale(100, dpi)),
+                bottom: scale(29, dpi),
+            };
+            let title = to_wide("PulseScope");
             DrawTextW(
                 mem_dc,
                 title.as_ptr(),
@@ -513,21 +415,24 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
                 &mut left_rc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+            SelectObject(mem_dc, old_f);
+        }
 
-            SelectObject(mem_dc, font_small);
+        if hovered {
+            let old_f = SelectObject(mem_dc, font_small);
             SetTextColor(mem_dc, rgb(pal.muted));
             let state_text = if active { "LIVE" } else { "IDLE" };
             let right_text = to_wide(&format!(
-                "{}  •  {}  •  {}  •  ПКМ — меню",
+                "{} • {} • {} • ПКМ — меню",
                 mode.label_ru(),
                 pal_kind.label_ru(),
                 state_text
             ));
             let mut right_rc = RECT {
-                left: scale(120, dpi),
-                top: scale(8, dpi),
+                left: (w - right_reserve).max(scale(120, dpi)),
+                top: scale(7, dpi),
                 right: w - scale(16, dpi),
-                bottom: scale(28, dpi),
+                bottom: scale(29, dpi),
             };
             DrawTextW(
                 mem_dc,
@@ -539,9 +444,9 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
 
             if !status.is_empty() {
                 let mut foot_rc = RECT {
-                    left: scale(18, dpi),
+                    left: scale(20, dpi),
                     top: h - scale(22, dpi),
-                    right: w - scale(18, dpi),
+                    right: w - scale(20, dpi),
                     bottom: h - scale(4, dpi),
                 };
                 let foot = to_wide(&status);
@@ -550,7 +455,7 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
                     foot.as_ptr(),
                     -1,
                     &mut foot_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
             SelectObject(mem_dc, old_f);
@@ -559,13 +464,23 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
 
     BitBlt(hdc_screen, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
     SelectObject(mem_dc, old_bmp);
-    DeleteObject(mem_bmp);
+    DeleteObject(dib);
     DeleteDC(mem_dc);
 }
 
 fn show_context_menu(hwnd: HWND) {
-    let info = with_state(|s| (s.mode, s.palette_kind, s.topmost, s.click_through, s.alpha, s.visible));
-    let Some((mode, pal_kind, topmost, click_through, alpha, visible)) = info else {
+    let info = with_state(|s| {
+        (
+            s.mode,
+            s.palette_kind,
+            s.show_media,
+            s.topmost,
+            s.click_through,
+            s.alpha,
+            s.visible,
+        )
+    });
+    let Some((mode, pal_kind, show_media, topmost, click_through, alpha, visible)) = info else {
         return;
     };
 
@@ -577,7 +492,11 @@ fn show_context_menu(hwnd: HWND) {
 
         let check = |cond: bool| MF_STRING | if cond { MF_CHECKED } else { MF_UNCHECKED };
 
-        let t_toggle = to_wide(if visible { "Скрыть виджет" } else { "Показать виджет" });
+        let t_toggle = to_wide(if visible {
+            "Скрыть виджет"
+        } else {
+            "Показать виджет"
+        });
         AppendMenuW(menu, MF_STRING, ID_MENU_TOGGLE_VIS, t_toggle.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
@@ -589,28 +508,32 @@ fn show_context_menu(hwnd: HWND) {
         AppendMenuW(menu, check(mode == VizMode::Radial), ID_MENU_MODE_RADIAL, m_radial.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
-        let p_cyan = to_wide("Палитра: Неон");
-        let p_sun = to_wide("Палитра: Закат");
-        let p_em = to_wide("Палитра: Изумруд");
-        let p_mono = to_wide("Палитра: Моно");
-        AppendMenuW(menu, check(pal_kind == PaletteKind::CyanNeon), ID_MENU_PAL_CYAN, p_cyan.as_ptr());
-        AppendMenuW(menu, check(pal_kind == PaletteKind::Sunset), ID_MENU_PAL_SUNSET, p_sun.as_ptr());
-        AppendMenuW(menu, check(pal_kind == PaletteKind::Emerald), ID_MENU_PAL_EMERALD, p_em.as_ptr());
-        AppendMenuW(menu, check(pal_kind == PaletteKind::Mono), ID_MENU_PAL_MONO, p_mono.as_ptr());
+        let p_aurora = to_wide("Палитра: Аврора");
+        let p_cyber = to_wide("Палитра: Киберпанк");
+        let p_solar = to_wide("Палитра: Солнце");
+        let p_ocean = to_wide("Палитра: Океан");
+        let p_prism = to_wide("Палитра: Радуга");
+        AppendMenuW(menu, check(pal_kind == PaletteKind::Aurora), ID_MENU_PAL_AURORA, p_aurora.as_ptr());
+        AppendMenuW(menu, check(pal_kind == PaletteKind::Cyberpunk), ID_MENU_PAL_CYBER, p_cyber.as_ptr());
+        AppendMenuW(menu, check(pal_kind == PaletteKind::Solar), ID_MENU_PAL_SOLAR, p_solar.as_ptr());
+        AppendMenuW(menu, check(pal_kind == PaletteKind::Ocean), ID_MENU_PAL_OCEAN, p_ocean.as_ptr());
+        AppendMenuW(menu, check(pal_kind == PaletteKind::Prism), ID_MENU_PAL_PRISM, p_prism.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
+        let o_media = to_wide("Показывать плеер и трек (M)");
         let o_top = to_wide("Поверх всех окон (T)");
         let o_ct = to_wide("Сквозные клики (click-through)");
+        AppendMenuW(menu, check(show_media), ID_MENU_MEDIA, o_media.as_ptr());
         AppendMenuW(menu, check(topmost), ID_MENU_TOPMOST, o_top.as_ptr());
         AppendMenuW(menu, check(click_through), ID_MENU_CLICK_THROUGH, o_ct.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
         let a_100 = to_wide("Прозрачность: 100%");
-        let a_85 = to_wide("Прозрачность: 90%");
-        let a_70 = to_wide("Прозрачность: 75%");
+        let a_90 = to_wide("Прозрачность: 92%");
+        let a_75 = to_wide("Прозрачность: 78%");
         AppendMenuW(menu, check(alpha == 255), ID_MENU_ALPHA_100, a_100.as_ptr());
-        AppendMenuW(menu, check(alpha == 232), ID_MENU_ALPHA_85, a_85.as_ptr());
-        AppendMenuW(menu, check(alpha == 192), ID_MENU_ALPHA_70, a_70.as_ptr());
+        AppendMenuW(menu, check(alpha == 236), ID_MENU_ALPHA_90, a_90.as_ptr());
+        AppendMenuW(menu, check(alpha == 199), ID_MENU_ALPHA_75, a_75.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
         let exit_t = to_wide("Выход (Esc)");
@@ -645,15 +568,23 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         ID_MENU_MODE_RADIAL => {
             with_state(|s| s.mode = VizMode::Radial);
         }
-        ID_MENU_PAL_CYAN | ID_MENU_PAL_SUNSET | ID_MENU_PAL_EMERALD | ID_MENU_PAL_MONO => {
+        ID_MENU_PAL_AURORA
+        | ID_MENU_PAL_CYBER
+        | ID_MENU_PAL_SOLAR
+        | ID_MENU_PAL_OCEAN
+        | ID_MENU_PAL_PRISM => {
             let kind = match cmd {
-                ID_MENU_PAL_CYAN => PaletteKind::CyanNeon,
-                ID_MENU_PAL_SUNSET => PaletteKind::Sunset,
-                ID_MENU_PAL_EMERALD => PaletteKind::Emerald,
-                _ => PaletteKind::Mono,
+                ID_MENU_PAL_AURORA => PaletteKind::Aurora,
+                ID_MENU_PAL_CYBER => PaletteKind::Cyberpunk,
+                ID_MENU_PAL_SOLAR => PaletteKind::Solar,
+                ID_MENU_PAL_OCEAN => PaletteKind::Ocean,
+                _ => PaletteKind::Prism,
             };
             with_state(|s| s.palette_kind = kind);
             apply_dwm(hwnd, kind.colors());
+        }
+        ID_MENU_MEDIA => {
+            with_state(|s| s.show_media = !s.show_media);
         }
         ID_MENU_TOPMOST => {
             let next = with_state(|s| {
@@ -675,13 +606,13 @@ fn handle_command(hwnd: HWND, cmd: usize) {
             with_state(|s| s.alpha = 255);
             apply_alpha(hwnd, 255);
         }
-        ID_MENU_ALPHA_85 => {
-            with_state(|s| s.alpha = 232);
-            apply_alpha(hwnd, 232);
+        ID_MENU_ALPHA_90 => {
+            with_state(|s| s.alpha = 236);
+            apply_alpha(hwnd, 236);
         }
-        ID_MENU_ALPHA_70 => {
-            with_state(|s| s.alpha = 192);
-            apply_alpha(hwnd, 192);
+        ID_MENU_ALPHA_75 => {
+            with_state(|s| s.alpha = 199);
+            apply_alpha(hwnd, 199);
         }
         ID_MENU_EXIT => unsafe {
             PostQuitMessage(0);
@@ -705,16 +636,15 @@ unsafe extern "system" fn wnd_proc(
                     let dt = now
                         .duration_since(state.last_tick)
                         .as_secs_f32()
-                        .clamp(0.001, 0.1);
+                        .clamp(0.001, 0.08);
                     state.last_tick = now;
                     state.hovered = hovered;
 
                     let (sr, active, label) = state.audio.snapshot(&mut state.samples);
                     state.active_audio = active;
                     state.status_label = label;
-                    state
-                        .analyzer
-                        .update(&state.samples, sr, dt, active);
+                    state.media_info = state.media_monitor.snapshot();
+                    state.analyzer.update(&state.samples, sr, dt, active);
                 });
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
@@ -767,6 +697,7 @@ unsafe extern "system" fn wnd_proc(
                         apply_dwm(hwnd, k.colors());
                     }
                 }
+                0x4D => handle_command(hwnd, ID_MENU_MEDIA),
                 0x54 => handle_command(hwnd, ID_MENU_TOPMOST),
                 0x1B => PostQuitMessage(0),
                 _ => {}
@@ -837,6 +768,8 @@ pub fn run() {
     });
 
     unsafe {
+        timeBeginPeriod(1);
+
         let hinstance: HINSTANCE = GetModuleHandleW(ptr::null());
         let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         let class_name = to_wide(WINDOW_CLASS_NAME);
@@ -872,6 +805,7 @@ pub fn run() {
             ptr::null(),
         );
         if hwnd.is_null() {
+            timeEndPeriod(1);
             return;
         }
         MAIN_HWND.with(|c| c.set(hwnd));
@@ -898,7 +832,7 @@ pub fn run() {
             s.tray_icon = tray_icon;
             (s.palette_kind.colors(), s.alpha)
         })
-        .unwrap_or((PaletteKind::CyanNeon.colors(), 232));
+        .unwrap_or((PaletteKind::Aurora.colors(), 236));
 
         apply_dwm(hwnd, pal);
         apply_alpha(hwnd, alpha);
@@ -924,5 +858,7 @@ pub fn run() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        timeEndPeriod(1);
     }
 }

@@ -20,7 +20,6 @@ fn fft_in_place(buf: &mut [Complex]) {
     let n = buf.len();
     debug_assert!(n.is_power_of_two());
 
-    // Bit-reversal permutation
     let mut j = 0usize;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -34,7 +33,6 @@ fn fft_in_place(buf: &mut [Complex]) {
         }
     }
 
-    // Butterfly stages
     let mut len = 2usize;
     while len <= n {
         let half = len / 2;
@@ -71,11 +69,18 @@ fn fft_in_place(buf: &mut [Complex]) {
     }
 }
 
+#[inline]
+fn exp_smooth_factor(speed: f32, dt: f32) -> f32 {
+    1.0 - (-speed * dt.max(0.0)).exp()
+}
+
 pub struct SpectrumAnalyzer {
     window: Vec<f32>,
     fft_buf: Vec<Complex>,
     pub bands: [f32; NUM_BANDS],
     pub peaks: [f32; NUM_BANDS],
+    peak_vel: [f32; NUM_BANDS],
+    peak_hold: [f32; NUM_BANDS],
     pub bass: f32,
     pub energy: f32,
     agc_peak: f32,
@@ -94,6 +99,8 @@ impl SpectrumAnalyzer {
             fft_buf: vec![Complex::zero(); FFT_SIZE],
             bands: [0.0; NUM_BANDS],
             peaks: [0.0; NUM_BANDS],
+            peak_vel: [0.0; NUM_BANDS],
+            peak_hold: [0.0; NUM_BANDS],
             bass: 0.0,
             energy: 0.0,
             agc_peak: 0.05,
@@ -101,8 +108,12 @@ impl SpectrumAnalyzer {
         }
     }
 
+    pub fn phase(&self) -> f32 {
+        self.phase
+    }
+
     pub fn update(&mut self, samples: &[f32], sample_rate: u32, dt: f32, active_audio: bool) {
-        self.phase += dt * 1.8;
+        self.phase += dt * 1.45;
 
         if !active_audio || samples.len() < FFT_SIZE {
             self.update_idle(dt);
@@ -120,7 +131,6 @@ impl SpectrumAnalyzer {
         }
         let rms = (rms_acc / FFT_SIZE as f32).sqrt();
 
-        // If practically silent, glide into the gentle idle wave
         if rms < 0.0008 {
             self.update_idle(dt);
             return;
@@ -153,7 +163,6 @@ impl SpectrumAnalyzer {
                 }
             }
 
-            // Gentle tilt so treble feels as lively as bass
             let tilt = 1.0 + (b as f32 / NUM_BANDS as f32) * 1.15;
             let val = max_mag * tilt;
             *slot = val;
@@ -162,34 +171,44 @@ impl SpectrumAnalyzer {
             }
         }
 
-        // Smooth automatic gain control
+        // Smooth framerate-independent AGC
+        let agc_up = exp_smooth_factor(14.0, dt);
+        let agc_down = exp_smooth_factor(1.2, dt);
         if frame_max > self.agc_peak {
-            self.agc_peak = self.agc_peak * 0.72 + frame_max * 0.28;
+            self.agc_peak += (frame_max - self.agc_peak) * agc_up;
         } else {
-            self.agc_peak = (self.agc_peak * 0.992).max(frame_max).max(0.06);
+            self.agc_peak += (frame_max.max(0.06) - self.agc_peak) * agc_down;
         }
 
         let norm = self.agc_peak.max(0.06);
+        let mut normalized = [0.0f32; NUM_BANDS];
+        for b in 0..NUM_BANDS {
+            normalized[b] = (raw[b] / norm).sqrt().clamp(0.0, 1.0);
+        }
+
+        // 3-tap spatial smoothing so neighboring bands flow smoothly together
+        let mut smoothed = [0.0f32; NUM_BANDS];
+        for b in 0..NUM_BANDS {
+            let left = normalized[b.saturating_sub(1)];
+            let center = normalized[b];
+            let right = normalized[(b + 1).min(NUM_BANDS - 1)];
+            smoothed[b] = left * 0.18 + center * 0.64 + right * 0.18;
+        }
+
+        let attack = exp_smooth_factor(24.0, dt);
+        let release = exp_smooth_factor(8.0, dt);
         let mut bass_sum = 0.0f32;
         let mut energy_sum = 0.0f32;
 
-        let attack = (dt * 24.0).clamp(0.15, 0.85);
-        let release = (dt * 8.5).clamp(0.06, 0.45);
-        let peak_fall = dt * 0.68;
-
         for b in 0..NUM_BANDS {
-            let target = (raw[b] / norm).sqrt().clamp(0.0, 1.0);
-            if target > self.bands[b] {
-                self.bands[b] += (target - self.bands[b]) * attack;
+            let target = smoothed[b];
+            let k = if target > self.bands[b] {
+                attack
             } else {
-                self.bands[b] += (target - self.bands[b]) * release;
-            }
-
-            if self.bands[b] > self.peaks[b] {
-                self.peaks[b] = self.bands[b];
-            } else {
-                self.peaks[b] = (self.peaks[b] - peak_fall).max(self.bands[b]);
-            }
+                release
+            };
+            self.bands[b] += (target - self.bands[b]) * k;
+            self.update_peak(b, dt);
 
             if b < 8 {
                 bass_sum += self.bands[b];
@@ -198,22 +217,38 @@ impl SpectrumAnalyzer {
         }
 
         let bass_target = bass_sum / 8.0;
-        self.bass += (bass_target - self.bass) * (dt * 18.0).clamp(0.1, 0.7);
+        let bass_k = exp_smooth_factor(if bass_target > self.bass { 20.0 } else { 7.0 }, dt);
+        self.bass += (bass_target - self.bass) * bass_k;
         self.energy = energy_sum / NUM_BANDS as f32;
     }
 
+    fn update_peak(&mut self, b: usize, dt: f32) {
+        if self.bands[b] >= self.peaks[b] {
+            self.peaks[b] = self.bands[b];
+            self.peak_vel[b] = 0.0;
+            self.peak_hold[b] = 0.18;
+        } else if self.peak_hold[b] > 0.0 {
+            self.peak_hold[b] = (self.peak_hold[b] - dt).max(0.0);
+        } else {
+            self.peak_vel[b] += 2.2 * dt;
+            self.peaks[b] = (self.peaks[b] - self.peak_vel[b] * dt).max(self.bands[b]);
+            if self.peaks[b] <= self.bands[b] {
+                self.peak_vel[b] = 0.0;
+            }
+        }
+    }
+
     fn update_idle(&mut self, dt: f32) {
-        let release = (dt * 5.0).clamp(0.05, 0.3);
-        let peak_fall = dt * 0.45;
+        let release = exp_smooth_factor(4.5, dt);
         let mut sum = 0.0f32;
 
         for b in 0..NUM_BANDS {
             let x = b as f32 / NUM_BANDS as f32;
-            let wave = 0.045
-                + 0.035 * (x * 7.0 + self.phase).sin().abs()
-                + 0.02 * (x * 13.0 - self.phase * 1.4).cos().abs();
+            let wave = 0.055
+                + 0.04 * (x * 6.5 + self.phase).sin().abs()
+                + 0.025 * (x * 11.0 - self.phase * 1.35).cos().abs();
             self.bands[b] += (wave - self.bands[b]) * release;
-            self.peaks[b] = (self.peaks[b] - peak_fall).max(self.bands[b]);
+            self.update_peak(b, dt);
             sum += self.bands[b];
         }
 
@@ -259,7 +294,7 @@ mod tests {
 
         let mut low = SpectrumAnalyzer::new();
         let low_samples = make_tone(120.0);
-        for _ in 0..8 {
+        for _ in 0..10 {
             low.update(&low_samples, sr, 0.016, true);
         }
         let low_peak_band = low
@@ -272,7 +307,7 @@ mod tests {
 
         let mut high = SpectrumAnalyzer::new();
         let high_samples = make_tone(6_000.0);
-        for _ in 0..8 {
+        for _ in 0..10 {
             high.update(&high_samples, sr, 0.016, true);
         }
         let high_peak_band = high
@@ -285,6 +320,31 @@ mod tests {
 
         assert!(low_peak_band < high_peak_band);
         assert!(low.bass > high.bass);
+    }
+
+    #[test]
+    fn peak_holds_then_falls_under_gravity() {
+        let mut sa = SpectrumAnalyzer::new();
+        sa.peaks[0] = 0.9;
+        sa.bands[0] = 0.1;
+        sa.peak_hold[0] = 0.15;
+
+        // Still within hold window
+        sa.update_peak(0, 0.05);
+        assert_eq!(sa.peaks[0], 0.9);
+
+        // Expire hold window
+        sa.update_peak(0, 0.12);
+        assert_eq!(sa.peaks[0], 0.9);
+
+        // Now gravity pulls peak downward
+        sa.update_peak(0, 0.05);
+        assert!(sa.peaks[0] < 0.9);
+        let first_drop = 0.9 - sa.peaks[0];
+        let prev = sa.peaks[0];
+        sa.update_peak(0, 0.05);
+        let second_drop = prev - sa.peaks[0];
+        assert!(second_drop > first_drop);
     }
 
     #[test]
