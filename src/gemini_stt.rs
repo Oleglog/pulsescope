@@ -550,7 +550,7 @@ pub fn is_likely_speech(samples_16khz: &[f32]) -> bool {
     // 25 ms frame envelope modulation check: speech has syllabic pauses & high dynamic range.
     const FRAME: usize = 400;
     let mut frame_rms = Vec::with_capacity(voice_buf.len() / FRAME);
-    for chunk in voice_buf.chunks_exact(FRAME) {
+    for chunk in voice_buf.as_chunks::<FRAME>().0 {
         let e: f32 = chunk.iter().map(|s| s * s).sum();
         frame_rms.push((e / FRAME as f32).sqrt());
     }
@@ -595,6 +595,7 @@ fn encode_wav_from_pcm16(pcm16: &[f32]) -> Vec<u8> {
     wav
 }
 
+#[cfg(test)]
 pub fn encode_wav_16khz_mono(samples: &[f32], src_rate: u32) -> Vec<u8> {
     let pcm16 = resample_16khz_mono(samples, src_rate);
     encode_wav_from_pcm16(&pcm16)
