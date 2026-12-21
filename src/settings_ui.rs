@@ -17,7 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ODS_SELECTED, TBM_GETPOS, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TBS_NOTICKS,
+    DRAWITEMSTRUCT, ODS_SELECTED, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TBS_NOTICKS,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -32,6 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 
+const TBM_GETPOS: u32 = 0x0400; // WM_USER
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 const BASE_W: i32 = 420;
 const BASE_H: i32 = 462;
