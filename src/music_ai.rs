@@ -825,9 +825,15 @@ impl MusicAi {
             self.centroid_smooth
         };
         let cent_k = 1.0 - (-hop_dt / 0.25).exp();
-        let raw_slope = ((centroid - self.centroid_smooth) / hop_dt.max(0.005)).clamp(-1.5, 2.5);
-        self.centroid_smooth += (centroid - self.centroid_smooth) * cent_k;
-        self.centroid_slope += (raw_slope - self.centroid_slope) * (1.0 - (-hop_dt / 0.35).exp());
+        if self.hop_count == 1 {
+            self.centroid_smooth = centroid;
+            self.centroid_slope = 0.0;
+        } else {
+            let raw_slope = ((centroid - self.centroid_smooth) / 0.25).clamp(-1.5, 2.5);
+            self.centroid_smooth += (centroid - self.centroid_smooth) * cent_k;
+            self.centroid_slope +=
+                (raw_slope - self.centroid_slope) * (1.0 - (-hop_dt / 0.35).exp());
+        }
 
         // 72-bin log-frequency filterbank + log compression.
         let mut log_spec = [0.0f32; LOG_BINS];
