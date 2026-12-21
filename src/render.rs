@@ -1,5 +1,5 @@
 use crate::dsp::NUM_BANDS;
-use crate::theme::{shade_color, CustomColors, Palette, PaletteKind, VizMode};
+use crate::theme::{lerp_rgb, shade_color, CustomColors, Palette, PaletteKind, VizMode};
 use std::f32::consts::PI;
 
 const MAX_PARTICLES: usize = 52;
@@ -29,45 +29,7 @@ pub struct FxState {
     ring_cooldown: f32,
 }
 
-#[derive(Clone, Copy)]
-pub struct ParticleView {
-    pub x: f32,
-    pub y: f32,
-    pub size: f32,
-    pub hue_t: f32,
-    pub alpha: f32,
-}
-
-#[derive(Clone, Copy)]
-pub struct ShockRingView {
-    pub radius: f32,
-    pub alpha: f32,
-}
-
 impl FxState {
-    pub fn particles_slice(&self) -> Vec<ParticleView> {
-        self.particles
-            .iter()
-            .map(|p| ParticleView {
-                x: p.x,
-                y: p.y,
-                size: p.size,
-                hue_t: p.hue_t,
-                alpha: p.alpha,
-            })
-            .collect()
-    }
-
-    pub fn rings_slice(&self) -> Vec<ShockRingView> {
-        self.rings
-            .iter()
-            .map(|r| ShockRingView {
-                radius: r.radius,
-                alpha: r.alpha,
-            })
-            .collect()
-    }
-
     pub fn new() -> Self {
         let mut particles = [Particle {
             x: 0.5,
@@ -261,7 +223,6 @@ pub fn apply_rounded_alpha_premul(buf: &mut [u32], w: usize, h: usize, radius: f
 
 /// Restores opaque alpha only for the top `text_bottom_y` rows touched by GDI `DrawTextW`,
 /// then applies sub-pixel premultiplied rounded-corner alpha only on the 4 corner squares.
-#[allow(dead_code)]
 pub fn apply_rounded_alpha_premul_with_text_rows(
     buf: &mut [u32],
     w: usize,
@@ -385,10 +346,74 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
     let hw = bar_w * 0.5;
     let radius = hw.min(5.0 * scale_f).max(1.2);
     let cap_h = (3.0 * scale_f).max(2.0);
-    let refl_max = 18.0 * scale_f;
 
     let wi = w as i32;
     let hi = h as i32;
+
+    if !compact {
+        let mut smooth_e = *view.bands;
+        for _ in 0..2 {
+            let prev = smooth_e;
+            for i in 0..NUM_BANDS {
+                let l = prev[i.saturating_sub(1)];
+                let r = prev[(i + 1).min(NUM_BANDS - 1)];
+                smooth_e[i] = l * 0.25 + prev[i] * 0.50 + r * 0.25;
+            }
+        }
+
+        let spread = (slot_w * 1.6).max(12.0 * scale_f);
+        let fade_w = spread * 1.8;
+        let x_start = (pad_x - spread).floor().max(0.0) as usize;
+        let x_end = (pad_x + area_w + spread).ceil().min(w as f32) as usize;
+        let x_end = x_end.max(x_start);
+
+        let smoothstep = |u: f32| -> f32 {
+            let c = u.clamp(0.0, 1.0);
+            c * c * (3.0 - 2.0 * c)
+        };
+
+        let mut strip: Vec<((u8, u8, u8), f32)> = Vec::with_capacity(x_end - x_start);
+        for x in x_start..x_end {
+            let fx = x as f32 + 0.5;
+            let t = ((fx - pad_x) / area_w).clamp(0.0, 1.0);
+            let fidx = t * (NUM_BANDS - 1) as f32;
+            let i0 = fidx.floor() as usize;
+            let i1 = (i0 + 1).min(NUM_BANDS - 1);
+            let frac = fidx - i0 as f32;
+            let e = smooth_e[i0] * (1.0 - frac) + smooth_e[i1] * frac;
+
+            let left_fade = smoothstep((fx - (pad_x - spread)) / fade_w);
+            let right_fade = smoothstep(((pad_x + area_w + spread) - fx) / fade_w);
+            let edge_fade = left_fade.min(right_fade);
+            let col = shade_color(
+                view.palette
+                    .sample_base_color(view.custom_colors, t, view.phase),
+                0.30,
+            );
+            strip.push((col, (0.06 + e * 0.24) * edge_fade));
+        }
+
+        let up_h = 4.0 * scale_f;
+        let down_h = 24.0 * scale_f;
+        let gy0 = ((base_y - up_h).floor() as i32).max(0);
+        let gy1 = ((base_y + down_h).ceil() as i32).min(hi - 1);
+        for py in gy0..=gy1 {
+            let dy = py as f32 + 0.5 - base_y;
+            let v_fade = if dy < 0.0 {
+                let u = (1.0 + dy / up_h).clamp(0.0, 1.0);
+                u * u
+            } else {
+                let u = (1.0 - dy / down_h).clamp(0.0, 1.0);
+                u * u * u
+            };
+            if v_fade <= 0.002 {
+                continue;
+            }
+            for (i, &(col, inten)) in strip.iter().enumerate() {
+                add_px(buf, w, h, (x_start + i) as i32, py, col, inten * v_fade);
+            }
+        }
+    }
 
     for b in 0..NUM_BANDS {
         let t = b as f32 / (NUM_BANDS - 1) as f32;
@@ -434,27 +459,6 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
                         buf[row + px as usize] = packed;
                     } else if d < 1.0 {
                         blend_px(buf, w, h, px, py, col, (0.75 - d).clamp(0.0, 1.0));
-                    }
-                }
-            }
-        }
-
-        if !compact {
-            let refl_h = (bar_h * 0.28).min(refl_max);
-            let ry0 = (base_y.ceil() as i32).max(0);
-            let ry1 = ((base_y + refl_h).ceil() as i32).min(hi - 1);
-            let refl_col = shade_color(base_col, 0.25);
-            for py in ry0..=ry1 {
-                let dy = py as f32 + 0.5 - base_y;
-                if dy < 0.0 || dy > refl_h {
-                    continue;
-                }
-                let alpha = (1.0 - dy / refl_h).powf(1.8) * 0.24;
-                for px in x0..=x1 {
-                    let dx = (px as f32 + 0.5 - cx).abs();
-                    if dx <= hw + 0.6 {
-                        let edge = (hw + 0.6 - dx).clamp(0.0, 1.0);
-                        add_px(buf, w, h, px, py, refl_col, alpha * edge);
                     }
                 }
             }
@@ -903,7 +907,181 @@ fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, radius
     }
 }
 
-#[allow(dead_code)]
+pub fn draw_bottom_scrim(buf: &mut [u32], w: usize, h: usize, pal: Palette, scale_f: f32) {
+    let band_h = (36.0 * scale_f).round().max(1.0) as usize;
+    let y0 = h.saturating_sub(band_h);
+    let span = (h - y0).max(1) as f32;
+    for y in y0..h {
+        let t = (y - y0) as f32 / span;
+        let alpha = if t < 0.45 {
+            (t / 0.45) * 0.72
+        } else {
+            0.72 + ((t - 0.45) / 0.55) * 0.18
+        };
+        for x in 0..w {
+            blend_px(buf, w, h, x as i32, y as i32, pal.bg, alpha);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn composite_text_mask(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    mask: &[u32],
+    mw: usize,
+    mh: usize,
+    dst_y0: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+    scan_x0: usize,
+    scan_x1: usize,
+    color: (u8, u8, u8),
+    alpha: f32,
+    shadow_col: Option<(u8, u8, u8)>,
+) {
+    if alpha <= 0.005 || w == 0 || h == 0 || mw == 0 || mh == 0 {
+        return;
+    }
+    let sx0 = scan_x0.min(mw);
+    let sx1 = scan_x1.min(mw).min(w);
+    if sx0 >= sx1 {
+        return;
+    }
+    let c0 = clip_y0.max(0);
+    let c1 = clip_y1.min(h as i32);
+    if c0 >= c1 {
+        return;
+    }
+    if let Some(scol) = shadow_col {
+        for my in 0..mh {
+            let dy = dst_y0 + my as i32 + 1;
+            if dy < c0 || dy >= c1 {
+                continue;
+            }
+            let mrow = my * mw;
+            for mx in sx0..sx1 {
+                let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+                if cov > 0.01 {
+                    blend_px(buf, w, h, mx as i32 + 1, dy, scol, cov * 0.50 * alpha);
+                }
+            }
+        }
+    }
+    for my in 0..mh {
+        let dy = dst_y0 + my as i32;
+        if dy < c0 || dy >= c1 {
+            continue;
+        }
+        let mrow = my * mw;
+        for mx in sx0..sx1 {
+            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+            if cov > 0.01 {
+                blend_px(buf, w, h, mx as i32, dy, color, cov * alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn composite_karaoke_mask(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    mask: &[u32],
+    mw: usize,
+    mh: usize,
+    dst_y0: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+    text_left: f32,
+    text_w: f32,
+    progress: f32,
+    enter: f32,
+    scale_f: f32,
+    pal: Palette,
+) {
+    if w == 0 || h == 0 || mw == 0 || mh == 0 || text_w <= 0.0 {
+        return;
+    }
+    let c0 = clip_y0.max(0);
+    let c1 = clip_y1.min(h as i32);
+    if c0 >= c1 {
+        return;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    let ent = enter.clamp(0.0, 1.0);
+    let base_alpha = (0.28 * ent.max(0.45)).clamp(0.0, 1.0);
+    let lit_alpha = (0.72 + 0.28 * ent).clamp(0.0, 1.0);
+    let feather = (36.0 * scale_f).min(text_w * 0.24).max(12.0 * scale_f);
+    let clear_x = text_left + (text_w + feather) * p;
+    let glow_col = lerp_rgb(pal.text, pal.accent, 0.45);
+    let lit_col = lerp_rgb(pal.text, (255, 255, 255), 0.35);
+
+    let sx0 = (text_left.floor() as i32 - 2).clamp(0, mw as i32) as usize;
+    let sx1 = ((text_left + text_w).ceil() as i32 + 2)
+        .clamp(0, mw as i32)
+        .min(w as i32) as usize;
+    if sx0 >= sx1 {
+        return;
+    }
+
+    // Pass 1: subtle drop shadow and soft glow halo on the sung portion
+    for my in 0..mh {
+        let dy = dst_y0 + my as i32;
+        if dy < c0 - 1 || dy >= c1 + 1 {
+            continue;
+        }
+        let mrow = my * mw;
+        for mx in sx0..sx1 {
+            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+            if cov <= 0.01 {
+                continue;
+            }
+            let sdy = dy + 1;
+            if sdy >= c0 && sdy < c1 {
+                blend_px(buf, w, h, mx as i32 + 1, sdy, pal.bg, cov * 0.52);
+            }
+            if p > 0.001 {
+                let lit_t = ((clear_x - (mx as f32 + 0.5)) / feather).clamp(0.0, 1.0);
+                if lit_t > 0.01 {
+                    let ga = 0.12 * ent * lit_t * cov;
+                    for (ox, oy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                        let gy = dy + oy;
+                        if gy >= c0 && gy < c1 {
+                            add_px(buf, w, h, mx as i32 + ox, gy, glow_col, ga);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: crisp foreground text with soft-feathered left-to-right sweep
+    for my in 0..mh {
+        let dy = dst_y0 + my as i32;
+        if dy < c0 || dy >= c1 {
+            continue;
+        }
+        let mrow = my * mw;
+        for mx in sx0..sx1 {
+            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+            if cov <= 0.01 {
+                continue;
+            }
+            let lit_t = if p > 0.001 {
+                ((clear_x - (mx as f32 + 0.5)) / feather).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let col = lerp_rgb(pal.text, lit_col, lit_t);
+            let a = base_alpha + (lit_alpha - base_alpha) * lit_t;
+            blend_px(buf, w, h, mx as i32, dy, col, cov * a);
+        }
+    }
+}
+
 pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
     if w == 0 || h == 0 || buf.len() < w * h {
         return;
@@ -1029,5 +1207,50 @@ mod tests {
             assert_eq!((buf[10 * w + 100] >> 24) & 0xFF, 255);
             assert_eq!((buf[(h / 2) * w + (w / 2)] >> 24) & 0xFF, 255);
         }
+    }
+
+    #[test]
+    fn karaoke_mask_and_soft_floor_shadow_render_cleanly() {
+        let w = 240usize;
+        let h = 160usize;
+        let mut buf = vec![pack_px(10, 12, 18); w * h];
+        let mut mask = vec![0u32; w * 24];
+        for y in 4..20 {
+            for x in 20..220 {
+                mask[y * w + x] = 0x00FF_FFFF;
+            }
+        }
+        let pal = PaletteKind::Aurora.colors_with_custom(CustomColors::default());
+        composite_karaoke_mask(
+            &mut buf, w, h, &mask, w, 24, 30, 0, h as i32, 20.0, 200.0, 0.5, 1.0, 1.0, pal,
+        );
+        let luma = |px: u32| ((px >> 16) & 0xFF) + ((px >> 8) & 0xFF) + (px & 0xFF);
+        assert!(luma(buf[40 * w + 40]) > luma(buf[40 * w + 200]) + 100);
+
+        let mut bar_buf = vec![0u32; 400 * 200];
+        let bands = [0.65f32; NUM_BANDS];
+        let peaks = [0.75f32; NUM_BANDS];
+        let fx = FxState::new();
+        let view = FrameView {
+            bands: &bands,
+            peaks: &peaks,
+            bass: 0.6,
+            mode: VizMode::Bars,
+            palette: PaletteKind::Solar,
+            custom_colors: CustomColors::default(),
+            phase: 0.2,
+            dpi: 96,
+            hover_anim: 0.0,
+            gear_hovered: false,
+            mini_hovered: false,
+            mini_mode: false,
+            fx: &fx,
+        };
+        draw_ambient_glow(&mut bar_buf, 400, 200, pal, 0.6, 0.2);
+        let bg_sample = bar_buf[180 * 400 + 200];
+        draw_bars(&mut bar_buf, 400, 200, &view, 1.0);
+        let glow_sample = bar_buf[180 * 400 + 200];
+        assert_eq!((glow_sample >> 24) & 0xFF, 255);
+        assert!(luma(glow_sample) > luma(bg_sample));
     }
 }

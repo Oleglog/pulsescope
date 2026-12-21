@@ -3,7 +3,6 @@
 mod audio;
 mod dsp;
 mod gemini_stt;
-mod gpu_render;
 mod icon;
 mod lyrics;
 mod media;
