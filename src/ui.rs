@@ -12,13 +12,13 @@ use std::ptr;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, GetStockObject,
-    InvalidateRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
@@ -33,27 +33,24 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    GWL_EXSTYLE, HICON, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-    LWA_ALPHA, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
-    WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetDC, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    ReleaseDC, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, WaitMessage, GWL_EXSTYLE, HICON,
+    HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MF_SEPARATOR,
+    MF_STRING, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SIZE,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
 pub const WINDOW_CLASS_NAME: &str = "PulseScopeMainClass";
 
 const WM_TRAYICON: u32 = WM_APP + 1;
-const TIMER_ID: usize = 1;
-const FRAME_MS: u32 = 12;
-
 const BASE_WIDTH: i32 = 660;
 const BASE_HEIGHT: i32 = 250;
 const MINI_WIDTH: i32 = 340;
@@ -62,6 +59,57 @@ const MINI_HEIGHT: i32 = 116;
 const ID_TRAY_TOGGLE: usize = 1001;
 const ID_TRAY_SETTINGS: usize = 1002;
 const ID_TRAY_EXIT: usize = 1099;
+
+struct DibSurface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: *mut c_void,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl DibSurface {
+    unsafe fn new(screen_dc: HDC, w: i32, h: i32) -> Option<Self> {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+        let mut bits_ptr: *mut c_void = ptr::null_mut();
+        let dc = CreateCompatibleDC(screen_dc);
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, ptr::null_mut(), 0);
+        if bmp.is_null() || bits_ptr.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            DeleteDC(dc);
+            return None;
+        }
+        let old_bmp = SelectObject(dc, bmp);
+        Some(Self {
+            dc,
+            bmp,
+            old_bmp,
+            bits: bits_ptr as *mut u32,
+            w,
+            h,
+        })
+    }
+
+    unsafe fn destroy(self) {
+        SelectObject(self.dc, self.old_bmp);
+        DeleteObject(self.bmp);
+        DeleteDC(self.dc);
+    }
+}
 
 struct AppState {
     audio: AudioCapture,
@@ -73,12 +121,13 @@ struct AppState {
     settings: AppSettings,
     settings_path: PathBuf,
     normal_size: (i32, i32),
+    surface: Option<DibSurface>,
     visible: bool,
     hovered: bool,
     hover_anim: f32,
     gear_hovered: bool,
     active_audio: bool,
-    status_label: String,
+    fps_display: f32,
     last_tick: Instant,
     tray_icon: HICON,
     font_small: HFONT,
@@ -99,12 +148,13 @@ impl AppState {
             settings,
             settings_path,
             normal_size: (BASE_WIDTH, BASE_HEIGHT),
+            surface: None,
             visible: true,
             hovered: false,
             hover_anim: 0.0,
             gear_hovered: false,
             active_audio: false,
-            status_label: String::new(),
+            fps_display: 60.0,
             last_tick: Instant::now(),
             tray_icon: ptr::null_mut(),
             font_small: ptr::null_mut(),
@@ -264,6 +314,12 @@ pub fn set_mini_mode(enabled: bool) {
     }
 }
 
+pub fn request_exit() {
+    unsafe {
+        PostQuitMessage(0);
+    }
+}
+
 fn apply_rounded_region(hwnd: HWND, w: i32, h: i32, dpi: i32) {
     if hwnd.is_null() || w <= 0 || h <= 0 {
         return;
@@ -274,12 +330,6 @@ fn apply_rounded_region(hwnd: HWND, w: i32, h: i32, dpi: i32) {
         if !rgn.is_null() {
             SetWindowRgn(hwnd, rgn, 1);
         }
-    }
-}
-
-pub fn request_exit() {
-    unsafe {
-        PostQuitMessage(0);
     }
 }
 
@@ -435,7 +485,7 @@ fn cursor_hover_state(hwnd: HWND, hover_anim: f32) -> (bool, bool) {
     (true, on_gear)
 }
 
-unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
+unsafe fn render_to_dc(hwnd: HWND, hdc_screen: HDC) {
     let mut rc = RECT {
         left: 0,
         top: 0,
@@ -451,175 +501,198 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
 
     let dpi = DPI_CELL.with(Cell::get);
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
-        },
-        bmiColors: [std::mem::zeroed()],
-    };
-
-    let mut bits_ptr: *mut c_void = ptr::null_mut();
-    let mem_dc = CreateCompatibleDC(hdc_screen);
-    let dib: HBITMAP =
-        CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, ptr::null_mut(), 0);
-    if dib.is_null() || bits_ptr.is_null() {
-        if !dib.is_null() {
-            DeleteObject(dib);
+    with_state(|state| {
+        let needs_new = state
+            .surface
+            .as_ref()
+            .map(|s| s.w != w || s.h != h)
+            .unwrap_or(true);
+        if needs_new {
+            if let Some(old) = state.surface.take() {
+                old.destroy();
+            }
+            state.surface = DibSurface::new(hdc_screen, w, h);
         }
-        DeleteDC(mem_dc);
-        return;
-    }
-    let old_bmp = SelectObject(mem_dc, dib);
 
-    let snapshot = with_state(|state| {
-        (
-            state.analyzer.bands,
-            state.analyzer.peaks,
-            state.analyzer.bass,
-            state.analyzer.phase(),
-            state.settings.clone(),
-            state.media_info.clone(),
-            state.hover_anim,
-            state.gear_hovered,
-            state.hovered,
-            state.active_audio,
-            state.font_small,
-            state.font_title,
-        )
-    });
+        let Some(surf) = state.surface.as_ref() else {
+            return;
+        };
 
-    if let Some((
-        bands,
-        peaks,
-        bass,
-        phase,
-        settings,
-        media_info,
-        hover_anim,
-        gear_hovered,
-        hovered,
-        active,
-        font_small,
-        font_title,
-    )) = snapshot
-    {
-        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (w as usize) * (h as usize));
+        let pixels = std::slice::from_raw_parts_mut(surf.bits, (w as usize) * (h as usize));
         let view = FrameView {
-            bands: &bands,
-            peaks: &peaks,
-            bass,
-            mode: settings.mode,
-            palette: settings.palette,
-            custom_colors: settings.custom_colors,
-            phase,
+            bands: &state.analyzer.bands,
+            peaks: &state.analyzer.peaks,
+            bass: state.analyzer.bass,
+            mode: state.settings.mode,
+            palette: state.settings.palette,
+            custom_colors: state.settings.custom_colors,
+            phase: state.analyzer.phase(),
             dpi,
-            hover_anim,
-            gear_hovered,
+            hover_anim: state.hover_anim,
+            gear_hovered: state.gear_hovered,
         };
         render_frame_pixels(pixels, w as usize, h as usize, &view);
 
-        let pal = settings.palette.colors_with_custom(settings.custom_colors);
-        SetBkMode(mem_dc, TRANSPARENT as i32);
+        let pal = state
+            .settings
+            .palette
+            .colors_with_custom(state.settings.custom_colors);
+        SetBkMode(surf.dc, TRANSPARENT as i32);
 
-        let (gear_left, _, _, _) = gear_button_rect(w, dpi, hover_anim);
+        let (gear_left, _, _, _) = gear_button_rect(w, dpi, state.hover_anim);
         let right_edge = (gear_left - scale(10, dpi)).min(w - scale(14, dpi));
-        let status_reserve = if hovered { scale(125, dpi) } else { 0 };
-        let media_text = media_info.format_display();
-        let show_np = settings.show_media && !media_text.is_empty();
+        let status_reserve = if state.hovered { scale(125, dpi) } else { 0 };
+        let media_text = state.media_info.format_display();
+        let show_np = state.settings.show_media && !media_text.is_empty();
 
         if show_np {
             let dot_r = scale(4, dpi).max(3);
-            let dot_x = scale(22, dpi);
-            let dot_y = scale(22, dpi);
-            let dot_color = if media_info.is_playing {
+            let dot_x = scale(20, dpi);
+            let dot_y = scale(20, dpi);
+            let dot_color = if state.media_info.is_playing {
                 pal.accent
             } else {
                 pal.muted
             };
             let dot_brush = CreateSolidBrush(rgb(dot_color));
             let null_pen = GetStockObject(NULL_PEN);
-            let ob = SelectObject(mem_dc, dot_brush);
-            let op = SelectObject(mem_dc, null_pen);
+            let ob = SelectObject(surf.dc, dot_brush);
+            let op = SelectObject(surf.dc, null_pen);
             Ellipse(
-                mem_dc,
+                surf.dc,
                 dot_x - dot_r,
                 dot_y - dot_r,
                 dot_x + dot_r,
                 dot_y + dot_r,
             );
-            SelectObject(mem_dc, ob);
-            SelectObject(mem_dc, op);
+            SelectObject(surf.dc, ob);
+            SelectObject(surf.dc, op);
             DeleteObject(dot_brush);
 
-            let old_f = SelectObject(mem_dc, font_title);
-            SetTextColor(mem_dc, rgb(pal.text));
+            let old_f = SelectObject(surf.dc, state.font_title);
+            SetTextColor(surf.dc, rgb(pal.text));
             let mut left_rc = RECT {
-                left: scale(32, dpi),
-                top: scale(10, dpi),
-                right: (right_edge - status_reserve).max(scale(100, dpi)),
-                bottom: scale(34, dpi),
+                left: scale(30, dpi),
+                top: scale(8, dpi),
+                right: (right_edge - status_reserve).max(scale(80, dpi)),
+                bottom: scale(32, dpi),
             };
             let wide = to_wide(&media_text);
             DrawTextW(
-                mem_dc,
+                surf.dc,
                 wide.as_ptr(),
                 -1,
                 &mut left_rc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            SelectObject(mem_dc, old_f);
-        } else if hovered {
-            let old_f = SelectObject(mem_dc, font_title);
-            SetTextColor(mem_dc, rgb(pal.text));
+            SelectObject(surf.dc, old_f);
+        } else if state.hovered {
+            let old_f = SelectObject(surf.dc, state.font_title);
+            SetTextColor(surf.dc, rgb(pal.text));
             let mut left_rc = RECT {
-                left: scale(20, dpi),
-                top: scale(10, dpi),
-                right: (right_edge - status_reserve).max(scale(100, dpi)),
-                bottom: scale(34, dpi),
+                left: scale(18, dpi),
+                top: scale(8, dpi),
+                right: (right_edge - status_reserve).max(scale(80, dpi)),
+                bottom: scale(32, dpi),
             };
             let title = to_wide("PulseScope");
             DrawTextW(
-                mem_dc,
+                surf.dc,
                 title.as_ptr(),
                 -1,
                 &mut left_rc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-            SelectObject(mem_dc, old_f);
+            SelectObject(surf.dc, old_f);
         }
 
-        if hovered {
-            let old_f = SelectObject(mem_dc, font_small);
-            SetTextColor(mem_dc, rgb(pal.muted));
-            let state_text = if active { "LIVE" } else { "IDLE" };
-            let right_text = to_wide(&format!("{} • {}", settings.mode.label_ru(), state_text));
+        if state.hovered && !state.settings.mini_mode {
+            let old_f = SelectObject(surf.dc, state.font_small);
+            SetTextColor(surf.dc, rgb(pal.muted));
+            let state_text = if state.active_audio { "LIVE" } else { "IDLE" };
+            let right_text = to_wide(&format!(
+                "{} • {:.0} FPS • {}",
+                state.settings.mode.label_ru(),
+                state.fps_display,
+                state_text
+            ));
             let mut right_rc = RECT {
-                left: (right_edge - status_reserve).max(scale(120, dpi)),
-                top: scale(10, dpi),
-                right: right_edge.max(scale(140, dpi)),
-                bottom: scale(34, dpi),
+                left: (right_edge - status_reserve).max(scale(110, dpi)),
+                top: scale(8, dpi),
+                right: right_edge.max(scale(130, dpi)),
+                bottom: scale(32, dpi),
             };
             DrawTextW(
-                mem_dc,
+                surf.dc,
                 right_text.as_ptr(),
                 -1,
                 &mut right_rc,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-            SelectObject(mem_dc, old_f);
+            SelectObject(surf.dc, old_f);
+        }
+
+        BitBlt(hdc_screen, 0, 0, w, h, surf.dc, 0, 0, SRCCOPY);
+    });
+}
+
+fn tick_and_draw(hwnd: HWND) {
+    let prev_anim = with_state(|s| s.hover_anim).unwrap_or(0.0);
+    let (hovered, gear_hovered) = cursor_hover_state(hwnd, prev_anim);
+    let visible = with_state(|state| {
+        if !state.visible {
+            return false;
+        }
+        let now = Instant::now();
+        let raw_dt = now.duration_since(state.last_tick).as_secs_f32();
+        let dt = raw_dt.clamp(0.001, 0.08);
+        state.last_tick = now;
+        if raw_dt > 0.0005 {
+            let inst_fps = (1.0 / raw_dt).clamp(1.0, 480.0);
+            state.fps_display += (inst_fps - state.fps_display) * 0.08;
+        }
+        state.hovered = hovered;
+        state.gear_hovered = gear_hovered;
+
+        let target_anim = if hovered { 1.0 } else { 0.0 };
+        let k = 1.0 - (-16.0 * dt).exp();
+        state.hover_anim += (target_anim - state.hover_anim) * k;
+
+        let (sr, active, _) = state.audio.snapshot(&mut state.samples);
+        state.active_audio = active;
+
+        let pref = if state.settings.preferred_source.is_empty() {
+            None
+        } else {
+            Some(state.settings.preferred_source.as_str())
+        };
+        let snap = state.media_monitor.snapshot(pref);
+        state.media_info = snap.current;
+
+        let mut names: Vec<String> = Vec::new();
+        for sess in &snap.sessions {
+            if !sess.app_name.is_empty()
+                && !names.iter().any(|n| n.eq_ignore_ascii_case(&sess.app_name))
+            {
+                names.push(sess.app_name.clone());
+            }
+        }
+        state.available_sources = names;
+
+        state.analyzer.update(&state.samples, sr, dt, active);
+        true
+    })
+    .unwrap_or(false);
+
+    if visible {
+        unsafe {
+            let hdc = GetDC(hwnd);
+            if !hdc.is_null() {
+                render_to_dc(hwnd, hdc);
+                ReleaseDC(hwnd, hdc);
+            }
         }
     }
-
-    BitBlt(hdc_screen, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(dib);
-    DeleteDC(mem_dc);
 }
 
 fn show_tray_menu(hwnd: HWND) {
@@ -666,52 +739,6 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_TIMER => {
-            if wparam == TIMER_ID {
-                let prev_anim = with_state(|s| s.hover_anim).unwrap_or(0.0);
-                let (hovered, gear_hovered) = cursor_hover_state(hwnd, prev_anim);
-                with_state(|state| {
-                    let now = Instant::now();
-                    let dt = now
-                        .duration_since(state.last_tick)
-                        .as_secs_f32()
-                        .clamp(0.001, 0.08);
-                    state.last_tick = now;
-                    state.hovered = hovered;
-                    state.gear_hovered = gear_hovered;
-
-                    let target_anim = if hovered { 1.0 } else { 0.0 };
-                    let k = 1.0 - (-14.0 * dt).exp();
-                    state.hover_anim += (target_anim - state.hover_anim) * k;
-
-                    let (sr, active, label) = state.audio.snapshot(&mut state.samples);
-                    state.active_audio = active;
-                    state.status_label = label;
-
-                    let pref = if state.settings.preferred_source.is_empty() {
-                        None
-                    } else {
-                        Some(state.settings.preferred_source.as_str())
-                    };
-                    let snap = state.media_monitor.snapshot(pref);
-                    state.media_info = snap.current;
-
-                    let mut names: Vec<String> = Vec::new();
-                    for sess in &snap.sessions {
-                        if !sess.app_name.is_empty()
-                            && !names.iter().any(|n| n.eq_ignore_ascii_case(&sess.app_name))
-                        {
-                            names.push(sess.app_name.clone());
-                        }
-                    }
-                    state.available_sources = names;
-
-                    state.analyzer.update(&state.samples, sr, dt, active);
-                });
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            0
-        }
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as i32;
             let h = ((lparam >> 16) & 0xFFFF) as i32;
@@ -757,7 +784,7 @@ unsafe extern "system" fn wnd_proc(
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            render_frame(hwnd, hdc);
+            render_to_dc(hwnd, hdc);
             EndPaint(hwnd, &ps);
             0
         }
@@ -810,7 +837,8 @@ unsafe extern "system" fn wnd_proc(
                     settings_ui::sync_settings_ui();
                 }
                 0x43 => {
-                    let pal = with_state(|s| s.settings.palette.next()).unwrap_or(PaletteKind::Aurora);
+                    let pal =
+                        with_state(|s| s.settings.palette.next()).unwrap_or(PaletteKind::Aurora);
                     set_palette(pal);
                     settings_ui::sync_settings_ui();
                 }
@@ -857,7 +885,6 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             settings_ui::destroy_settings();
-            KillTimer(hwnd, TIMER_ID);
             let nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
@@ -867,6 +894,9 @@ unsafe extern "system" fn wnd_proc(
             Shell_NotifyIconW(NIM_DELETE, &nid);
 
             let res = with_state(|s| {
+                if let Some(surf) = s.surface.take() {
+                    surf.destroy();
+                }
                 let icon = s.tray_icon;
                 let fs = s.font_small;
                 let ft = s.font_title;
@@ -927,8 +957,6 @@ pub fn run() {
 
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let x = ((screen_w - BASE_WIDTH) / 2).max(20);
-        let y = (screen_h - BASE_HEIGHT - 80).max(20);
         let title = to_wide("PulseScope");
 
         let hwnd = CreateWindowExW(
@@ -936,8 +964,8 @@ pub fn run() {
             class_name.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_VISIBLE,
-            x,
-            y,
+            100,
+            100,
             BASE_WIDTH,
             BASE_HEIGHT,
             ptr::null_mut(),
@@ -1002,12 +1030,24 @@ pub fn run() {
         nid.szTip[..len].copy_from_slice(&tip[..len]);
         Shell_NotifyIconW(NIM_ADD, &nid);
 
-        SetTimer(hwnd, TIMER_ID, FRAME_MS, None);
-
+        // VSync-paced message loop: automatically matches monitor's full refresh rate (60/120/144/240+ Hz)
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        'main: loop {
+            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    break 'main;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let is_vis = with_state(|s| s.visible).unwrap_or(false);
+            if is_vis {
+                tick_and_draw(hwnd);
+                let _ = DwmFlush();
+            } else {
+                WaitMessage();
+            }
         }
 
         timeEndPeriod(1);

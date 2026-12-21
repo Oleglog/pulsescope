@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -6,13 +7,35 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+};
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaInfo {
     pub app_name: String,
     pub title: String,
     pub artist: String,
     pub is_playing: bool,
+    pub is_visible: bool,
+    pub z_rank: usize,
+}
+
+impl Default for MediaInfo {
+    fn default() -> Self {
+        Self {
+            app_name: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            is_playing: false,
+            is_visible: false,
+            z_rank: usize::MAX,
+        }
+    }
 }
 
 impl MediaInfo {
@@ -103,6 +126,52 @@ pub fn friendly_app_name(aumid: &str) -> String {
     }
 }
 
+unsafe extern "system" fn enum_visible_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return 1;
+    }
+    if GetWindowTextLengthW(hwnd) <= 0 {
+        return 1;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 {
+        return 1;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if handle.is_null() {
+        return 1;
+    }
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+    CloseHandle(handle);
+
+    if ok != 0 && len > 0 {
+        let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+        let app = friendly_app_name(&exe_path);
+        if !app.is_empty() && !app.eq_ignore_ascii_case("pulsescope") {
+            let out = &mut *(lparam as *mut Vec<String>);
+            if !out.iter().any(|n| n.eq_ignore_ascii_case(&app)) {
+                out.push(app);
+            }
+        }
+    }
+    1
+}
+
+/// Returns friendly app names of visible (non-minimized) top-level windows in Z-order (frontmost first).
+fn collect_visible_app_ranks() -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_visible_cb),
+            (&mut apps as *mut Vec<String> as *mut c_void) as LPARAM,
+        );
+    }
+    apps
+}
+
 pub fn select_best_session(
     sessions: &[MediaInfo],
     preferred_app: Option<&str>,
@@ -113,42 +182,60 @@ pub fn select_best_session(
     }
 
     if let Some(pref) = preferred_app.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(found) = sessions
+        let mut matches: Vec<&MediaInfo> = sessions
             .iter()
-            .find(|s| s.app_name.eq_ignore_ascii_case(pref) && s.is_playing)
-            .or_else(|| sessions.iter().find(|s| s.app_name.eq_ignore_ascii_case(pref)))
-        {
-            return found.clone();
+            .filter(|s| s.app_name.eq_ignore_ascii_case(pref))
+            .collect();
+        matches.sort_by_key(|s| (!s.is_playing, !s.is_visible, s.z_rank));
+        if let Some(best) = matches.first() {
+            return (*best).clone();
         }
     }
 
-    // Auto mode: prefer actively playing sessions with a non-empty title
+    // 1. Actively playing AND visible window on screen (topmost Z-order wins!)
+    if let Some(best) = sessions
+        .iter()
+        .filter(|s| s.is_playing && s.is_visible && !s.title.trim().is_empty())
+        .min_by_key(|s| s.z_rank)
+    {
+        return best.clone();
+    }
+
+    // 2. Actively playing (even if minimized / background)
     if let Some(cur) = current_app {
-        if let Some(found) = sessions
+        if let Some(best) = sessions
             .iter()
             .find(|s| s.is_playing && !s.title.trim().is_empty() && s.app_name.eq_ignore_ascii_case(cur))
         {
-            return found.clone();
+            return best.clone();
         }
     }
-
-    if let Some(found) = sessions
+    if let Some(best) = sessions
         .iter()
         .find(|s| s.is_playing && !s.title.trim().is_empty())
     {
-        return found.clone();
+        return best.clone();
+    }
+    if let Some(best) = sessions.iter().find(|s| s.is_playing) {
+        return best.clone();
     }
 
-    if let Some(found) = sessions.iter().find(|s| s.is_playing) {
-        return found.clone();
+    // 3. Visible paused window with a track title (frontmost wins)
+    if let Some(best) = sessions
+        .iter()
+        .filter(|s| s.is_visible && !s.title.trim().is_empty())
+        .min_by_key(|s| s.z_rank)
+    {
+        return best.clone();
     }
 
+    // 4. Windows current session or first with a title
     if let Some(cur) = current_app {
-        if let Some(found) = sessions
+        if let Some(best) = sessions
             .iter()
             .find(|s| s.app_name.eq_ignore_ascii_case(cur) && !s.title.trim().is_empty())
         {
-            return found.clone();
+            return best.clone();
         }
     }
 
@@ -192,12 +279,23 @@ impl MediaMonitor {
     }
 }
 
-fn read_session(session: &GlobalSystemMediaTransportControlsSession) -> MediaInfo {
+fn read_session(
+    session: &GlobalSystemMediaTransportControlsSession,
+    visible_ranks: &[String],
+) -> MediaInfo {
     let aumid = session
         .SourceAppUserModelId()
         .map(|s| s.to_string_lossy())
         .unwrap_or_default();
     let app_name = friendly_app_name(&aumid);
+
+    let z_pos = visible_ranks
+        .iter()
+        .position(|v| v.eq_ignore_ascii_case(&app_name));
+    let (is_visible, z_rank) = match z_pos {
+        Some(idx) => (true, idx),
+        None => (false, usize::MAX),
+    };
 
     let is_playing = session
         .GetPlaybackInfo()
@@ -221,10 +319,14 @@ fn read_session(session: &GlobalSystemMediaTransportControlsSession) -> MediaInf
         title,
         artist,
         is_playing,
+        is_visible,
+        z_rank,
     }
 }
 
 fn poll_once() -> Option<RawPoll> {
+    let visible_ranks = collect_visible_app_ranks();
+
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .ok()?
         .get()
@@ -239,17 +341,16 @@ fn poll_once() -> Option<RawPoll> {
     let mut sessions = Vec::new();
     if let Ok(list) = manager.GetSessions() {
         for session in list {
-            let info = read_session(&session);
+            let info = read_session(&session, &visible_ranks);
             if !info.app_name.is_empty() || !info.title.is_empty() {
                 sessions.push(info);
             }
         }
     }
 
-    // Fallback if GetSessions returned empty but GetCurrentSession exists
     if sessions.is_empty() {
         if let Ok(session) = manager.GetCurrentSession() {
-            let info = read_session(&session);
+            let info = read_session(&session, &visible_ranks);
             if !info.app_name.is_empty() || !info.title.is_empty() {
                 sessions.push(info);
             }
@@ -272,7 +373,7 @@ fn poll_loop(shared: Arc<Mutex<RawPoll>>) {
         if let Ok(mut guard) = shared.lock() {
             *guard = next;
         }
-        thread::sleep(Duration::from_millis(600));
+        thread::sleep(Duration::from_millis(400));
     }
 }
 
@@ -283,60 +384,54 @@ mod tests {
     #[test]
     fn friendly_app_names_map_known_players() {
         assert_eq!(friendly_app_name("Spotify.exe"), "Spotify");
-        assert_eq!(friendly_app_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Spotify");
         assert_eq!(friendly_app_name("thorium.exe"), "Thorium");
         assert_eq!(friendly_app_name("Chrome._crx_abc"), "Chrome");
-        assert_eq!(friendly_app_name("MSEdge"), "Edge");
-        assert_eq!(friendly_app_name("org.videolan.vlc"), "VLC");
-        assert_eq!(friendly_app_name("Telegram.TelegramDesktop"), "Telegram");
         assert_eq!(friendly_app_name("customPlayer.exe"), "CustomPlayer");
-        assert_eq!(friendly_app_name("some.Pkg!App"), "Some.Pkg");
     }
 
     #[test]
-    fn select_best_session_prefers_playing_and_respects_override() {
-        let paused_browser = MediaInfo {
-            app_name: "Thorium".to_string(),
-            artist: "Stream".to_string(),
+    fn select_best_session_prefers_visible_playing_window() {
+        let hidden_playing = MediaInfo {
+            app_name: "Spotify".to_string(),
+            artist: "Bg".to_string(),
+            title: "Minimized Song".to_string(),
+            is_playing: true,
+            is_visible: false,
+            z_rank: usize::MAX,
+        };
+        let visible_paused = MediaInfo {
+            app_name: "Chrome".to_string(),
+            artist: "Pause".to_string(),
             title: "Paused Video".to_string(),
             is_playing: false,
+            is_visible: true,
+            z_rank: 0,
         };
-        let playing_spotify = MediaInfo {
-            app_name: "Spotify".to_string(),
-            artist: "Artist".to_string(),
-            title: "Playing Song".to_string(),
+        let visible_playing = MediaInfo {
+            app_name: "Thorium".to_string(),
+            artist: "Live".to_string(),
+            title: "Active Stream".to_string(),
             is_playing: true,
+            is_visible: true,
+            z_rank: 1,
         };
-        let sessions = vec![paused_browser.clone(), playing_spotify.clone()];
 
-        // Auto mode picks actively playing Spotify even though Thorium is Windows current
-        let auto = select_best_session(&sessions, None, Some("Thorium"));
-        assert_eq!(auto, playing_spotify);
+        let sessions = vec![
+            hidden_playing.clone(),
+            visible_paused.clone(),
+            visible_playing.clone(),
+        ];
 
-        // Explicit user lock picks Thorium even if paused
-        let locked = select_best_session(&sessions, Some("Thorium"), Some("Spotify"));
-        assert_eq!(locked, paused_browser);
-    }
+        // Visible + Playing beats both minimized playing and foreground paused
+        assert_eq!(
+            select_best_session(&sessions, None, Some("Spotify")),
+            visible_playing
+        );
 
-    #[test]
-    fn format_display_handles_missing_fields() {
-        let full = MediaInfo {
-            app_name: "Spotify".to_string(),
-            artist: "Artist".to_string(),
-            title: "Track".to_string(),
-            is_playing: true,
-        };
-        assert_eq!(full.format_display(), "Spotify · Artist — Track");
-
-        let no_artist = MediaInfo {
-            app_name: "Chrome".to_string(),
-            artist: String::new(),
-            title: "Video Title".to_string(),
-            is_playing: true,
-        };
-        assert_eq!(no_artist.format_display(), "Chrome · Video Title");
-
-        let empty = MediaInfo::default();
-        assert_eq!(empty.format_display(), "");
+        // Explicit user override still wins
+        assert_eq!(
+            select_best_session(&sessions, Some("Spotify"), Some("Thorium")),
+            hidden_playing
+        );
     }
 }

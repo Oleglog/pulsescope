@@ -296,7 +296,8 @@ pub fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = h.rem_euclid(360.0);
     let c = v * s;
     let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
     let m = v - c;
@@ -313,6 +314,27 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
         ((g + m) * 255.0).round() as u8,
         ((b + m) * 255.0).round() as u8,
     )
+}
+
+pub fn rgb_to_hsv(c: (u8, u8, u8)) -> (f32, f32, f32) {
+    let r = c.0 as f32 / 255.0;
+    let g = c.1 as f32 / 255.0;
+    let b = c.2 as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+
+    let h = if delta < 1e-5 {
+        0.0
+    } else if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    let s = if max < 1e-5 { 0.0 } else { delta / max };
+    (h, s, max)
 }
 
 #[cfg(test)]
@@ -371,5 +393,15 @@ mod tests {
     fn rgb_pack_unpack_roundtrip() {
         assert_eq!(rgb((0x11, 0x22, 0x33)), 0x0033_2211);
         assert_eq!(unpack_rgb(rgb((0xAA, 0xBB, 0xCC))), (0xAA, 0xBB, 0xCC));
+    }
+
+    #[test]
+    fn hsv_rgb_roundtrip() {
+        let orig = (72, 196, 244);
+        let (h, s, v) = rgb_to_hsv(orig);
+        let back = hsv_to_rgb(h, s, v);
+        assert!((orig.0 as i32 - back.0 as i32).abs() <= 2);
+        assert!((orig.1 as i32 - back.1 as i32).abs() <= 2);
+        assert!((orig.2 as i32 - back.2 as i32).abs() <= 2);
     }
 }
