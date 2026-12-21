@@ -1,4 +1,4 @@
-use crate::theme::{hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, AppSettings, PaletteKind, VizMode};
+use crate::theme::{hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, PaletteKind, VizMode};
 use crate::ui;
 use std::cell::Cell;
 use std::ffi::c_void;
