@@ -1095,11 +1095,9 @@ impl MusicAi {
             || low_vs_recent < -2.8;
         let tension_rising = (self.centroid_slope > 0.09
             && self.total_db_fast > self.total_db_2s - 1.0)
-            || (snare_recent_rate >= 2.4 && self.total_db_fast >= self.total_db_2s - 1.5)
-            || (self.hihat_roll > 0.45 && self.total_db_fast > self.total_db_2s + 0.8)
-            || (self.high_ratio_smooth > 0.24
-                && self.total_db_fast > self.total_db_2s + 1.5
-                && self.odf_smooth > 0.45);
+            || (snare_recent_rate >= 2.2 && self.total_db_fast >= self.total_db_2s - 1.5)
+            || (self.hihat_roll > 0.40 && self.total_db_fast > self.total_db_2s + 0.6)
+            || (self.high_ratio_smooth > 0.22 && self.total_db_fast > self.total_db_2s + 1.4);
 
         if bass_retracted && tension_rising && self.total_db_fast > -44.0 {
             self.buildup_charge = (self.buildup_charge + hop_dt * 0.45).min(1.0);
