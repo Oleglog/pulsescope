@@ -1,5 +1,5 @@
 use crate::dsp::NUM_BANDS;
-use crate::theme::{Palette, PaletteKind, VizMode};
+use crate::theme::{CustomColors, Palette, PaletteKind, VizMode};
 use std::f32::consts::PI;
 
 pub struct FrameView<'a> {
@@ -8,8 +8,21 @@ pub struct FrameView<'a> {
     pub bass: f32,
     pub mode: VizMode,
     pub palette: PaletteKind,
+    pub custom_colors: CustomColors,
     pub phase: f32,
     pub dpi: i32,
+    pub hover_anim: f32,
+    pub gear_hovered: bool,
+}
+
+pub fn gear_button_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32) {
+    let scale_f = (dpi.max(72) as f32) / 96.0;
+    let size = (28.0 * scale_f).round() as i32;
+    let top = (8.0 * scale_f).round() as i32;
+    let margin = (14.0 * scale_f).round() as i32;
+    let slide = ((1.0 - hover_anim.clamp(0.0, 1.0)) * (size as f32 + margin as f32)).round() as i32;
+    let left = w - margin - size + slide;
+    (left, top, left + size, top + size)
 }
 
 #[inline]
@@ -127,9 +140,10 @@ fn draw_ambient_glow(buf: &mut [u32], w: usize, h: usize, pal: Palette, bass: f3
 }
 
 fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
-    let pad_x = 22.0 * scale_f;
-    let pad_top = 38.0 * scale_f;
-    let pad_bottom = 30.0 * scale_f;
+    let compact = (h as f32) < 150.0 * scale_f;
+    let pad_x = if compact { 14.0 } else { 22.0 } * scale_f;
+    let pad_top = if compact { 28.0 } else { 42.0 } * scale_f;
+    let pad_bottom = if compact { 14.0 } else { 28.0 } * scale_f;
     let area_w = (w as f32 - pad_x * 2.0).max(20.0);
     let area_h = (h as f32 - pad_top - pad_bottom).max(20.0);
     let base_y = h as f32 - pad_bottom;
@@ -158,7 +172,9 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             let v = ((base_y - fy) / area_h).clamp(0.0, 1.0);
-            let col = view.palette.sample_color(t, v, view.phase);
+            let col = view
+                .palette
+                .sample_color_with_custom(view.custom_colors, t, v, view.phase);
             for px in x0..=x1 {
                 let d = sd_round_rect(px as f32 + 0.5, fy, cx, cy, hw, hh, radius);
                 if d < 1.0 {
@@ -171,7 +187,9 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
         let refl_h = (bar_h * 0.28).min(refl_max);
         let ry0 = base_y.ceil() as i32;
         let ry1 = (base_y + refl_h).ceil() as i32;
-        let refl_col = view.palette.sample_color(t, 0.25, view.phase);
+        let refl_col = view
+            .palette
+            .sample_color_with_custom(view.custom_colors, t, 0.25, view.phase);
         for py in ry0..=ry1 {
             let dy = py as f32 + 0.5 - base_y;
             if dy < 0.0 || dy > refl_h {
@@ -190,7 +208,9 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
         let peak_y = (base_y - view.peaks[b] * area_h - cap_h - 3.0 * scale_f).max(pad_top - cap_h);
         if view.peaks[b] > 0.06 && peak_y + cap_h < y_top + 0.5 {
             let pc_y = peak_y + cap_h * 0.5;
-            let peak_col = view.palette.sample_color(t, 0.95, view.phase);
+            let peak_col = view
+                .palette
+                .sample_color_with_custom(view.custom_colors, t, 0.95, view.phase);
             let py0 = (peak_y - 3.0).floor() as i32;
             let py1 = (peak_y + cap_h + 3.0).ceil() as i32;
             for py in py0..=py1 {
@@ -216,9 +236,10 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
 }
 
 fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
-    let pad_x = 22.0 * scale_f;
-    let pad_y = 36.0 * scale_f;
-    let center_y = h as f32 * 0.52;
+    let compact = (h as f32) < 150.0 * scale_f;
+    let pad_x = if compact { 14.0 } else { 22.0 } * scale_f;
+    let pad_y = if compact { 24.0 } else { 38.0 } * scale_f;
+    let center_y = h as f32 * if compact { 0.58 } else { 0.54 };
     let half_h = (h as f32 * 0.5 - pad_y).max(18.0);
     let area_w = (w as f32 - pad_x * 2.0).max(20.0);
 
@@ -251,7 +272,12 @@ fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
         for y in y_top..=y_bot {
             let dy = (y as f32 + 0.5 - center_y).abs();
             let v = (dy / half_h).clamp(0.0, 1.0);
-            let col = view.palette.sample_color(t, 0.25 + v * 0.75, view.phase);
+            let col = view.palette.sample_color_with_custom(
+                view.custom_colors,
+                t,
+                0.25 + v * 0.75,
+                view.phase,
+            );
 
             if dy <= span {
                 let inner_alpha = 0.28 + (dy / span).powf(1.5) * 0.42;
@@ -260,7 +286,9 @@ fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
 
             let edge_dist = (dy - span).abs();
             if edge_dist < 1.8 {
-                let bright = view.palette.sample_color(t, 0.96, view.phase);
+                let bright =
+                    view.palette
+                        .sample_color_with_custom(view.custom_colors, t, 0.96, view.phase);
                 blend_px(buf, w, h, x as i32, y, bright, (1.0 - edge_dist / 1.8) * 0.92);
             } else if edge_dist < 5.0 {
                 add_px(buf, w, h, x as i32, y, col, (1.0 - edge_dist / 5.0) * 0.22);
@@ -269,7 +297,7 @@ fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
     }
 
     let cy_i = center_y.round() as i32;
-    let axis_col = view.palette.colors().border;
+    let axis_col = view.palette.colors_with_custom(view.custom_colors).border;
     for x in x_start..x_end {
         blend_px(buf, w, h, x as i32, cy_i, axis_col, 0.45);
     }
@@ -277,11 +305,11 @@ fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
 
 fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
     let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.53;
+    let cy = h as f32 * 0.54;
     let min_dim = (w.min(h)) as f32;
-    let base_r = min_dim * 0.23 + view.bass * 10.0 * scale_f;
-    let max_len = min_dim * 0.22;
-    let pal = view.palette.colors();
+    let base_r = min_dim * 0.22 + view.bass * 10.0 * scale_f;
+    let max_len = min_dim * 0.21;
+    let pal = view.palette.colors_with_custom(view.custom_colors);
 
     let outer_halo = base_r + 14.0 * scale_f;
     let hx0 = (cx - outer_halo).floor().max(0.0) as i32;
@@ -327,12 +355,113 @@ fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
                 let (dist, seg_t) = sd_segment(x as f32 + 0.5, y as f32 + 0.5, ax, ay, bx, by);
                 if dist < half_thick + 1.0 {
                     let cov = (half_thick + 0.6 - dist).clamp(0.0, 1.0);
-                    let col = view.palette.sample_color(t, 0.2 + seg_t * 0.8, view.phase);
+                    let col = view.palette.sample_color_with_custom(
+                        view.custom_colors,
+                        t,
+                        0.2 + seg_t * 0.8,
+                        view.phase,
+                    );
                     blend_px(buf, w, h, x, y, col, cov);
                 } else if dist < half_thick + 3.0 {
-                    let col = view.palette.sample_color(t, 0.65, view.phase);
+                    let col = view.palette.sample_color_with_custom(
+                        view.custom_colors,
+                        t,
+                        0.65,
+                        view.phase,
+                    );
                     add_px(buf, w, h, x, y, col, (1.0 - (dist - half_thick) / 3.0) * 0.16);
                 }
+            }
+        }
+    }
+}
+
+fn draw_gear_button(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
+    let anim = view.hover_anim.clamp(0.0, 1.0);
+    if anim <= 0.02 {
+        return;
+    }
+
+    let (left, top, right, bottom) = gear_button_rect(w as i32, view.dpi, anim);
+    let pal = view.palette.colors_with_custom(view.custom_colors);
+    let cx = (left + right) as f32 * 0.5;
+    let cy = (top + bottom) as f32 * 0.5;
+    let hw = (right - left) as f32 * 0.5;
+    let hh = (bottom - top) as f32 * 0.5;
+    let radius = 8.0 * scale_f;
+
+    let fill = if view.gear_hovered {
+        (56, 62, 78)
+    } else {
+        (30, 34, 46)
+    };
+    let border = if view.gear_hovered {
+        pal.accent
+    } else {
+        pal.border
+    };
+    let icon_col = if view.gear_hovered {
+        (255, 255, 255)
+    } else {
+        pal.text
+    };
+
+    for y in (top - 2)..=(bottom + 2) {
+        let fy = y as f32 + 0.5;
+        for x in (left - 2)..=(right + 2) {
+            let fx = x as f32 + 0.5;
+            let d = sd_round_rect(fx, fy, cx, cy, hw, hh, radius);
+            if d < 1.0 {
+                let cov = (0.7 - d).clamp(0.0, 1.0) * anim;
+                let bg_alpha = if view.gear_hovered { 0.94 } else { 0.82 };
+                blend_px(buf, w, h, x, y, fill, cov * bg_alpha);
+                if d.abs() < 1.0 {
+                    let bcov = (1.0 - d.abs()).clamp(0.0, 1.0) * anim;
+                    blend_px(buf, w, h, x, y, border, bcov * 0.9);
+                }
+            }
+
+            // Anti-aliased SDF gear icon (ring + 8 teeth + center hole)
+            let dx = fx - cx;
+            let dy = fy - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            let outer_r = 7.4 * scale_f;
+            let inner_r = 5.4 * scale_f;
+            let hole_r = 2.6 * scale_f;
+            if r < outer_r + 1.5 {
+                let ang = dy.atan2(dx);
+                let tooth = ((ang * 8.0).cos() * 0.5 + 0.5).powf(2.2);
+                let gear_r = inner_r + tooth * (outer_r - inner_r);
+                let outer_cov = (gear_r + 0.6 - r).clamp(0.0, 1.0);
+                let hole_cov = (r - hole_r + 0.6).clamp(0.0, 1.0);
+                let gcov = outer_cov * hole_cov * anim;
+                if gcov > 0.01 {
+                    blend_px(buf, w, h, x, y, icon_col, gcov * 0.95);
+                }
+            }
+        }
+    }
+}
+
+fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, scale_f: f32) {
+    let radius = (16.0 * scale_f).min((w.min(h) as f32) * 0.45);
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let hw = w as f32 * 0.5 - 0.8;
+    let hh = h as f32 * 0.5 - 0.8;
+    let border_band = (radius + 3.0).ceil() as usize;
+
+    for y in 0..h {
+        let fy = y as f32 + 0.5;
+        let near_v = y < border_band || y >= h.saturating_sub(border_band);
+        for x in 0..w {
+            if !near_v && x >= 2 && x < w.saturating_sub(2) {
+                continue;
+            }
+            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, radius);
+            if d.abs() < 1.1 {
+                let cov = (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.85;
+                blend_px(buf, w, h, x as i32, y as i32, pal.border, cov);
             }
         }
     }
@@ -343,7 +472,7 @@ pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView
         return;
     }
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
-    let pal = view.palette.colors();
+    let pal = view.palette.colors_with_custom(view.custom_colors);
 
     draw_ambient_glow(buf, w, h, pal, view.bass, view.phase);
 
@@ -352,6 +481,9 @@ pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView
         VizMode::Mirror => draw_mirror(buf, w, h, view, scale_f),
         VizMode::Radial => draw_radial(buf, w, h, view, scale_f),
     }
+
+    draw_gear_button(buf, w, h, view, scale_f);
+    draw_rounded_border(buf, w, h, pal, scale_f);
 }
 
 #[cfg(test)]
@@ -377,7 +509,9 @@ mod tests {
             PaletteKind::Solar,
             PaletteKind::Ocean,
             PaletteKind::Prism,
+            PaletteKind::Custom,
         ];
+        let custom = CustomColors::default();
 
         for mode in modes {
             for pal in pals {
@@ -387,11 +521,14 @@ mod tests {
                     bass: 0.5,
                     mode,
                     palette: pal,
+                    custom_colors: custom,
                     phase: 1.2,
                     dpi: 96,
+                    hover_anim: 1.0,
+                    gear_hovered: true,
                 };
                 render_frame_pixels(&mut buf, w, h, &view);
-                let bg = pal.colors().bg;
+                let bg = pal.colors_with_custom(custom).bg;
                 let bg_px = pack_px(bg.0, bg.1, bg.2);
                 assert!(buf.iter().any(|&px| px != bg_px));
             }

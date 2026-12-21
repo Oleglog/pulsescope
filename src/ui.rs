@@ -2,10 +2,12 @@ use crate::audio::AudioCapture;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::icon::create_tray_icon;
 use crate::media::{MediaInfo, MediaMonitor};
-use crate::render::{render_frame_pixels, FrameView};
-use crate::theme::{rgb, Palette, PaletteKind, VizMode};
+use crate::render::{gear_button_rect, render_frame_pixels, FrameView};
+use crate::settings_ui;
+use crate::theme::{rgb, AppSettings, Palette, PaletteKind, VizMode};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -14,13 +16,13 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, GetStockObject, InvalidateRect,
-    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
-    FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, GetStockObject,
+    InvalidateRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,15 +35,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE,
-    HICON, HMENU, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    RegisterClassW, ScreenToClient, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    GWL_EXSTYLE, HICON, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    LWA_ALPHA, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
@@ -53,38 +56,27 @@ const FRAME_MS: u32 = 12;
 
 const BASE_WIDTH: i32 = 660;
 const BASE_HEIGHT: i32 = 250;
+const MINI_WIDTH: i32 = 340;
+const MINI_HEIGHT: i32 = 116;
 
-const ID_MENU_TOGGLE_VIS: usize = 1001;
-const ID_MENU_MODE_BARS: usize = 1010;
-const ID_MENU_MODE_MIRROR: usize = 1011;
-const ID_MENU_MODE_RADIAL: usize = 1012;
-const ID_MENU_PAL_AURORA: usize = 1020;
-const ID_MENU_PAL_CYBER: usize = 1021;
-const ID_MENU_PAL_SOLAR: usize = 1022;
-const ID_MENU_PAL_OCEAN: usize = 1023;
-const ID_MENU_PAL_PRISM: usize = 1024;
-const ID_MENU_MEDIA: usize = 1029;
-const ID_MENU_TOPMOST: usize = 1030;
-const ID_MENU_CLICK_THROUGH: usize = 1031;
-const ID_MENU_ALPHA_100: usize = 1040;
-const ID_MENU_ALPHA_90: usize = 1041;
-const ID_MENU_ALPHA_75: usize = 1042;
-const ID_MENU_EXIT: usize = 1099;
+const ID_TRAY_TOGGLE: usize = 1001;
+const ID_TRAY_SETTINGS: usize = 1002;
+const ID_TRAY_EXIT: usize = 1099;
 
 struct AppState {
     audio: AudioCapture,
     media_monitor: MediaMonitor,
     media_info: MediaInfo,
+    available_sources: Vec<String>,
     analyzer: SpectrumAnalyzer,
     samples: [f32; FFT_SIZE],
-    mode: VizMode,
-    palette_kind: PaletteKind,
-    show_media: bool,
-    topmost: bool,
-    click_through: bool,
-    alpha: u8,
+    settings: AppSettings,
+    settings_path: PathBuf,
+    normal_size: (i32, i32),
     visible: bool,
     hovered: bool,
+    hover_anim: f32,
+    gear_hovered: bool,
     active_audio: bool,
     status_label: String,
     last_tick: Instant,
@@ -95,20 +87,22 @@ struct AppState {
 
 impl AppState {
     fn new() -> Self {
+        let settings_path = AppSettings::default_path();
+        let settings = AppSettings::load_from_path(&settings_path);
         Self {
             audio: AudioCapture::start_loopback(),
             media_monitor: MediaMonitor::start(),
             media_info: MediaInfo::default(),
+            available_sources: Vec::new(),
             analyzer: SpectrumAnalyzer::new(),
             samples: [0.0; FFT_SIZE],
-            mode: VizMode::Bars,
-            palette_kind: PaletteKind::Aurora,
-            show_media: true,
-            topmost: true,
-            click_through: false,
-            alpha: 236,
+            settings,
+            settings_path,
+            normal_size: (BASE_WIDTH, BASE_HEIGHT),
             visible: true,
             hovered: false,
+            hover_anim: 0.0,
+            gear_hovered: false,
             active_audio: false,
             status_label: String::new(),
             last_tick: Instant::now(),
@@ -116,6 +110,10 @@ impl AppState {
             font_small: ptr::null_mut(),
             font_title: ptr::null_mut(),
         }
+    }
+
+    fn save(&self) {
+        let _ = self.settings.save_to_path(&self.settings_path);
     }
 }
 
@@ -129,12 +127,160 @@ fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
     APP_STATE.with(|cell| cell.borrow_mut().as_mut().map(f))
 }
 
+fn main_hwnd() -> HWND {
+    MAIN_HWND.with(Cell::get)
+}
+
 fn scale(px: i32, dpi: i32) -> i32 {
     (px * dpi + 48) / 96
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn current_settings_and_sources() -> (AppSettings, Vec<String>) {
+    with_state(|s| (s.settings.clone(), s.available_sources.clone())).unwrap_or_default()
+}
+
+pub fn set_mode(mode: VizMode) {
+    with_state(|s| {
+        s.settings.mode = mode;
+        s.save();
+    });
+}
+
+pub fn set_palette(palette: PaletteKind) {
+    let pal_colors = with_state(|s| {
+        s.settings.palette = palette;
+        s.save();
+        s.settings.palette.colors_with_custom(s.settings.custom_colors)
+    });
+    if let Some(pal) = pal_colors {
+        apply_dwm(main_hwnd(), pal);
+    }
+}
+
+pub fn set_custom_color(slot: usize, color: (u8, u8, u8)) {
+    let pal_colors = with_state(|s| {
+        match slot {
+            0 => s.settings.custom_colors.stop_a = color,
+            1 => s.settings.custom_colors.stop_b = color,
+            _ => s.settings.custom_colors.stop_c = color,
+        }
+        s.settings.palette = PaletteKind::Custom;
+        s.save();
+        s.settings.palette.colors_with_custom(s.settings.custom_colors)
+    });
+    if let Some(pal) = pal_colors {
+        apply_dwm(main_hwnd(), pal);
+    }
+}
+
+pub fn set_opacity_pct(pct: u8) {
+    let alpha = with_state(|s| {
+        s.settings.opacity_pct = pct.clamp(35, 100);
+        s.save();
+        s.settings.alpha_byte()
+    });
+    if let Some(a) = alpha {
+        apply_alpha(main_hwnd(), a);
+    }
+}
+
+pub fn set_show_media(show: bool) {
+    with_state(|s| {
+        s.settings.show_media = show;
+        s.save();
+    });
+}
+
+pub fn set_preferred_source(source: String) {
+    with_state(|s| {
+        s.settings.preferred_source = source;
+        s.save();
+    });
+}
+
+pub fn set_topmost(topmost: bool) {
+    with_state(|s| {
+        s.settings.topmost = topmost;
+        s.save();
+    });
+    apply_topmost(main_hwnd(), topmost);
+}
+
+pub fn set_click_through(enabled: bool) {
+    with_state(|s| {
+        s.settings.click_through = enabled;
+        s.save();
+    });
+    apply_click_through(main_hwnd(), enabled);
+}
+
+pub fn set_mini_mode(enabled: bool) {
+    let hwnd = main_hwnd();
+    let dpi = DPI_CELL.with(Cell::get);
+    let mut cur_rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if !hwnd.is_null() {
+        unsafe {
+            GetWindowRect(hwnd, &mut cur_rc);
+        }
+    }
+
+    let target = with_state(|s| {
+        if enabled && !s.settings.mini_mode && cur_rc.right > cur_rc.left {
+            s.normal_size = (cur_rc.right - cur_rc.left, cur_rc.bottom - cur_rc.top);
+        }
+        s.settings.mini_mode = enabled;
+        s.save();
+        if enabled {
+            (scale(MINI_WIDTH, dpi), scale(MINI_HEIGHT, dpi))
+        } else {
+            s.normal_size
+        }
+    });
+
+    if let Some((w, h)) = target {
+        if !hwnd.is_null() {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            apply_rounded_region(hwnd, w, h, dpi);
+        }
+    }
+}
+
+fn apply_rounded_region(hwnd: HWND, w: i32, h: i32, dpi: i32) {
+    if hwnd.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let r = scale(16, dpi) * 2;
+    unsafe {
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
+        if !rgn.is_null() {
+            SetWindowRgn(hwnd, rgn, 1);
+        }
+    }
+}
+
+pub fn request_exit() {
+    unsafe {
+        PostQuitMessage(0);
+    }
 }
 
 fn create_font(px_height: i32, weight: i32, dpi: i32) -> HFONT {
@@ -160,6 +306,9 @@ fn create_font(px_height: i32, weight: i32, dpi: i32) -> HFONT {
 }
 
 fn apply_dwm(hwnd: HWND, pal: Palette) {
+    if hwnd.is_null() {
+        return;
+    }
     unsafe {
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -250,20 +399,40 @@ fn show_widget(hwnd: HWND) {
     }
 }
 
-fn check_hovered(hwnd: HWND) -> bool {
+fn cursor_hover_state(hwnd: HWND, hover_anim: f32) -> (bool, bool) {
     let mut pt = POINT { x: 0, y: 0 };
-    let mut rc = RECT {
+    let mut wr = RECT {
         left: 0,
         top: 0,
         right: 0,
         bottom: 0,
     };
     unsafe {
-        if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd, &mut rc) == 0 {
-            return false;
+        if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
+            return (false, false);
         }
     }
-    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+    let hovered = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+    if !hovered {
+        return (false, false);
+    }
+
+    let mut cpt = pt;
+    let mut cr = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        ScreenToClient(hwnd, &mut cpt);
+        GetClientRect(hwnd, &mut cr);
+    }
+    let w = cr.right - cr.left;
+    let dpi = DPI_CELL.with(Cell::get);
+    let (l, t, r, b) = gear_button_rect(w, dpi, hover_anim);
+    let on_gear = cpt.x >= l && cpt.x <= r && cpt.y >= t && cpt.y <= b;
+    (true, on_gear)
 }
 
 unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
@@ -286,7 +455,7 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
-            biHeight: -h, // top-down DIB
+            biHeight: -h,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -297,7 +466,8 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
 
     let mut bits_ptr: *mut c_void = ptr::null_mut();
     let mem_dc = CreateCompatibleDC(hdc_screen);
-    let dib: HBITMAP = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, ptr::null_mut(), 0);
+    let dib: HBITMAP =
+        CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, ptr::null_mut(), 0);
     if dib.is_null() || bits_ptr.is_null() {
         if !dib.is_null() {
             DeleteObject(dib);
@@ -313,13 +483,12 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
             state.analyzer.peaks,
             state.analyzer.bass,
             state.analyzer.phase(),
-            state.mode,
-            state.palette_kind,
-            state.show_media,
+            state.settings.clone(),
             state.media_info.clone(),
+            state.hover_anim,
+            state.gear_hovered,
             state.hovered,
             state.active_audio,
-            state.status_label.clone(),
             state.font_small,
             state.font_title,
         )
@@ -330,41 +499,44 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
         peaks,
         bass,
         phase,
-        mode,
-        pal_kind,
-        show_media,
+        settings,
         media_info,
+        hover_anim,
+        gear_hovered,
         hovered,
         active,
-        status,
         font_small,
         font_title,
     )) = snapshot
     {
-        let pixel_count = (w as usize) * (h as usize);
-        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (w as usize) * (h as usize));
         let view = FrameView {
             bands: &bands,
             peaks: &peaks,
             bass,
-            mode,
-            palette: pal_kind,
+            mode: settings.mode,
+            palette: settings.palette,
+            custom_colors: settings.custom_colors,
             phase,
             dpi,
+            hover_anim,
+            gear_hovered,
         };
         render_frame_pixels(pixels, w as usize, h as usize, &view);
 
-        let pal = pal_kind.colors();
+        let pal = settings.palette.colors_with_custom(settings.custom_colors);
         SetBkMode(mem_dc, TRANSPARENT as i32);
 
-        let right_reserve = if hovered { scale(235, dpi) } else { scale(18, dpi) };
+        let (gear_left, _, _, _) = gear_button_rect(w, dpi, hover_anim);
+        let right_edge = (gear_left - scale(10, dpi)).min(w - scale(14, dpi));
+        let status_reserve = if hovered { scale(125, dpi) } else { 0 };
         let media_text = media_info.format_display();
-        let show_np = show_media && !media_text.is_empty();
+        let show_np = settings.show_media && !media_text.is_empty();
 
         if show_np {
             let dot_r = scale(4, dpi).max(3);
             let dot_x = scale(22, dpi);
-            let dot_y = scale(18, dpi);
+            let dot_y = scale(22, dpi);
             let dot_color = if media_info.is_playing {
                 pal.accent
             } else {
@@ -374,7 +546,13 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
             let null_pen = GetStockObject(NULL_PEN);
             let ob = SelectObject(mem_dc, dot_brush);
             let op = SelectObject(mem_dc, null_pen);
-            Ellipse(mem_dc, dot_x - dot_r, dot_y - dot_r, dot_x + dot_r, dot_y + dot_r);
+            Ellipse(
+                mem_dc,
+                dot_x - dot_r,
+                dot_y - dot_r,
+                dot_x + dot_r,
+                dot_y + dot_r,
+            );
             SelectObject(mem_dc, ob);
             SelectObject(mem_dc, op);
             DeleteObject(dot_brush);
@@ -383,9 +561,9 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
             SetTextColor(mem_dc, rgb(pal.text));
             let mut left_rc = RECT {
                 left: scale(32, dpi),
-                top: scale(7, dpi),
-                right: (w - right_reserve).max(scale(100, dpi)),
-                bottom: scale(29, dpi),
+                top: scale(10, dpi),
+                right: (right_edge - status_reserve).max(scale(100, dpi)),
+                bottom: scale(34, dpi),
             };
             let wide = to_wide(&media_text);
             DrawTextW(
@@ -401,9 +579,9 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
             SetTextColor(mem_dc, rgb(pal.text));
             let mut left_rc = RECT {
                 left: scale(20, dpi),
-                top: scale(7, dpi),
-                right: (w - right_reserve).max(scale(100, dpi)),
-                bottom: scale(29, dpi),
+                top: scale(10, dpi),
+                right: (right_edge - status_reserve).max(scale(100, dpi)),
+                bottom: scale(34, dpi),
             };
             let title = to_wide("PulseScope");
             DrawTextW(
@@ -420,17 +598,12 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
             let old_f = SelectObject(mem_dc, font_small);
             SetTextColor(mem_dc, rgb(pal.muted));
             let state_text = if active { "LIVE" } else { "IDLE" };
-            let right_text = to_wide(&format!(
-                "{} • {} • {} • ПКМ — меню",
-                mode.label_ru(),
-                pal_kind.label_ru(),
-                state_text
-            ));
+            let right_text = to_wide(&format!("{} • {}", settings.mode.label_ru(), state_text));
             let mut right_rc = RECT {
-                left: (w - right_reserve).max(scale(120, dpi)),
-                top: scale(7, dpi),
-                right: w - scale(16, dpi),
-                bottom: scale(29, dpi),
+                left: (right_edge - status_reserve).max(scale(120, dpi)),
+                top: scale(10, dpi),
+                right: right_edge.max(scale(140, dpi)),
+                bottom: scale(34, dpi),
             };
             DrawTextW(
                 mem_dc,
@@ -439,23 +612,6 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
                 &mut right_rc,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-
-            if !status.is_empty() {
-                let mut foot_rc = RECT {
-                    left: scale(20, dpi),
-                    top: h - scale(22, dpi),
-                    right: w - scale(20, dpi),
-                    bottom: h - scale(4, dpi),
-                };
-                let foot = to_wide(&status);
-                DrawTextW(
-                    mem_dc,
-                    foot.as_ptr(),
-                    -1,
-                    &mut foot_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-            }
             SelectObject(mem_dc, old_f);
         }
     }
@@ -466,76 +622,25 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
     DeleteDC(mem_dc);
 }
 
-fn show_context_menu(hwnd: HWND) {
-    let info = with_state(|s| {
-        (
-            s.mode,
-            s.palette_kind,
-            s.show_media,
-            s.topmost,
-            s.click_through,
-            s.alpha,
-            s.visible,
-        )
-    });
-    let Some((mode, pal_kind, show_media, topmost, click_through, alpha, visible)) = info else {
-        return;
-    };
-
+fn show_tray_menu(hwnd: HWND) {
+    let visible = with_state(|s| s.visible).unwrap_or(true);
     unsafe {
         let menu: HMENU = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-
-        let check = |cond: bool| MF_STRING | if cond { MF_CHECKED } else { MF_UNCHECKED };
-
         let t_toggle = to_wide(if visible {
             "Скрыть виджет"
         } else {
             "Показать виджет"
         });
-        AppendMenuW(menu, MF_STRING, ID_MENU_TOGGLE_VIS, t_toggle.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let t_settings = to_wide("Настройки...");
+        let t_exit = to_wide("Выход");
 
-        let m_bars = to_wide("Режим: Спектр (1)");
-        let m_mirror = to_wide("Режим: Волна (2)");
-        let m_radial = to_wide("Режим: Пульс (3)");
-        AppendMenuW(menu, check(mode == VizMode::Bars), ID_MENU_MODE_BARS, m_bars.as_ptr());
-        AppendMenuW(menu, check(mode == VizMode::Mirror), ID_MENU_MODE_MIRROR, m_mirror.as_ptr());
-        AppendMenuW(menu, check(mode == VizMode::Radial), ID_MENU_MODE_RADIAL, m_radial.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, t_toggle.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, t_settings.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-
-        let p_aurora = to_wide("Палитра: Аврора");
-        let p_cyber = to_wide("Палитра: Киберпанк");
-        let p_solar = to_wide("Палитра: Солнце");
-        let p_ocean = to_wide("Палитра: Океан");
-        let p_prism = to_wide("Палитра: Радуга");
-        AppendMenuW(menu, check(pal_kind == PaletteKind::Aurora), ID_MENU_PAL_AURORA, p_aurora.as_ptr());
-        AppendMenuW(menu, check(pal_kind == PaletteKind::Cyberpunk), ID_MENU_PAL_CYBER, p_cyber.as_ptr());
-        AppendMenuW(menu, check(pal_kind == PaletteKind::Solar), ID_MENU_PAL_SOLAR, p_solar.as_ptr());
-        AppendMenuW(menu, check(pal_kind == PaletteKind::Ocean), ID_MENU_PAL_OCEAN, p_ocean.as_ptr());
-        AppendMenuW(menu, check(pal_kind == PaletteKind::Prism), ID_MENU_PAL_PRISM, p_prism.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-
-        let o_media = to_wide("Показывать плеер и трек (M)");
-        let o_top = to_wide("Поверх всех окон (T)");
-        let o_ct = to_wide("Сквозные клики (click-through)");
-        AppendMenuW(menu, check(show_media), ID_MENU_MEDIA, o_media.as_ptr());
-        AppendMenuW(menu, check(topmost), ID_MENU_TOPMOST, o_top.as_ptr());
-        AppendMenuW(menu, check(click_through), ID_MENU_CLICK_THROUGH, o_ct.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-
-        let a_100 = to_wide("Прозрачность: 100%");
-        let a_90 = to_wide("Прозрачность: 92%");
-        let a_75 = to_wide("Прозрачность: 78%");
-        AppendMenuW(menu, check(alpha == 255), ID_MENU_ALPHA_100, a_100.as_ptr());
-        AppendMenuW(menu, check(alpha == 236), ID_MENU_ALPHA_90, a_90.as_ptr());
-        AppendMenuW(menu, check(alpha == 199), ID_MENU_ALPHA_75, a_75.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-
-        let exit_t = to_wide("Выход (Esc)");
-        AppendMenuW(menu, MF_STRING, ID_MENU_EXIT, exit_t.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, t_exit.as_ptr());
 
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -554,71 +659,6 @@ fn show_context_menu(hwnd: HWND) {
     }
 }
 
-fn handle_command(hwnd: HWND, cmd: usize) {
-    match cmd {
-        ID_MENU_TOGGLE_VIS => toggle_visibility(hwnd),
-        ID_MENU_MODE_BARS => {
-            with_state(|s| s.mode = VizMode::Bars);
-        }
-        ID_MENU_MODE_MIRROR => {
-            with_state(|s| s.mode = VizMode::Mirror);
-        }
-        ID_MENU_MODE_RADIAL => {
-            with_state(|s| s.mode = VizMode::Radial);
-        }
-        ID_MENU_PAL_AURORA
-        | ID_MENU_PAL_CYBER
-        | ID_MENU_PAL_SOLAR
-        | ID_MENU_PAL_OCEAN
-        | ID_MENU_PAL_PRISM => {
-            let kind = match cmd {
-                ID_MENU_PAL_AURORA => PaletteKind::Aurora,
-                ID_MENU_PAL_CYBER => PaletteKind::Cyberpunk,
-                ID_MENU_PAL_SOLAR => PaletteKind::Solar,
-                ID_MENU_PAL_OCEAN => PaletteKind::Ocean,
-                _ => PaletteKind::Prism,
-            };
-            with_state(|s| s.palette_kind = kind);
-            apply_dwm(hwnd, kind.colors());
-        }
-        ID_MENU_MEDIA => {
-            with_state(|s| s.show_media = !s.show_media);
-        }
-        ID_MENU_TOPMOST => {
-            let next = with_state(|s| {
-                s.topmost = !s.topmost;
-                s.topmost
-            })
-            .unwrap_or(true);
-            apply_topmost(hwnd, next);
-        }
-        ID_MENU_CLICK_THROUGH => {
-            let next = with_state(|s| {
-                s.click_through = !s.click_through;
-                s.click_through
-            })
-            .unwrap_or(false);
-            apply_click_through(hwnd, next);
-        }
-        ID_MENU_ALPHA_100 => {
-            with_state(|s| s.alpha = 255);
-            apply_alpha(hwnd, 255);
-        }
-        ID_MENU_ALPHA_90 => {
-            with_state(|s| s.alpha = 236);
-            apply_alpha(hwnd, 236);
-        }
-        ID_MENU_ALPHA_75 => {
-            with_state(|s| s.alpha = 199);
-            apply_alpha(hwnd, 199);
-        }
-        ID_MENU_EXIT => unsafe {
-            PostQuitMessage(0);
-        },
-        _ => {}
-    }
-}
-
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -628,7 +668,8 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_TIMER => {
             if wparam == TIMER_ID {
-                let hovered = check_hovered(hwnd);
+                let prev_anim = with_state(|s| s.hover_anim).unwrap_or(0.0);
+                let (hovered, gear_hovered) = cursor_hover_state(hwnd, prev_anim);
                 with_state(|state| {
                     let now = Instant::now();
                     let dt = now
@@ -637,16 +678,80 @@ unsafe extern "system" fn wnd_proc(
                         .clamp(0.001, 0.08);
                     state.last_tick = now;
                     state.hovered = hovered;
+                    state.gear_hovered = gear_hovered;
+
+                    let target_anim = if hovered { 1.0 } else { 0.0 };
+                    let k = 1.0 - (-14.0 * dt).exp();
+                    state.hover_anim += (target_anim - state.hover_anim) * k;
 
                     let (sr, active, label) = state.audio.snapshot(&mut state.samples);
                     state.active_audio = active;
                     state.status_label = label;
-                    state.media_info = state.media_monitor.snapshot();
+
+                    let pref = if state.settings.preferred_source.is_empty() {
+                        None
+                    } else {
+                        Some(state.settings.preferred_source.as_str())
+                    };
+                    let snap = state.media_monitor.snapshot(pref);
+                    state.media_info = snap.current;
+
+                    let mut names: Vec<String> = Vec::new();
+                    for sess in &snap.sessions {
+                        if !sess.app_name.is_empty()
+                            && !names.iter().any(|n| n.eq_ignore_ascii_case(&sess.app_name))
+                        {
+                            names.push(sess.app_name.clone());
+                        }
+                    }
+                    state.available_sources = names;
+
                     state.analyzer.update(&state.samples, sr, dt, active);
                 });
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
+        }
+        WM_SIZE => {
+            let w = (lparam & 0xFFFF) as i32;
+            let h = ((lparam >> 16) & 0xFFFF) as i32;
+            let dpi = DPI_CELL.with(Cell::get);
+            apply_rounded_region(hwnd, w, h, dpi);
+            0
+        }
+        WM_NCHITTEST => {
+            let (mini, ct) = with_state(|s| (s.settings.mini_mode, s.settings.click_through))
+                .unwrap_or((false, false));
+            if mini || ct {
+                return HTCLIENT as LRESULT;
+            }
+            let x = (lparam as i32) as i16 as i32;
+            let y = ((lparam >> 16) as i32) as i16 as i32;
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetWindowRect(hwnd, &mut wr);
+            let grip = scale(6, DPI_CELL.with(Cell::get));
+            let on_left = x < wr.left + grip;
+            let on_right = x >= wr.right - grip;
+            let on_top = y < wr.top + grip;
+            let on_bottom = y >= wr.bottom - grip;
+
+            let hit = match (on_left, on_right, on_top, on_bottom) {
+                (true, _, true, _) => HTTOPLEFT,
+                (_, true, true, _) => HTTOPRIGHT,
+                (true, _, _, true) => HTBOTTOMLEFT,
+                (_, true, _, true) => HTBOTTOMRIGHT,
+                (true, _, _, _) => HTLEFT,
+                (_, true, _, _) => HTRIGHT,
+                (_, _, true, _) => HTTOP,
+                (_, _, _, true) => HTBOTTOM,
+                _ => HTCLIENT,
+            };
+            hit as LRESULT
         }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
@@ -657,46 +762,68 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            let ct = with_state(|s| s.click_through).unwrap_or(false);
+            let (ct, anim) = with_state(|s| (s.settings.click_through, s.hover_anim))
+                .unwrap_or((false, 0.0));
             if !ct {
-                ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+                let (_, on_gear) = cursor_hover_state(hwnd, anim);
+                if anim > 0.25 && on_gear {
+                    settings_ui::open_settings(hwnd);
+                } else {
+                    ReleaseCapture();
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+                }
             }
             0
         }
         WM_LBUTTONDBLCLK => {
-            with_state(|s| s.mode = s.mode.next());
+            let next = with_state(|s| {
+                s.settings.mode = s.settings.mode.next();
+                s.save();
+                s.settings.mode
+            });
+            if next.is_some() {
+                settings_ui::sync_settings_ui();
+            }
             0
         }
         WM_RBUTTONUP => {
-            show_context_menu(hwnd);
+            settings_ui::open_settings(hwnd);
             0
         }
         WM_KEYDOWN => {
             match wparam as u32 {
                 0x31 => {
-                    with_state(|s| s.mode = VizMode::Bars);
+                    set_mode(VizMode::Bars);
+                    settings_ui::sync_settings_ui();
                 }
                 0x32 => {
-                    with_state(|s| s.mode = VizMode::Mirror);
+                    set_mode(VizMode::Mirror);
+                    settings_ui::sync_settings_ui();
                 }
                 0x33 => {
-                    with_state(|s| s.mode = VizMode::Radial);
+                    set_mode(VizMode::Radial);
+                    settings_ui::sync_settings_ui();
                 }
                 0x20 | 0x09 => {
-                    with_state(|s| s.mode = s.mode.next());
+                    let mode = with_state(|s| s.settings.mode.next()).unwrap_or(VizMode::Bars);
+                    set_mode(mode);
+                    settings_ui::sync_settings_ui();
                 }
                 0x43 => {
-                    let kind = with_state(|s| {
-                        s.palette_kind = s.palette_kind.next();
-                        s.palette_kind
-                    });
-                    if let Some(k) = kind {
-                        apply_dwm(hwnd, k.colors());
-                    }
+                    let pal = with_state(|s| s.settings.palette.next()).unwrap_or(PaletteKind::Aurora);
+                    set_palette(pal);
+                    settings_ui::sync_settings_ui();
                 }
-                0x4D => handle_command(hwnd, ID_MENU_MEDIA),
-                0x54 => handle_command(hwnd, ID_MENU_TOPMOST),
+                0x4D => {
+                    let next = with_state(|s| !s.settings.show_media).unwrap_or(true);
+                    set_show_media(next);
+                    settings_ui::sync_settings_ui();
+                }
+                0x54 => {
+                    let next = with_state(|s| !s.settings.topmost).unwrap_or(true);
+                    set_topmost(next);
+                    settings_ui::sync_settings_ui();
+                }
                 0x1B => PostQuitMessage(0),
                 _ => {}
             }
@@ -711,12 +838,17 @@ unsafe extern "system" fn wnd_proc(
             if event == WM_LBUTTONUP {
                 toggle_visibility(hwnd);
             } else if event == WM_RBUTTONUP {
-                show_context_menu(hwnd);
+                show_tray_menu(hwnd);
             }
             0
         }
         WM_COMMAND => {
-            handle_command(hwnd, wparam & 0xFFFF);
+            match wparam & 0xFFFF {
+                ID_TRAY_TOGGLE => toggle_visibility(hwnd),
+                ID_TRAY_SETTINGS => settings_ui::open_settings(hwnd),
+                ID_TRAY_EXIT => PostQuitMessage(0),
+                _ => {}
+            }
             0
         }
         WM_CLOSE => {
@@ -724,6 +856,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            settings_ui::destroy_settings();
             KillTimer(hwnd, TIMER_ID);
             let nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -761,8 +894,18 @@ unsafe extern "system" fn wnd_proc(
 }
 
 pub fn run() {
+    let initial = AppState::new();
+    let initial_pal = initial
+        .settings
+        .palette
+        .colors_with_custom(initial.settings.custom_colors);
+    let initial_alpha = initial.settings.alpha_byte();
+    let initial_topmost = initial.settings.topmost;
+    let initial_ct = initial.settings.click_through;
+    let initial_mini = initial.settings.mini_mode;
+
     APP_STATE.with(|cell| {
-        *cell.borrow_mut() = Some(AppState::new());
+        *cell.borrow_mut() = Some(initial);
     });
 
     unsafe {
@@ -792,7 +935,7 @@ pub fn run() {
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_POPUP | WS_THICKFRAME | WS_VISIBLE,
+            WS_POPUP | WS_VISIBLE,
             x,
             y,
             BASE_WIDTH,
@@ -814,26 +957,36 @@ pub fn run() {
         };
         DPI_CELL.with(|c| c.set(dpi));
 
-        let w = scale(BASE_WIDTH, dpi);
-        let h = scale(BASE_HEIGHT, dpi);
+        let normal_w = scale(BASE_WIDTH, dpi);
+        let normal_h = scale(BASE_HEIGHT, dpi);
+        with_state(|s| s.normal_size = (normal_w, normal_h));
+
+        let (w, h) = if initial_mini {
+            (scale(MINI_WIDTH, dpi), scale(MINI_HEIGHT, dpi))
+        } else {
+            (normal_w, normal_h)
+        };
         let x = ((screen_w - w) / 2).max(20);
         let y = (screen_h - h - scale(72, dpi)).max(20);
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        apply_rounded_region(hwnd, w, h, dpi);
 
         let font_small = create_font(11, FW_NORMAL as i32, dpi);
         let font_title = create_font(13, FW_SEMIBOLD as i32, dpi);
         let tray_icon = create_tray_icon();
 
-        let (pal, alpha) = with_state(|s| {
+        with_state(|s| {
             s.font_small = font_small;
             s.font_title = font_title;
             s.tray_icon = tray_icon;
-            (s.palette_kind.colors(), s.alpha)
-        })
-        .unwrap_or((PaletteKind::Aurora.colors(), 236));
+        });
 
-        apply_dwm(hwnd, pal);
-        apply_alpha(hwnd, alpha);
+        apply_dwm(hwnd, initial_pal);
+        apply_alpha(hwnd, initial_alpha);
+        apply_topmost(hwnd, initial_topmost);
+        if initial_ct {
+            apply_click_through(hwnd, true);
+        }
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
