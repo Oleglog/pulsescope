@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Verify release executable
+        shell: pwsh
+        run: |
+          $exe = "target\release\pulsescope.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found: $exe"
+          }
+          $item = Get-Item $exe
+          $sizeKb = [math]::Round($item.Length / 1KB, 1)
+          Write-Host "Built $($item.FullName) ($sizeKb KB)"
+
+      - name: Upload pulsescope.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulsescope-windows-x86_64
+          path: target/release/pulsescope.exe
+          retention-days: 30

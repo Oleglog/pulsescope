@@ -1,0 +1,302 @@
+use std::f32::consts::PI;
+
+pub const FFT_SIZE: usize = 1024;
+pub const NUM_BANDS: usize = 48;
+
+#[derive(Clone, Copy)]
+struct Complex {
+    re: f32,
+    im: f32,
+}
+
+impl Complex {
+    const fn zero() -> Self {
+        Self { re: 0.0, im: 0.0 }
+    }
+}
+
+/// In-place radix-2 Cooley-Tukey FFT. `buf.len()` must be a power of two.
+fn fft_in_place(buf: &mut [Complex]) {
+    let n = buf.len();
+    debug_assert!(n.is_power_of_two());
+
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+
+    // Butterfly stages
+    let mut len = 2usize;
+    while len <= n {
+        let half = len / 2;
+        let angle = -2.0 * PI / (len as f32);
+        let wlen_re = angle.cos();
+        let wlen_im = angle.sin();
+
+        let mut start = 0usize;
+        while start < n {
+            let mut w_re = 1.0f32;
+            let mut w_im = 0.0f32;
+            for k in 0..half {
+                let u = buf[start + k];
+                let v = buf[start + k + half];
+                let t_re = w_re * v.re - w_im * v.im;
+                let t_im = w_re * v.im + w_im * v.re;
+
+                buf[start + k] = Complex {
+                    re: u.re + t_re,
+                    im: u.im + t_im,
+                };
+                buf[start + k + half] = Complex {
+                    re: u.re - t_re,
+                    im: u.im - t_im,
+                };
+
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+}
+
+pub struct SpectrumAnalyzer {
+    window: Vec<f32>,
+    fft_buf: Vec<Complex>,
+    pub bands: [f32; NUM_BANDS],
+    pub peaks: [f32; NUM_BANDS],
+    pub bass: f32,
+    pub energy: f32,
+    agc_peak: f32,
+    phase: f32,
+}
+
+impl SpectrumAnalyzer {
+    pub fn new() -> Self {
+        let mut window = Vec::with_capacity(FFT_SIZE);
+        for i in 0..FFT_SIZE {
+            let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
+            window.push(w);
+        }
+        Self {
+            window,
+            fft_buf: vec![Complex::zero(); FFT_SIZE],
+            bands: [0.0; NUM_BANDS],
+            peaks: [0.0; NUM_BANDS],
+            bass: 0.0,
+            energy: 0.0,
+            agc_peak: 0.05,
+            phase: 0.0,
+        }
+    }
+
+    pub fn update(&mut self, samples: &[f32], sample_rate: u32, dt: f32, active_audio: bool) {
+        self.phase += dt * 1.8;
+
+        if !active_audio || samples.len() < FFT_SIZE {
+            self.update_idle(dt);
+            return;
+        }
+
+        let mut rms_acc = 0.0f32;
+        for (i, &s) in samples[..FFT_SIZE].iter().enumerate() {
+            let clamped = s.clamp(-1.0, 1.0);
+            rms_acc += clamped * clamped;
+            self.fft_buf[i] = Complex {
+                re: clamped * self.window[i],
+                im: 0.0,
+            };
+        }
+        let rms = (rms_acc / FFT_SIZE as f32).sqrt();
+
+        // If practically silent, glide into the gentle idle wave
+        if rms < 0.0008 {
+            self.update_idle(dt);
+            return;
+        }
+
+        fft_in_place(&mut self.fft_buf);
+
+        let sr = (sample_rate.max(8_000)) as f32;
+        let min_freq = 36.0f32;
+        let max_freq = (sr * 0.45).min(16_000.0);
+        let ratio = (max_freq / min_freq).powf(1.0 / NUM_BANDS as f32);
+        let nyquist_bins = FFT_SIZE / 2;
+
+        let mut raw = [0.0f32; NUM_BANDS];
+        let mut frame_max = 0.0f32;
+
+        for (b, slot) in raw.iter_mut().enumerate() {
+            let f0 = min_freq * ratio.powi(b as i32);
+            let f1 = min_freq * ratio.powi(b as i32 + 1);
+            let i0 = ((f0 * FFT_SIZE as f32) / sr).floor() as usize;
+            let i1 = ((f1 * FFT_SIZE as f32) / sr).ceil() as usize;
+            let start = i0.clamp(1, nyquist_bins - 1);
+            let end = i1.clamp(start + 1, nyquist_bins);
+
+            let mut max_mag = 0.0f32;
+            for k in start..end {
+                let c = self.fft_buf[k];
+                let mag = (c.re * c.re + c.im * c.im).sqrt() / (FFT_SIZE as f32 * 0.25);
+                if mag > max_mag {
+                    max_mag = mag;
+                }
+            }
+
+            // Gentle tilt so treble feels as lively as bass
+            let tilt = 1.0 + (b as f32 / NUM_BANDS as f32) * 1.15;
+            let val = max_mag * tilt;
+            *slot = val;
+            if val > frame_max {
+                frame_max = val;
+            }
+        }
+
+        // Smooth automatic gain control
+        if frame_max > self.agc_peak {
+            self.agc_peak = self.agc_peak * 0.72 + frame_max * 0.28;
+        } else {
+            self.agc_peak = (self.agc_peak * 0.992).max(frame_max).max(0.06);
+        }
+
+        let norm = self.agc_peak.max(0.06);
+        let mut bass_sum = 0.0f32;
+        let mut energy_sum = 0.0f32;
+
+        let attack = (dt * 24.0).clamp(0.15, 0.85);
+        let release = (dt * 8.5).clamp(0.06, 0.45);
+        let peak_fall = dt * 0.68;
+
+        for b in 0..NUM_BANDS {
+            let target = (raw[b] / norm).sqrt().clamp(0.0, 1.0);
+            if target > self.bands[b] {
+                self.bands[b] += (target - self.bands[b]) * attack;
+            } else {
+                self.bands[b] += (target - self.bands[b]) * release;
+            }
+
+            if self.bands[b] > self.peaks[b] {
+                self.peaks[b] = self.bands[b];
+            } else {
+                self.peaks[b] = (self.peaks[b] - peak_fall).max(self.bands[b]);
+            }
+
+            if b < 8 {
+                bass_sum += self.bands[b];
+            }
+            energy_sum += self.bands[b];
+        }
+
+        let bass_target = bass_sum / 8.0;
+        self.bass += (bass_target - self.bass) * (dt * 18.0).clamp(0.1, 0.7);
+        self.energy = energy_sum / NUM_BANDS as f32;
+    }
+
+    fn update_idle(&mut self, dt: f32) {
+        let release = (dt * 5.0).clamp(0.05, 0.3);
+        let peak_fall = dt * 0.45;
+        let mut sum = 0.0f32;
+
+        for b in 0..NUM_BANDS {
+            let x = b as f32 / NUM_BANDS as f32;
+            let wave = 0.045
+                + 0.035 * (x * 7.0 + self.phase).sin().abs()
+                + 0.02 * (x * 13.0 - self.phase * 1.4).cos().abs();
+            self.bands[b] += (wave - self.bands[b]) * release;
+            self.peaks[b] = (self.peaks[b] - peak_fall).max(self.bands[b]);
+            sum += self.bands[b];
+        }
+
+        self.bass += (0.06 - self.bass) * release;
+        self.energy = sum / NUM_BANDS as f32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_detects_sine_peak_bin() {
+        let mut buf = vec![Complex::zero(); FFT_SIZE];
+        let target_bin = 16usize;
+        for (i, slot) in buf.iter_mut().enumerate() {
+            let angle = 2.0 * PI * (target_bin as f32) * (i as f32) / (FFT_SIZE as f32);
+            slot.re = angle.sin();
+        }
+        fft_in_place(&mut buf);
+
+        let mut best_bin = 0usize;
+        let mut best_mag = 0.0f32;
+        for (k, c) in buf.iter().take(FFT_SIZE / 2).enumerate() {
+            let mag = (c.re * c.re + c.im * c.im).sqrt();
+            if mag > best_mag {
+                best_mag = mag;
+                best_bin = k;
+            }
+        }
+        assert_eq!(best_bin, target_bin);
+    }
+
+    #[test]
+    fn analyzer_distinguishes_low_and_high_tones() {
+        let sr = 48_000u32;
+        let make_tone = |freq: f32| -> Vec<f32> {
+            (0..FFT_SIZE)
+                .map(|i| (2.0 * PI * freq * i as f32 / sr as f32).sin() * 0.6)
+                .collect()
+        };
+
+        let mut low = SpectrumAnalyzer::new();
+        let low_samples = make_tone(120.0);
+        for _ in 0..8 {
+            low.update(&low_samples, sr, 0.016, true);
+        }
+        let low_peak_band = low
+            .bands
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+
+        let mut high = SpectrumAnalyzer::new();
+        let high_samples = make_tone(6_000.0);
+        for _ in 0..8 {
+            high.update(&high_samples, sr, 0.016, true);
+        }
+        let high_peak_band = high
+            .bands
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+
+        assert!(low_peak_band < high_peak_band);
+        assert!(low.bass > high.bass);
+    }
+
+    #[test]
+    fn analyzer_idle_stays_bounded() {
+        let mut sa = SpectrumAnalyzer::new();
+        for _ in 0..20 {
+            sa.update(&[], 48_000, 0.016, false);
+        }
+        for (&b, &p) in sa.bands.iter().zip(sa.peaks.iter()) {
+            assert!((0.0..=1.0).contains(&b));
+            assert!(p >= b && p <= 1.0);
+        }
+    }
+}
