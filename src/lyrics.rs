@@ -13,6 +13,15 @@ struct LrcLibResponse {
     duration: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LyricsWindow {
+    pub prev: String,
+    pub current: String,
+    pub next: String,
+    pub line_id: u64,
+    pub progress: f32,
+}
+
 #[derive(Clone, Default)]
 enum TrackLyrics {
     #[default]
@@ -84,16 +93,16 @@ impl LyricsMonitor {
         }
     }
 
-    pub fn current_line(&self, pos_ms: u64, duration_ms: u64) -> String {
+    pub fn current_window(&self, pos_ms: u64, duration_ms: u64) -> LyricsWindow {
         let Ok(guard) = self.state.lock() else {
-            return String::new();
+            return LyricsWindow::default();
         };
         if !guard.enabled {
-            return String::new();
+            return LyricsWindow::default();
         }
         match &guard.active_lyrics {
-            TrackLyrics::Empty => String::new(),
-            TrackLyrics::Synced(lines) => active_lrc_line(lines, pos_ms),
+            TrackLyrics::Empty => LyricsWindow::default(),
+            TrackLyrics::Synced(lines) => active_lrc_window(lines, pos_ms, duration_ms),
             TrackLyrics::Plain {
                 lines,
                 fallback_duration_ms,
@@ -103,7 +112,7 @@ impl LyricsMonitor {
                 } else {
                     *fallback_duration_ms
                 };
-                active_plain_line(lines, pos_ms, effective_dur)
+                active_plain_window(lines, pos_ms, effective_dur)
             }
         }
     }
@@ -199,7 +208,7 @@ fn response_to_lyrics(resp: &LrcLibResponse) -> TrackLyrics {
 fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
-        .user_agent("PulseScope/0.8.0 (https://github.com/Oleglog/pulsescope)")
+        .user_agent("PulseScope/0.9.0 (https://github.com/Oleglog/pulsescope)")
         .build();
 
     let mut fallback_plain: Option<TrackLyrics> = None;
@@ -299,12 +308,17 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     Some(mins * 60_000 + whole_s * 1_000 + frac_ms)
 }
 
-pub fn active_plain_line(lines: &[String], pos_ms: u64, duration_ms: u64) -> String {
+pub fn active_plain_window(lines: &[String], pos_ms: u64, duration_ms: u64) -> LyricsWindow {
     if lines.is_empty() {
-        return String::new();
+        return LyricsWindow::default();
     }
     if lines.len() == 1 {
-        return lines[0].clone();
+        return LyricsWindow {
+            current: lines[0].clone(),
+            line_id: 1,
+            progress: 0.5,
+            ..Default::default()
+        };
     }
     let total_ms = if duration_ms > 0 {
         duration_ms
@@ -314,28 +328,73 @@ pub fn active_plain_line(lines: &[String], pos_ms: u64, duration_ms: u64) -> Str
     let start_ms = total_ms / 20; // 5%
     let end_ms = total_ms.saturating_mul(19) / 20; // 95%
     let span_ms = end_ms.saturating_sub(start_ms).max(1);
-    let idx = if pos_ms <= start_ms {
-        0
+    let (idx, progress) = if pos_ms <= start_ms {
+        (0, 0.0)
     } else if pos_ms >= end_ms {
-        lines.len() - 1
+        (lines.len() - 1, 1.0)
     } else {
         let rel = (pos_ms - start_ms) as f64 / span_ms as f64;
-        ((rel * lines.len() as f64).floor() as usize).min(lines.len() - 1)
+        let scaled = rel * lines.len() as f64;
+        let i = (scaled.floor() as usize).min(lines.len() - 1);
+        let p = (scaled - i as f64).clamp(0.0, 1.0) as f32;
+        (i, p)
     };
-    lines[idx].clone()
+    LyricsWindow {
+        prev: if idx > 0 {
+            lines[idx - 1].clone()
+        } else {
+            String::new()
+        },
+        current: lines[idx].clone(),
+        next: lines.get(idx + 1).cloned().unwrap_or_default(),
+        line_id: (idx + 1) as u64,
+        progress,
+    }
 }
 
-pub fn active_lrc_line(lines: &[(u64, String)], pos_ms: u64) -> String {
+pub fn active_lrc_window(lines: &[(u64, String)], pos_ms: u64, duration_ms: u64) -> LyricsWindow {
     if lines.is_empty() {
-        return String::new();
+        return LyricsWindow::default();
     }
     let target = pos_ms.saturating_add(250);
     let idx = lines.partition_point(|(ts, _)| *ts <= target);
     if idx == 0 {
-        String::new()
-    } else {
-        lines[idx - 1].1.clone()
+        return LyricsWindow {
+            next: lines[0].1.clone(),
+            line_id: 0,
+            progress: 0.0,
+            ..Default::default()
+        };
     }
+    let cur_i = idx - 1;
+    let start = lines[cur_i].0;
+    let end = lines
+        .get(cur_i + 1)
+        .map(|(ts, _)| *ts)
+        .unwrap_or_else(|| duration_ms.max(start + 4_000));
+    let span = end.saturating_sub(start).max(500);
+    let progress = (target.saturating_sub(start) as f32 / span as f32).clamp(0.0, 1.0);
+    LyricsWindow {
+        prev: if cur_i > 0 {
+            lines[cur_i - 1].1.clone()
+        } else {
+            String::new()
+        },
+        current: lines[cur_i].1.clone(),
+        next: lines.get(cur_i + 1).map(|l| l.1.clone()).unwrap_or_default(),
+        line_id: (cur_i + 1) as u64,
+        progress,
+    }
+}
+
+#[cfg(test)]
+pub fn active_plain_line(lines: &[String], pos_ms: u64, duration_ms: u64) -> String {
+    active_plain_window(lines, pos_ms, duration_ms).current
+}
+
+#[cfg(test)]
+pub fn active_lrc_line(lines: &[(u64, String)], pos_ms: u64) -> String {
+    active_lrc_window(lines, pos_ms, 0).current
 }
 
 #[cfg(test)]
@@ -385,5 +444,29 @@ mod tests {
         assert_eq!(active_plain_line(&lines, 55_000, fallback_duration_ms), "Line 3");
         assert_eq!(active_plain_line(&lines, 80_000, fallback_duration_ms), "Line 4");
         assert_eq!(active_plain_line(&lines, 99_000, fallback_duration_ms), "Line 4");
+    }
+
+    #[test]
+    fn lrc_and_plain_windows_return_neighbors_and_progress() {
+        let lrc = parse_lrc("[00:10.00] One\n[00:20.00] Two\n[00:30.00] Three\n");
+        let w0 = active_lrc_window(&lrc, 2_000, 40_000);
+        assert_eq!(w0.current, "");
+        assert_eq!(w0.next, "One");
+        assert_eq!(w0.line_id, 0);
+
+        let w1 = active_lrc_window(&lrc, 24_750, 40_000);
+        assert_eq!(w1.prev, "One");
+        assert_eq!(w1.current, "Two");
+        assert_eq!(w1.next, "Three");
+        assert_eq!(w1.line_id, 2);
+        assert!((w1.progress - 0.5).abs() < 0.02);
+
+        let plain = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let pw = active_plain_window(&plain, 50_000, 100_000);
+        assert_eq!(pw.prev, "A");
+        assert_eq!(pw.current, "B");
+        assert_eq!(pw.next, "C");
+        assert_eq!(pw.line_id, 2);
+        assert!((pw.progress - 0.5).abs() < 0.05);
     }
 }

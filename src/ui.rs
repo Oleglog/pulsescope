@@ -1,9 +1,9 @@
 use crate::audio::AudioCapture;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
-use crate::gemini_stt::GeminiStt;
+use crate::gemini_stt::{is_lyric_duplicate, GeminiStt};
 use crate::gpu_render::{GpuRenderer, OverlayText};
 use crate::icon::create_tray_icon;
-use crate::lyrics::LyricsMonitor;
+use crate::lyrics::{LyricsMonitor, LyricsWindow};
 use crate::media::{MediaInfo, MediaMonitor};
 use crate::render::{gear_button_rect, mini_button_rect, FrameView, FxState};
 use crate::settings_ui;
@@ -87,7 +87,8 @@ struct AppState {
     lyrics: LyricsMonitor,
     stt: GeminiStt,
     media_info: MediaInfo,
-    lyric_line: String,
+    lyric_window: LyricsWindow,
+    lyric_scroll: f32,
     stt_line: String,
     available_sources: Vec<String>,
     analyzer: SpectrumAnalyzer,
@@ -133,7 +134,8 @@ impl AppState {
             lyrics: LyricsMonitor::start(),
             stt,
             media_info: MediaInfo::default(),
-            lyric_line: String::new(),
+            lyric_window: LyricsWindow::default(),
+            lyric_scroll: 0.0,
             stt_line: String::new(),
             available_sources: Vec::new(),
             analyzer: SpectrumAnalyzer::new(),
@@ -252,7 +254,8 @@ pub fn set_show_lyrics(show: bool) {
     with_state(|s| {
         s.settings.show_lyrics = show;
         if !show {
-            s.lyric_line.clear();
+            s.lyric_window = LyricsWindow::default();
+            s.lyric_scroll = 0.0;
         }
         s.save();
     });
@@ -522,11 +525,12 @@ unsafe fn present_widget(hwnd: HWND) -> bool {
         let overlay = OverlayText {
             media_title: media_opt,
             media_playing: state.media_info.is_playing,
-            lyric_line: if state.settings.show_lyrics && !state.lyric_line.is_empty() {
-                Some(state.lyric_line.as_str())
+            lyrics: if state.settings.show_lyrics {
+                Some(&state.lyric_window)
             } else {
                 None
             },
+            lyric_scroll: state.lyric_scroll,
             stt_line: if state.settings.show_stt && !state.stt_line.is_empty() {
                 Some(state.stt_line.as_str())
             } else {
@@ -577,21 +581,42 @@ fn tick_frame(hwnd: HWND) -> (f32, bool) {
             state.media_info.duration_ms,
             state.settings.show_lyrics,
         );
-        state.lyric_line = if state.settings.show_lyrics {
-            state.lyrics.current_line(
+        if state.settings.show_lyrics {
+            let next_win = state.lyrics.current_window(
                 state.media_info.estimated_position_ms(),
                 state.media_info.duration_ms,
-            )
+            );
+            if next_win.line_id != state.lyric_window.line_id && next_win.line_id > 0 {
+                state.lyric_scroll = 1.0;
+            }
+            state.lyric_scroll *= (-10.5 * dt).exp();
+            if state.lyric_scroll < 0.002 {
+                state.lyric_scroll = 0.0;
+            }
+            state.lyric_window = next_win;
         } else {
-            String::new()
-        };
+            state.lyric_window = LyricsWindow::default();
+            state.lyric_scroll = 0.0;
+        }
 
         if state.settings.show_stt {
             let (stt_chunk, stt_sr) = state.audio.drain_stt_audio();
             if !stt_chunk.is_empty() {
                 state.stt.push_audio(stt_chunk, stt_sr);
             }
-            state.stt_line = state.stt.current_text();
+            let raw_stt = state.stt.current_text();
+            if state.settings.show_lyrics
+                && is_lyric_duplicate(
+                    &raw_stt,
+                    &state.lyric_window.prev,
+                    &state.lyric_window.current,
+                    &state.lyric_window.next,
+                )
+            {
+                state.stt_line.clear();
+            } else {
+                state.stt_line = raw_stt;
+            }
         } else {
             state.stt_line.clear();
         }

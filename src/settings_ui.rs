@@ -986,7 +986,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "Бесплатно и без ключа · строка 1", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.b, right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.b - scale(4, cur.dpi) }, TEXT_MUTED, DT_LEFT);
 
                 draw_text(surf.dc, cur.font_small, "РАСПОЗНАВАНИЕ РЕЧИ", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(7, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                draw_text(surf.dc, cur.font_reg, "Слова из звука · строка 2", RECT { left: lay.tog_stt.l, top: lay.tog_stt.t, right: lay.tog_stt.r - scale(48, cur.dpi), bottom: lay.tog_stt.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Только речь и разговоры", RECT { left: lay.tog_stt.l, top: lay.tog_stt.t, right: lay.tog_stt.r - scale(48, cur.dpi), bottom: lay.tog_stt.b }, TEXT_PRI, DT_LEFT);
 
                 let prov_vals = [SttProvider::Groq, SttProvider::Gemini];
                 let prov_names = ["Groq Whisper", "Gemini API"];
@@ -1011,8 +1011,8 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_semi, "Вставить ключ", lay.paste_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 draw_text(surf.dc, cur.font_semi, "Очистить", lay.clear_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 let hint = match settings.stt_provider {
-                    SttProvider::Groq => "whisper-large-v3-turbo · системный звук",
-                    SttProvider::Gemini => "gemini-3.5-transcribe · системный звук",
+                    SttProvider::Groq => "whisper-large-v3-turbo · фильтр музыки",
+                    SttProvider::Gemini => "gemini-3.5-transcribe · фильтр музыки",
                 };
                 draw_text(surf.dc, cur.font_small, hint, RECT { left: lay.paste_key_btn.l, top: lay.paste_key_btn.b + scale(4, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.b - scale(6, cur.dpi) }, TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }

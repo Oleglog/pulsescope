@@ -196,7 +196,12 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
             continue;
         }
 
-        let wav = encode_wav_16khz_mono(&samples, rate);
+        let pcm16 = resample_16khz_mono(&samples, rate);
+        if !is_likely_speech(&pcm16) {
+            backoff = Duration::ZERO;
+            continue;
+        }
+        let wav = encode_wav_from_pcm16(&pcm16);
 
         match provider {
             SttProvider::Groq => {
@@ -263,7 +268,7 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
                         "input": [
                             {
                                 "type": "text",
-                                "text": "Transcribe only the spoken words in the original language. Return plain text without comments. If there is only music or silence, return an empty string."
+                                "text": "Transcribe ONLY natural spoken conversation (people talking). Ignore singing, song lyrics, music, and sound effects. If there is no spoken conversation, return an empty string."
                             },
                             {
                                 "type": "audio",
@@ -334,7 +339,7 @@ pub fn build_groq_multipart(boundary: &str, model: &str, wav: &[u8]) -> Vec<u8> 
     let mut out = Vec::with_capacity(wav.len() + 512);
     let fields = [
         ("model", model),
-        ("response_format", "json"),
+        ("response_format", "verbose_json"),
         ("temperature", "0"),
     ];
     for (name, value) in fields {
@@ -357,10 +362,66 @@ pub fn build_groq_multipart(boundary: &str, model: &str, wav: &[u8]) -> Vec<u8> 
 }
 
 pub fn parse_groq_text(json: &Value) -> String {
+    if let Some(segments) = json.get("segments").and_then(Value::as_array) {
+        if !segments.is_empty() {
+            let mut parts = Vec::new();
+            for seg in segments {
+                let no_speech = seg
+                    .get("no_speech_prob")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let avg_logprob = seg
+                    .get("avg_logprob")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let compression = seg
+                    .get("compression_ratio")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0);
+                if no_speech >= 0.48 || avg_logprob <= -0.85 || compression >= 2.3 {
+                    continue;
+                }
+                if let Some(t) = seg.get("text").and_then(Value::as_str) {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed);
+                    }
+                }
+            }
+            if parts.is_empty() {
+                return String::new();
+            }
+            return filter_whisper_hallucination(&parts.join(" "));
+        }
+    }
     json.get("text")
         .and_then(Value::as_str)
         .map(filter_whisper_hallucination)
         .unwrap_or_default()
+}
+
+pub fn is_lyric_duplicate(stt: &str, lyric_prev: &str, lyric_cur: &str, lyric_next: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|w| w.chars().count() >= 3)
+            .collect()
+    };
+    let stt_words = words(stt);
+    if stt_words.is_empty() {
+        return false;
+    }
+    let mut lyric_words = words(lyric_prev);
+    lyric_words.extend(words(lyric_cur));
+    lyric_words.extend(words(lyric_next));
+    if lyric_words.is_empty() {
+        return false;
+    }
+    let matched = stt_words
+        .iter()
+        .filter(|w| lyric_words.iter().any(|lw| lw == *w))
+        .count();
+    matched * 2 >= stt_words.len()
 }
 
 pub fn filter_whisper_hallucination(s: &str) -> String {
@@ -434,13 +495,84 @@ fn normalize_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub fn encode_wav_16khz_mono(samples: &[f32], src_rate: u32) -> Vec<u8> {
+pub fn resample_16khz_mono(samples: &[f32], src_rate: u32) -> Vec<f32> {
     let src_rate = src_rate.max(8_000) as f64;
     let dst_rate = TARGET_RATE as f64;
     let out_len = ((samples.len() as f64) * dst_rate / src_rate).floor() as usize;
     let out_len = out_len.max(1);
-    let data_bytes = (out_len * 2) as u32;
+    let step = src_rate / dst_rate;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * step;
+        let idx = pos.floor() as usize;
+        let frac = (pos - idx as f64) as f32;
+        let s0 = samples.get(idx).copied().unwrap_or(0.0);
+        let s1 = samples.get(idx + 1).copied().unwrap_or(s0);
+        out.push((s0 + (s1 - s0) * frac).clamp(-1.0, 1.0));
+    }
+    out
+}
 
+pub fn is_likely_speech(samples_16khz: &[f32]) -> bool {
+    if samples_16khz.len() < 8_000 {
+        return false;
+    }
+    let total_energy: f32 = samples_16khz.iter().map(|s| s * s).sum();
+    let overall_rms = (total_energy / samples_16khz.len() as f32).sqrt();
+    if overall_rms < MIN_RMS || total_energy <= 1e-8 {
+        return false;
+    }
+
+    // 1st-order vocal bandpass (~260 Hz HPF + ~3400 Hz LPF at 16 kHz)
+    let alpha_hp = 0.903f32;
+    let alpha_lp = 0.572f32;
+    let mut prev_x = 0.0f32;
+    let mut prev_hp = 0.0f32;
+    let mut prev_lp = 0.0f32;
+    let mut voice_energy = 0.0f32;
+    let mut voice_buf = Vec::with_capacity(samples_16khz.len());
+
+    for &x in samples_16khz {
+        let hp = alpha_hp * (prev_hp + x - prev_x);
+        prev_x = x;
+        prev_hp = hp;
+        let lp = prev_lp + alpha_lp * (hp - prev_lp);
+        prev_lp = lp;
+        voice_energy += lp * lp;
+        voice_buf.push(lp);
+    }
+
+    let voice_ratio = voice_energy / total_energy;
+    if voice_ratio < 0.42 {
+        return false;
+    }
+
+    // 25 ms frame envelope modulation check: speech has syllabic pauses & high dynamic range.
+    const FRAME: usize = 400;
+    let mut frame_rms = Vec::with_capacity(voice_buf.len() / FRAME);
+    for chunk in voice_buf.chunks_exact(FRAME) {
+        let e: f32 = chunk.iter().map(|s| s * s).sum();
+        frame_rms.push((e / FRAME as f32).sqrt());
+    }
+    if frame_rms.len() < 8 {
+        return false;
+    }
+
+    let n = frame_rms.len() as f32;
+    let mean = frame_rms.iter().sum::<f32>() / n;
+    if mean < 0.003 {
+        return false;
+    }
+    let var = frame_rms.iter().map(|r| (r - mean) * (r - mean)).sum::<f32>() / n;
+    let modulation_cv = var.sqrt() / mean;
+    let active_frac = frame_rms.iter().filter(|&&r| r >= 0.006).count() as f32 / n;
+    let quiet_frac = frame_rms.iter().filter(|&&r| r < mean * 0.45).count() as f32 / n;
+
+    active_frac >= 0.12 && modulation_cv >= 0.30 && quiet_frac >= 0.06
+}
+
+fn encode_wav_from_pcm16(pcm16: &[f32]) -> Vec<u8> {
+    let data_bytes = (pcm16.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
@@ -456,18 +588,16 @@ pub fn encode_wav_16khz_mono(samples: &[f32], src_rate: u32) -> Vec<u8> {
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
 
-    let step = src_rate / dst_rate;
-    for i in 0..out_len {
-        let pos = i as f64 * step;
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-        let s0 = samples.get(idx).copied().unwrap_or(0.0);
-        let s1 = samples.get(idx + 1).copied().unwrap_or(s0);
-        let val = (s0 + (s1 - s0) * frac).clamp(-1.0, 1.0);
-        let pcm = (val * 32_767.0).round() as i16;
+    for &val in pcm16 {
+        let pcm = (val.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
         wav.extend_from_slice(&pcm.to_le_bytes());
     }
     wav
+}
+
+pub fn encode_wav_16khz_mono(samples: &[f32], src_rate: u32) -> Vec<u8> {
+    let pcm16 = resample_16khz_mono(samples, src_rate);
+    encode_wav_from_pcm16(&pcm16)
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -538,7 +668,7 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("--BND123\r\n"));
         assert!(text.contains("name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n"));
-        assert!(text.contains("name=\"response_format\"\r\n\r\njson\r\n"));
+        assert!(text.contains("name=\"response_format\"\r\n\r\nverbose_json\r\n"));
         assert!(text.contains("name=\"temperature\"\r\n\r\n0\r\n"));
         assert!(text.contains("name=\"file\"; filename=\"chunk.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFdemoWAVE\r\n"));
         assert!(text.ends_with("--BND123--\r\n"));
@@ -554,5 +684,60 @@ mod tests {
         assert_eq!(parse_groq_text(&json!({ "text": "Субтитры сделал DimaTorzok" })), "");
         assert_eq!(parse_groq_text(&json!({ "text": "♪ ♫" })), "");
         assert_eq!(parse_groq_text(&json!({ "text": "музыка" })), "");
+    }
+
+    #[test]
+    fn speech_vad_rejects_bass_and_flat_music_accepts_modulated_voice() {
+        let n = 32_000; // 2 seconds at 16 kHz
+        let tau = std::f32::consts::TAU;
+
+        // Low bass drone (80 Hz) -> rejected
+        let bass: Vec<f32> = (0..n).map(|i| 0.35 * (tau * 80.0 * i as f32 / 16_000.0).sin()).collect();
+        assert!(!is_likely_speech(&bass));
+
+        // Continuous flat mid-band tone -> rejected (no syllabic pauses)
+        let flat_tone: Vec<f32> = (0..n).map(|i| 0.25 * (tau * 900.0 * i as f32 / 16_000.0).sin()).collect();
+        assert!(!is_likely_speech(&flat_tone));
+
+        // Amplitude-modulated vocal band (700 Hz + 1400 Hz with speech-like pauses) -> accepted
+        let voice: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let cycle = (t * 2.5) % 1.0;
+                let env = if cycle < 0.55 { 1.0 } else { 0.02 };
+                env * 0.25 * ((tau * 700.0 * t).sin() + 0.6 * (tau * 1400.0 * t).sin())
+            })
+            .collect();
+        assert!(is_likely_speech(&voice));
+    }
+
+    #[test]
+    fn parses_groq_verbose_json_filters_low_confidence_and_music_segments() {
+        let val = json!({
+            "text": "dropped music hallucination",
+            "segments": [
+                { "text": "la la la", "no_speech_prob": 0.72, "avg_logprob": -0.3, "compression_ratio": 1.2 },
+                { "text": "weird", "no_speech_prob": 0.10, "avg_logprob": -1.2, "compression_ratio": 1.1 },
+                { "text": "repeat", "no_speech_prob": 0.05, "avg_logprob": -0.2, "compression_ratio": 2.9 },
+                { "text": " Привет, как дела?", "no_speech_prob": 0.04, "avg_logprob": -0.18, "compression_ratio": 1.1 }
+            ]
+        });
+        assert_eq!(parse_groq_text(&val), "Привет, как дела?");
+    }
+
+    #[test]
+    fn lyric_duplicate_suppresses_sung_lines_keeps_dialogue() {
+        assert!(is_lyric_duplicate(
+            "Снег падает на кровь",
+            "",
+            "Снег падает на кровь белые иголочки",
+            ""
+        ));
+        assert!(!is_lyric_duplicate(
+            "Слушай проверь микрофон",
+            "Белые иголочки",
+            "Снег падает на кровь",
+            "Кровь падает на снег"
+        ));
     }
 }
