@@ -158,6 +158,7 @@ struct AppState {
     analyzer: SpectrumAnalyzer,
     music_ai: MusicAi,
     last_mir_track_key: String,
+    last_mir_pos_ms: u64,
     fx: FxState,
     joker: JokerState,
     samples: [f32; FFT_SIZE],
@@ -212,6 +213,7 @@ impl AppState {
             analyzer: SpectrumAnalyzer::new(),
             music_ai: MusicAi::new(),
             last_mir_track_key: String::new(),
+            last_mir_pos_ms: 0,
             fx: FxState::new(),
             joker: JokerState::new(),
             samples: [0.0; FFT_SIZE],
@@ -461,6 +463,7 @@ pub fn set_joker_mode(enabled: bool) {
         if !enabled {
             s.music_ai.reset_track();
             s.last_mir_track_key.clear();
+            s.last_mir_pos_ms = 0;
         }
         s.save();
     });
@@ -1094,10 +1097,15 @@ fn tick_frame(hwnd: HWND) -> f32 {
             } else {
                 format!("{}||{}", state.media_info.artist, state.media_info.title)
             };
+            let pos_ms = state.media_info.estimated_position_ms();
             if !track_key.is_empty() && track_key != state.last_mir_track_key {
                 state.last_mir_track_key = track_key;
+                state.last_mir_pos_ms = 0;
                 state.music_ai.reset_track();
+            } else if state.last_mir_pos_ms > 0 && pos_ms.abs_diff(state.last_mir_pos_ms) > 4500 {
+                state.music_ai.reset_latches();
             }
+            state.last_mir_pos_ms = pos_ms;
             let (mir_chunk, mir_sr) = state.audio.drain_mir_audio();
             if !mir_chunk.is_empty() {
                 state.music_ai.push_samples(&mir_chunk, mir_sr);
