@@ -2,7 +2,7 @@ use crate::audio::AudioCapture;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::icon::create_tray_icon;
 use crate::media::{MediaInfo, MediaMonitor};
-use crate::render::render_frame_pixels;
+use crate::render::{render_frame_pixels, FrameView};
 use crate::theme::{rgb, Palette, PaletteKind, VizMode};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -343,18 +343,16 @@ unsafe fn render_frame(hwnd: HWND, hdc_screen: HDC) {
     {
         let pixel_count = (w as usize) * (h as usize);
         let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
-        render_frame_pixels(
-            pixels,
-            w as usize,
-            h as usize,
-            &bands,
-            &peaks,
+        let view = FrameView {
+            bands: &bands,
+            peaks: &peaks,
             bass,
             mode,
-            pal_kind,
+            palette: pal_kind,
             phase,
             dpi,
-        );
+        };
+        render_frame_pixels(pixels, w as usize, h as usize, &view);
 
         let pal = pal_kind.colors();
         SetBkMode(mem_dc, TRANSPARENT as i32);

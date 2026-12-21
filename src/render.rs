@@ -2,6 +2,16 @@ use crate::dsp::NUM_BANDS;
 use crate::theme::{Palette, PaletteKind, VizMode};
 use std::f32::consts::PI;
 
+pub struct FrameView<'a> {
+    pub bands: &'a [f32; NUM_BANDS],
+    pub peaks: &'a [f32; NUM_BANDS],
+    pub bass: f32,
+    pub mode: VizMode,
+    pub palette: PaletteKind,
+    pub phase: f32,
+    pub dpi: i32,
+}
+
 #[inline]
 fn pack_px(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
@@ -52,7 +62,6 @@ fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u
     buf[idx] = pack_px(nr, ng, nb);
 }
 
-/// Signed distance to a rounded rectangle centered at `(cx, cy)` with half-size `(hw, hh)` and corner `r`.
 #[inline]
 fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hw - r);
@@ -85,14 +94,7 @@ fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
         + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 }
 
-fn draw_ambient_glow(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    pal: Palette,
-    bass: f32,
-    phase: f32,
-) {
+fn draw_ambient_glow(buf: &mut [u32], w: usize, h: usize, pal: Palette, bass: f32, phase: f32) {
     let bg_px = pack_px(pal.bg.0, pal.bg.1, pal.bg.2);
     buf.fill(bg_px);
 
@@ -124,16 +126,7 @@ fn draw_ambient_glow(
     }
 }
 
-fn draw_bars(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    bands: &[f32; NUM_BANDS],
-    peaks: &[f32; NUM_BANDS],
-    pal_kind: PaletteKind,
-    phase: f32,
-    scale_f: f32,
-) {
+fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
     let pad_x = 22.0 * scale_f;
     let pad_top = 38.0 * scale_f;
     let pad_bottom = 30.0 * scale_f;
@@ -152,7 +145,7 @@ fn draw_bars(
     for b in 0..NUM_BANDS {
         let t = b as f32 / (NUM_BANDS - 1) as f32;
         let cx = pad_x + (b as f32 + 0.5) * slot_w;
-        let bar_h = (bands[b] * area_h).max(4.0 * scale_f);
+        let bar_h = (view.bands[b] * area_h).max(4.0 * scale_f);
         let hh = bar_h * 0.5;
         let cy = base_y - hh;
         let y_top = base_y - bar_h;
@@ -162,11 +155,10 @@ fn draw_bars(
         let y0 = (y_top - 1.5).floor() as i32;
         let y1 = (base_y + 1.5).ceil() as i32;
 
-        // Main anti-aliased rounded bar with vertical gradient
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             let v = ((base_y - fy) / area_h).clamp(0.0, 1.0);
-            let col = pal_kind.sample_color(t, v, phase);
+            let col = view.palette.sample_color(t, v, view.phase);
             for px in x0..=x1 {
                 let d = sd_round_rect(px as f32 + 0.5, fy, cx, cy, hw, hh, radius);
                 if d < 1.0 {
@@ -176,11 +168,10 @@ fn draw_bars(
             }
         }
 
-        // Soft mirror reflection beneath baseline
         let refl_h = (bar_h * 0.28).min(refl_max);
         let ry0 = base_y.ceil() as i32;
         let ry1 = (base_y + refl_h).ceil() as i32;
-        let refl_col = pal_kind.sample_color(t, 0.25, phase);
+        let refl_col = view.palette.sample_color(t, 0.25, view.phase);
         for py in ry0..=ry1 {
             let dy = py as f32 + 0.5 - base_y;
             if dy < 0.0 || dy > refl_h {
@@ -196,11 +187,10 @@ fn draw_bars(
             }
         }
 
-        // Glowing floating peak cap
-        let peak_y = (base_y - peaks[b] * area_h - cap_h - 3.0 * scale_f).max(pad_top - cap_h);
-        if peaks[b] > 0.06 && peak_y + cap_h < y_top + 0.5 {
+        let peak_y = (base_y - view.peaks[b] * area_h - cap_h - 3.0 * scale_f).max(pad_top - cap_h);
+        if view.peaks[b] > 0.06 && peak_y + cap_h < y_top + 0.5 {
             let pc_y = peak_y + cap_h * 0.5;
-            let peak_col = pal_kind.sample_color(t, 0.95, phase);
+            let peak_col = view.palette.sample_color(t, 0.95, view.phase);
             let py0 = (peak_y - 3.0).floor() as i32;
             let py1 = (peak_y + cap_h + 3.0).ceil() as i32;
             for py in py0..=py1 {
@@ -225,22 +215,13 @@ fn draw_bars(
     }
 }
 
-fn draw_mirror(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    bands: &[f32; NUM_BANDS],
-    pal_kind: PaletteKind,
-    phase: f32,
-    scale_f: f32,
-) {
+fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
     let pad_x = 22.0 * scale_f;
     let pad_y = 36.0 * scale_f;
     let center_y = h as f32 * 0.52;
     let half_h = (h as f32 * 0.5 - pad_y).max(18.0);
     let area_w = (w as f32 - pad_x * 2.0).max(20.0);
 
-    // Symmetrically map bands from center outward
     let mut sym = [0.0f32; NUM_BANDS];
     for (i, slot) in sym.iter_mut().enumerate() {
         let src = if i < NUM_BANDS / 2 {
@@ -248,7 +229,7 @@ fn draw_mirror(
         } else {
             i - NUM_BANDS / 2
         };
-        *slot = bands[src.min(NUM_BANDS - 1)];
+        *slot = view.bands[src.min(NUM_BANDS - 1)];
     }
 
     let x_start = pad_x.floor() as usize;
@@ -270,17 +251,16 @@ fn draw_mirror(
         for y in y_top..=y_bot {
             let dy = (y as f32 + 0.5 - center_y).abs();
             let v = (dy / half_h).clamp(0.0, 1.0);
-            let col = pal_kind.sample_color(t, 0.25 + v * 0.75, phase);
+            let col = view.palette.sample_color(t, 0.25 + v * 0.75, view.phase);
 
             if dy <= span {
                 let inner_alpha = 0.28 + (dy / span).powf(1.5) * 0.42;
                 blend_px(buf, w, h, x as i32, y, col, inner_alpha);
             }
 
-            // Glowing smooth outer ribbon edge
             let edge_dist = (dy - span).abs();
             if edge_dist < 1.8 {
-                let bright = pal_kind.sample_color(t, 0.96, phase);
+                let bright = view.palette.sample_color(t, 0.96, view.phase);
                 blend_px(buf, w, h, x as i32, y, bright, (1.0 - edge_dist / 1.8) * 0.92);
             } else if edge_dist < 5.0 {
                 add_px(buf, w, h, x as i32, y, col, (1.0 - edge_dist / 5.0) * 0.22);
@@ -288,32 +268,21 @@ fn draw_mirror(
         }
     }
 
-    // Subtle center axis line
     let cy_i = center_y.round() as i32;
-    let axis_col = pal_kind.colors().border;
+    let axis_col = view.palette.colors().border;
     for x in x_start..x_end {
         blend_px(buf, w, h, x as i32, cy_i, axis_col, 0.45);
     }
 }
 
-fn draw_radial(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    bands: &[f32; NUM_BANDS],
-    bass: f32,
-    pal_kind: PaletteKind,
-    phase: f32,
-    scale_f: f32,
-) {
+fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.53;
     let min_dim = (w.min(h)) as f32;
-    let base_r = min_dim * 0.23 + bass * 10.0 * scale_f;
+    let base_r = min_dim * 0.23 + view.bass * 10.0 * scale_f;
     let max_len = min_dim * 0.22;
-    let pal = pal_kind.colors();
+    let pal = view.palette.colors();
 
-    // Soft pulsing core ring halo
     let outer_halo = base_r + 14.0 * scale_f;
     let hx0 = (cx - outer_halo).floor().max(0.0) as i32;
     let hx1 = (cx + outer_halo).ceil().min(w as f32 - 1.0) as i32;
@@ -328,17 +297,16 @@ fn draw_radial(
             if ring_d < 1.6 {
                 blend_px(buf, w, h, x, y, pal.accent, (1.0 - ring_d / 1.6) * 0.65);
             } else if ring_d < 10.0 * scale_f {
-                let a = (1.0 - ring_d / (10.0 * scale_f)).powf(2.0) * (0.14 + bass * 0.16);
+                let a = (1.0 - ring_d / (10.0 * scale_f)).powf(2.0) * (0.14 + view.bass * 0.16);
                 add_px(buf, w, h, x, y, pal.glow, a);
             }
         }
     }
 
-    // Anti-aliased gradient rays
     let half_thick = (1.8 * scale_f).max(1.2);
-    for (b, &amp) in bands.iter().enumerate() {
+    for (b, &amp) in view.bands.iter().enumerate() {
         let t = b as f32 / (NUM_BANDS - 1) as f32;
-        let angle = t * 2.0 * PI - PI * 0.5 + phase * 0.08;
+        let angle = t * 2.0 * PI - PI * 0.5 + view.phase * 0.08;
         let dir_x = angle.cos();
         let dir_y = angle.sin();
         let r0 = base_r + 3.0 * scale_f;
@@ -359,10 +327,10 @@ fn draw_radial(
                 let (dist, seg_t) = sd_segment(x as f32 + 0.5, y as f32 + 0.5, ax, ay, bx, by);
                 if dist < half_thick + 1.0 {
                     let cov = (half_thick + 0.6 - dist).clamp(0.0, 1.0);
-                    let col = pal_kind.sample_color(t, 0.2 + seg_t * 0.8, phase);
+                    let col = view.palette.sample_color(t, 0.2 + seg_t * 0.8, view.phase);
                     blend_px(buf, w, h, x, y, col, cov);
                 } else if dist < half_thick + 3.0 {
-                    let col = pal_kind.sample_color(t, 0.65, phase);
+                    let col = view.palette.sample_color(t, 0.65, view.phase);
                     add_px(buf, w, h, x, y, col, (1.0 - (dist - half_thick) / 3.0) * 0.16);
                 }
             }
@@ -370,30 +338,19 @@ fn draw_radial(
     }
 }
 
-pub fn render_frame_pixels(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    bands: &[f32; NUM_BANDS],
-    peaks: &[f32; NUM_BANDS],
-    bass: f32,
-    mode: VizMode,
-    pal_kind: PaletteKind,
-    phase: f32,
-    dpi: i32,
-) {
+pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
     if w == 0 || h == 0 || buf.len() < w * h {
         return;
     }
-    let scale_f = (dpi.max(72) as f32) / 96.0;
-    let pal = pal_kind.colors();
+    let scale_f = (view.dpi.max(72) as f32) / 96.0;
+    let pal = view.palette.colors();
 
-    draw_ambient_glow(buf, w, h, pal, bass, phase);
+    draw_ambient_glow(buf, w, h, pal, view.bass, view.phase);
 
-    match mode {
-        VizMode::Bars => draw_bars(buf, w, h, bands, peaks, pal_kind, phase, scale_f),
-        VizMode::Mirror => draw_mirror(buf, w, h, bands, pal_kind, phase, scale_f),
-        VizMode::Radial => draw_radial(buf, w, h, bands, bass, pal_kind, phase, scale_f),
+    match view.mode {
+        VizMode::Bars => draw_bars(buf, w, h, view, scale_f),
+        VizMode::Mirror => draw_mirror(buf, w, h, view, scale_f),
+        VizMode::Radial => draw_radial(buf, w, h, view, scale_f),
     }
 }
 
@@ -424,7 +381,16 @@ mod tests {
 
         for mode in modes {
             for pal in pals {
-                render_frame_pixels(&mut buf, w, h, &bands, &peaks, 0.5, mode, pal, 1.2, 96);
+                let view = FrameView {
+                    bands: &bands,
+                    peaks: &peaks,
+                    bass: 0.5,
+                    mode,
+                    palette: pal,
+                    phase: 1.2,
+                    dpi: 96,
+                };
+                render_frame_pixels(&mut buf, w, h, &view);
                 let bg = pal.colors().bg;
                 let bg_px = pack_px(bg.0, bg.1, bg.2);
                 assert!(buf.iter().any(|&px| px != bg_px));
