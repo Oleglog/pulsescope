@@ -136,7 +136,7 @@ impl KWeightFilter {
         let sr = sample_rate.max(8_000) as f64;
         // Stage 1: high-shelf pre-filter (+4 dB @ 1681.974 Hz, Q = 0.707175)
         let db = 3.999_843_9_f64;
-        let f0_1 = 1681.974_5_f64;
+        let f0_1 = 1_681.974_5_f64;
         let q1 = 0.707_175_2_f64;
         let k1 = (std::f64::consts::PI * f0_1 / sr).tan();
         let vh = 10.0_f64.powf(db / 20.0);
@@ -580,6 +580,7 @@ pub struct MusicAi {
 }
 
 impl MusicAi {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::with_config(MusicAiConfig::default())
     }
@@ -716,11 +717,6 @@ impl MusicAi {
             pending_melody_onset: 0.0,
             pending_melody_delta: 0.0,
         }
-    }
-
-    #[cfg(test)]
-    pub fn set_config(&mut self, config: MusicAiConfig) {
-        self.config = config;
     }
 
     pub fn reset_track(&mut self) {
@@ -1419,9 +1415,9 @@ impl MusicAi {
             if self.bar_beat == 0 {
                 let mut best_slot = 0u8;
                 let mut best_sc = self.downbeat_scores[0];
-                for i in 1..4 {
-                    if self.downbeat_scores[i] > best_sc {
-                        best_sc = self.downbeat_scores[i];
+                for (i, &score) in self.downbeat_scores.iter().enumerate().skip(1) {
+                    if score > best_sc {
+                        best_sc = score;
                         best_slot = i as u8;
                     }
                 }

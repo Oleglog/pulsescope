@@ -911,23 +911,23 @@ impl JokerState {
 }
 
 #[inline]
-fn sample_bilinear_rgb(rgb: &[u8], i00: usize, i10: usize, i01: usize, i11: usize, w00: f32, w10: f32, w01: f32, w11: f32) -> (f32, f32, f32) {
-    let r00 = i00 * 3;
-    let r10 = i10 * 3;
-    let r01 = i01 * 3;
-    let r11 = i11 * 3;
-    let rr = rgb[r00] as f32 * w00
-        + rgb[r10] as f32 * w10
-        + rgb[r01] as f32 * w01
-        + rgb[r11] as f32 * w11;
-    let rg = rgb[r00 + 1] as f32 * w00
-        + rgb[r10 + 1] as f32 * w10
-        + rgb[r01 + 1] as f32 * w01
-        + rgb[r11 + 1] as f32 * w11;
-    let rb = rgb[r00 + 2] as f32 * w00
-        + rgb[r10 + 2] as f32 * w10
-        + rgb[r01 + 2] as f32 * w01
-        + rgb[r11 + 2] as f32 * w11;
+fn sample_bilinear_rgb(rgb: &[u8], idx: [usize; 4], w: [f32; 4]) -> (f32, f32, f32) {
+    let r00 = idx[0] * 3;
+    let r10 = idx[1] * 3;
+    let r01 = idx[2] * 3;
+    let r11 = idx[3] * 3;
+    let rr = rgb[r00] as f32 * w[0]
+        + rgb[r10] as f32 * w[1]
+        + rgb[r01] as f32 * w[2]
+        + rgb[r11] as f32 * w[3];
+    let rg = rgb[r00 + 1] as f32 * w[0]
+        + rgb[r10 + 1] as f32 * w[1]
+        + rgb[r01 + 1] as f32 * w[2]
+        + rgb[r11 + 1] as f32 * w[3];
+    let rb = rgb[r00 + 2] as f32 * w[0]
+        + rgb[r10 + 2] as f32 * w[1]
+        + rgb[r01 + 2] as f32 * w[2]
+        + rgb[r11 + 2] as f32 * w[3];
     (rr, rg, rb)
 }
 
@@ -1030,18 +1030,20 @@ fn draw_sprite_deformed(
                 continue;
             }
 
+            let idx = [i00, i10, i01, i11];
+            let weights = [w00, w10, w01, w11];
             let (rr, rg, rb) = if crossfade {
-                let ca = sample_bilinear_rgb(rgb_a, i00, i10, i01, i11, w00, w10, w01, w11);
-                let cb = sample_bilinear_rgb(rgb_b, i00, i10, i01, i11, w00, w10, w01, w11);
+                let ca = sample_bilinear_rgb(rgb_a, idx, weights);
+                let cb = sample_bilinear_rgb(rgb_b, idx, weights);
                 (
                     ca.0 * mix_a + cb.0 * mix_b,
                     ca.1 * mix_a + cb.1 * mix_b,
                     ca.2 * mix_a + cb.2 * mix_b,
                 )
             } else if mix_b <= 0.01 {
-                sample_bilinear_rgb(rgb_a, i00, i10, i01, i11, w00, w10, w01, w11)
+                sample_bilinear_rgb(rgb_a, idx, weights)
             } else {
-                sample_bilinear_rgb(rgb_b, i00, i10, i01, i11, w00, w10, w01, w11)
+                sample_bilinear_rgb(rgb_b, idx, weights)
             };
 
             let raw = (
