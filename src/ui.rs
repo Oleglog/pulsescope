@@ -532,7 +532,10 @@ fn tick_frame(hwnd: HWND) -> (f32, bool) {
             state.settings.show_lyrics,
         );
         state.lyric_line = if state.settings.show_lyrics {
-            state.lyrics.current_line(state.media_info.estimated_position_ms())
+            state.lyrics.current_line(
+                state.media_info.estimated_position_ms(),
+                state.media_info.duration_ms,
+            )
         } else {
             String::new()
         };

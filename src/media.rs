@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -28,9 +29,84 @@ pub struct MediaInfo {
     pub timeline_ts_ms: u64,
 }
 
+const FILETIME_EPOCH_OFFSET_100NS: i64 = 116_444_736_000_000_000;
+
 fn monotonic_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn now_filetime_100ns() -> i64 {
+    let since_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    let unix_100ns = since_unix
+        .as_secs()
+        .saturating_mul(10_000_000)
+        .saturating_add((since_unix.subsec_nanos() / 100) as u64);
+    FILETIME_EPOCH_OFFSET_100NS.saturating_add(unix_100ns.min(i64::MAX as u64) as i64)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimelineAnchor {
+    track_key: String,
+    raw_pos_ms: u64,
+    last_updated_100ns: i64,
+    is_playing: bool,
+    anchor_pos_ms: u64,
+    anchor_mono_ms: u64,
+}
+
+fn resolve_timeline(
+    prev: Option<&TimelineAnchor>,
+    track_key: &str,
+    raw_pos_ms: u64,
+    last_updated_100ns: i64,
+    is_playing: bool,
+    now_mono_ms: u64,
+    now_ft_100ns: i64,
+) -> (u64, u64, TimelineAnchor) {
+    let stale_lut = prev.is_some_and(|p| {
+        p.track_key == track_key
+            && raw_pos_ms != p.raw_pos_ms
+            && last_updated_100ns == p.last_updated_100ns
+    });
+    let lut_valid = !stale_lut
+        && last_updated_100ns > FILETIME_EPOCH_OFFSET_100NS
+        && now_ft_100ns >= last_updated_100ns
+        && (((now_ft_100ns - last_updated_100ns) / 10_000) as u64) < 86_400_000;
+
+    let (anchor_pos_ms, anchor_mono_ms) = if lut_valid {
+        let age_ms = ((now_ft_100ns - last_updated_100ns) / 10_000) as u64;
+        let pos = if is_playing {
+            raw_pos_ms.saturating_add(age_ms)
+        } else {
+            raw_pos_ms
+        };
+        (pos, now_mono_ms)
+    } else if let Some(p) = prev.filter(|p| p.track_key == track_key && raw_pos_ms == p.raw_pos_ms)
+    {
+        if is_playing == p.is_playing {
+            (p.anchor_pos_ms, p.anchor_mono_ms)
+        } else if !is_playing && p.is_playing {
+            let elapsed = now_mono_ms.saturating_sub(p.anchor_mono_ms);
+            (p.anchor_pos_ms.saturating_add(elapsed), now_mono_ms)
+        } else {
+            (p.anchor_pos_ms, now_mono_ms)
+        }
+    } else {
+        (raw_pos_ms, now_mono_ms)
+    };
+
+    let next_anchor = TimelineAnchor {
+        track_key: track_key.to_string(),
+        raw_pos_ms,
+        last_updated_100ns,
+        is_playing,
+        anchor_pos_ms,
+        anchor_mono_ms,
+    };
+    (anchor_pos_ms, anchor_mono_ms, next_anchor)
 }
 
 impl Default for MediaInfo {
@@ -307,6 +383,7 @@ impl MediaMonitor {
 fn read_session(
     session: &GlobalSystemMediaTransportControlsSession,
     visible_ranks: &[String],
+    anchors: &mut HashMap<String, TimelineAnchor>,
 ) -> MediaInfo {
     let aumid = session
         .SourceAppUserModelId()
@@ -339,7 +416,7 @@ fn read_session(
         })
         .unwrap_or_default();
 
-    let (position_ms, duration_ms, timeline_ts_ms) = session
+    let (raw_pos_ms, duration_ms, last_updated_100ns) = session
         .GetTimelineProperties()
         .ok()
         .map(|tl| {
@@ -351,9 +428,26 @@ fn read_session(
                 .EndTime()
                 .map(|t| (t.Duration.max(0) as u64) / 10_000)
                 .unwrap_or(0);
-            (pos, dur, monotonic_ms())
+            let updated = tl
+                .LastUpdatedTime()
+                .map(|dt| dt.UniversalTime)
+                .unwrap_or(0);
+            (pos, dur, updated)
         })
         .unwrap_or((0, 0, 0));
+
+    let anchor_key = app_name.to_lowercase();
+    let track_key = format!("{}||{}", artist.trim().to_lowercase(), title.trim().to_lowercase());
+    let (position_ms, timeline_ts_ms, next_anchor) = resolve_timeline(
+        anchors.get(&anchor_key),
+        &track_key,
+        raw_pos_ms,
+        last_updated_100ns,
+        is_playing,
+        monotonic_ms(),
+        now_filetime_100ns(),
+    );
+    anchors.insert(anchor_key, next_anchor);
 
     MediaInfo {
         app_name,
@@ -368,7 +462,7 @@ fn read_session(
     }
 }
 
-fn poll_once() -> Option<RawPoll> {
+fn poll_once(anchors: &mut HashMap<String, TimelineAnchor>) -> Option<RawPoll> {
     let visible_ranks = collect_visible_app_ranks();
 
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
@@ -385,7 +479,7 @@ fn poll_once() -> Option<RawPoll> {
     let mut sessions = Vec::new();
     if let Ok(list) = manager.GetSessions() {
         for session in list {
-            let info = read_session(&session, &visible_ranks);
+            let info = read_session(&session, &visible_ranks, anchors);
             if !info.app_name.is_empty() || !info.title.is_empty() {
                 sessions.push(info);
             }
@@ -394,7 +488,7 @@ fn poll_once() -> Option<RawPoll> {
 
     if sessions.is_empty() {
         if let Ok(session) = manager.GetCurrentSession() {
-            let info = read_session(&session, &visible_ranks);
+            let info = read_session(&session, &visible_ranks, anchors);
             if !info.app_name.is_empty() || !info.title.is_empty() {
                 sessions.push(info);
             }
@@ -412,8 +506,9 @@ fn poll_loop(shared: Arc<Mutex<RawPoll>>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
+    let mut anchors: HashMap<String, TimelineAnchor> = HashMap::new();
     loop {
-        let next = poll_once().unwrap_or_default();
+        let next = poll_once(&mut anchors).unwrap_or_default();
         if let Ok(mut guard) = shared.lock() {
             *guard = next;
         }
@@ -480,5 +575,56 @@ mod tests {
             select_best_session(&sessions, Some("Spotify"), Some("Thorium")),
             hidden_playing
         );
+    }
+
+    #[test]
+    fn resolve_timeline_advances_with_valid_last_updated_time() {
+        let base_ft = FILETIME_EPOCH_OFFSET_100NS + 1_700_000_000_000_000;
+        let now_ft = base_ft + 12_500 * 10_000; // 12.5s elapsed since LastUpdatedTime
+
+        let (pos, ts, _) = resolve_timeline(None, "a||t", 10_000, base_ft, true, 5_000, now_ft);
+        assert_eq!(pos, 22_500);
+        assert_eq!(ts, 5_000);
+
+        let (paused_pos, paused_ts, _) =
+            resolve_timeline(None, "a||t", 10_000, base_ft, false, 5_000, now_ft);
+        assert_eq!(paused_pos, 10_000);
+        assert_eq!(paused_ts, 5_000);
+    }
+
+    #[test]
+    fn resolve_timeline_keeps_anchor_when_raw_position_unchanged() {
+        let (pos0, ts0, a0) = resolve_timeline(None, "a||t", 0, 0, true, 1_000, 0);
+        assert_eq!((pos0, ts0), (0, 1_000));
+
+        // Subsequent 400ms polls with unchanged raw position and invalid LastUpdatedTime
+        let (pos1, ts1, a1) = resolve_timeline(Some(&a0), "a||t", 0, 0, true, 1_400, 0);
+        assert_eq!((pos1, ts1), (0, 1_000));
+
+        let (pos2, ts2, _) = resolve_timeline(Some(&a1), "a||t", 0, 0, true, 1_800, 0);
+        assert_eq!((pos2, ts2), (0, 1_000));
+
+        // Pausing freezes the accumulated elapsed time
+        let (p_pos, p_ts, p_anchor) = resolve_timeline(Some(&a1), "a||t", 0, 0, false, 2_200, 0);
+        assert_eq!((p_pos, p_ts), (1_200, 2_200));
+
+        // Resuming restarts the monotonic clock from the frozen position
+        let (r_pos, r_ts, _) = resolve_timeline(Some(&p_anchor), "a||t", 0, 0, true, 3_000, 0);
+        assert_eq!((r_pos, r_ts), (1_200, 3_000));
+    }
+
+    #[test]
+    fn resolve_timeline_resets_on_seek_and_track_change() {
+        let (_, _, a0) = resolve_timeline(None, "a||t1", 5_000, 0, true, 1_000, 0);
+
+        // Seek on the same track
+        let (seek_pos, seek_ts, a1) =
+            resolve_timeline(Some(&a0), "a||t1", 45_000, 0, true, 2_000, 0);
+        assert_eq!((seek_pos, seek_ts), (45_000, 2_000));
+
+        // Track change resets anchor even if raw_pos_ms matches previous track
+        let (next_pos, next_ts, _) =
+            resolve_timeline(Some(&a1), "a||t2", 45_000, 0, true, 3_000, 0);
+        assert_eq!((next_pos, next_ts), (45_000, 3_000));
     }
 }

@@ -10,6 +10,7 @@ struct LrcLibResponse {
     synced_lyrics: Option<String>,
     #[serde(rename = "plainLyrics")]
     plain_lyrics: Option<String>,
+    duration: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -17,7 +18,10 @@ enum TrackLyrics {
     #[default]
     Empty,
     Synced(Vec<(u64, String)>),
-    Plain(String),
+    Plain {
+        lines: Vec<String>,
+        fallback_duration_ms: u64,
+    },
 }
 
 struct SharedState {
@@ -80,7 +84,7 @@ impl LyricsMonitor {
         }
     }
 
-    pub fn current_line(&self, pos_ms: u64) -> String {
+    pub fn current_line(&self, pos_ms: u64, duration_ms: u64) -> String {
         let Ok(guard) = self.state.lock() else {
             return String::new();
         };
@@ -90,7 +94,17 @@ impl LyricsMonitor {
         match &guard.active_lyrics {
             TrackLyrics::Empty => String::new(),
             TrackLyrics::Synced(lines) => active_lrc_line(lines, pos_ms),
-            TrackLyrics::Plain(line) => line.clone(),
+            TrackLyrics::Plain {
+                lines,
+                fallback_duration_ms,
+            } => {
+                let effective_dur = if duration_ms >= 10_000 {
+                    duration_ms
+                } else {
+                    *fallback_duration_ms
+                };
+                active_plain_line(lines, pos_ms, effective_dur)
+            }
         }
     }
 }
@@ -161,8 +175,22 @@ fn response_to_lyrics(resp: &LrcLibResponse) -> TrackLyrics {
         }
     }
     if let Some(plain) = resp.plain_lyrics.as_deref() {
-        if let Some(first) = plain.lines().map(str::trim).find(|l| !l.is_empty()) {
-            return TrackLyrics::Plain(first.to_string());
+        let lines: Vec<String> = plain
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !(l.starts_with('[') && l.ends_with(']')))
+            .map(str::to_string)
+            .collect();
+        if !lines.is_empty() {
+            let fallback_duration_ms = resp
+                .duration
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| (d * 1000.0).round() as u64)
+                .unwrap_or(0);
+            return TrackLyrics::Plain {
+                lines,
+                fallback_duration_ms,
+            };
         }
     }
     TrackLyrics::Empty
@@ -171,8 +199,10 @@ fn response_to_lyrics(resp: &LrcLibResponse) -> TrackLyrics {
 fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
-        .user_agent("PulseScope/0.7.0 (https://github.com/Oleglog/pulsescope)")
+        .user_agent("PulseScope/0.7.1 (https://github.com/Oleglog/pulsescope)")
         .build();
+
+    let mut fallback_plain: Option<TrackLyrics> = None;
 
     if !artist.is_empty() {
         let mut url = format!(
@@ -186,8 +216,10 @@ fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
         if let Ok(resp) = agent.get(&url).call() {
             if let Ok(parsed) = resp.into_json::<LrcLibResponse>() {
                 let lyr = response_to_lyrics(&parsed);
-                if !matches!(lyr, TrackLyrics::Empty) {
-                    return lyr;
+                match lyr {
+                    TrackLyrics::Synced(_) => return lyr,
+                    TrackLyrics::Plain { .. } => fallback_plain = Some(lyr),
+                    TrackLyrics::Empty => {}
                 }
             }
         }
@@ -207,6 +239,9 @@ fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
                     return lyr;
                 }
             }
+            if let Some(plain) = fallback_plain {
+                return plain;
+            }
             for item in &items {
                 let lyr = response_to_lyrics(item);
                 if !matches!(lyr, TrackLyrics::Empty) {
@@ -215,7 +250,7 @@ fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
             }
         }
     }
-    TrackLyrics::Empty
+    fallback_plain.unwrap_or(TrackLyrics::Empty)
 }
 
 pub fn parse_lrc(raw: &str) -> Vec<(u64, String)> {
@@ -264,6 +299,32 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     Some(mins * 60_000 + whole_s * 1_000 + frac_ms)
 }
 
+pub fn active_plain_line(lines: &[String], pos_ms: u64, duration_ms: u64) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    if lines.len() == 1 {
+        return lines[0].clone();
+    }
+    let total_ms = if duration_ms > 0 {
+        duration_ms
+    } else {
+        (lines.len() as u64).saturating_mul(3_500).max(10_000)
+    };
+    let start_ms = total_ms / 20; // 5%
+    let end_ms = total_ms.saturating_mul(19) / 20; // 95%
+    let span_ms = end_ms.saturating_sub(start_ms).max(1);
+    let idx = if pos_ms <= start_ms {
+        0
+    } else if pos_ms >= end_ms {
+        lines.len() - 1
+    } else {
+        let rel = (pos_ms - start_ms) as f64 / span_ms as f64;
+        ((rel * lines.len() as f64).floor() as usize).min(lines.len() - 1)
+    };
+    lines[idx].clone()
+}
+
 pub fn active_lrc_line(lines: &[(u64, String)], pos_ms: u64) -> String {
     if lines.is_empty() {
         return String::new();
@@ -299,5 +360,30 @@ mod tests {
         assert_eq!(active_lrc_line(&lines, 5_400), "First line");
         assert_eq!(active_lrc_line(&lines, 15_000), "Repeated chorus");
         assert_eq!(active_lrc_line(&lines, 31_000), "Repeated chorus");
+    }
+
+    #[test]
+    fn parses_plain_lyrics_and_advances_proportionally() {
+        let resp = LrcLibResponse {
+            synced_lyrics: None,
+            plain_lyrics: Some("[Куплет 1]\nLine 1\n\n[Припев]\nLine 2\nLine 3\nLine 4\n".into()),
+            duration: Some(100.0),
+        };
+        let TrackLyrics::Plain {
+            lines,
+            fallback_duration_ms,
+        } = response_to_lyrics(&resp)
+        else {
+            panic!("expected plain lyrics");
+        };
+        assert_eq!(lines, vec!["Line 1", "Line 2", "Line 3", "Line 4"]);
+        assert_eq!(fallback_duration_ms, 100_000);
+
+        assert_eq!(active_plain_line(&lines, 0, fallback_duration_ms), "Line 1");
+        assert_eq!(active_plain_line(&lines, 5_000, fallback_duration_ms), "Line 1");
+        assert_eq!(active_plain_line(&lines, 30_000, fallback_duration_ms), "Line 2");
+        assert_eq!(active_plain_line(&lines, 55_000, fallback_duration_ms), "Line 3");
+        assert_eq!(active_plain_line(&lines, 80_000, fallback_duration_ms), "Line 4");
+        assert_eq!(active_plain_line(&lines, 99_000, fallback_duration_ms), "Line 4");
     }
 }
