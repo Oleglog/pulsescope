@@ -585,7 +585,7 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
 }
 
 #[inline]
-fn blend_premul_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, col: (u8, u8, u8), alpha: f32) {
+pub(crate) fn blend_premul_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, col: (u8, u8, u8), alpha: f32) {
     if x < 0 || y < 0 || alpha <= 0.004 {
         return;
     }

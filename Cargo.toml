@@ -19,6 +19,8 @@ windows = { version = "0.54", features = [
     "Media_Control",
     "Storage",
     "Storage_Streams",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
 ] }
 windows-sys = { version = "0.59", features = [

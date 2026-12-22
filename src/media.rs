@@ -223,6 +223,12 @@ pub fn friendly_app_name(aumid: &str) -> String {
         ("applemusic", "Apple Music"),
         ("vk", "VK Музыка"),
         ("zvuk", "Звук"),
+        ("tidal", "Tidal"),
+        ("deezer", "Deezer"),
+        ("qobuz", "Qobuz"),
+        ("soundcloud", "SoundCloud"),
+        ("winamp", "Winamp"),
+        ("dopamine", "Dopamine"),
     ];
 
     for &(needle, label) in mappings {
@@ -327,6 +333,30 @@ fn collect_window_app_info() -> WindowScan {
     scan
 }
 
+pub fn is_music_player(app_name: &str) -> bool {
+    matches!(
+        app_name.trim().to_lowercase().as_str(),
+        "spotify"
+            | "яндекс музыка"
+            | "liner"
+            | "apple music"
+            | "itunes"
+            | "foobar2000"
+            | "aimp"
+            | "musicbee"
+            | "vk музыка"
+            | "звук"
+            | "tidal"
+            | "deezer"
+            | "qobuz"
+            | "soundcloud"
+            | "winamp"
+            | "dopamine"
+            | "media player"
+            | "windows media player"
+    )
+}
+
 pub fn select_best_session(
     sessions: &[MediaInfo],
     preferred_app: Option<&str>,
@@ -347,7 +377,38 @@ pub fn select_best_session(
         }
     }
 
-    // 1. Actively playing AND visible window on screen (topmost Z-order wins!)
+    // 1. Actively playing dedicated music players ALWAYS beat browsers/video apps
+    if let Some(best) = sessions
+        .iter()
+        .filter(|s| s.is_playing && is_music_player(&s.app_name) && s.is_visible && !s.title.trim().is_empty())
+        .min_by_key(|s| s.z_rank)
+    {
+        return best.clone();
+    }
+    if let Some(cur) = current_app {
+        if let Some(best) = sessions.iter().find(|s| {
+            s.is_playing
+                && is_music_player(&s.app_name)
+                && !s.title.trim().is_empty()
+                && s.app_name.eq_ignore_ascii_case(cur)
+        }) {
+            return best.clone();
+        }
+    }
+    if let Some(best) = sessions
+        .iter()
+        .find(|s| s.is_playing && is_music_player(&s.app_name) && !s.title.trim().is_empty())
+    {
+        return best.clone();
+    }
+    if let Some(best) = sessions
+        .iter()
+        .find(|s| s.is_playing && is_music_player(&s.app_name))
+    {
+        return best.clone();
+    }
+
+    // 2. Fallback to any other actively playing source (browsers, Telegram, VLC, etc.)
     if let Some(best) = sessions
         .iter()
         .filter(|s| s.is_playing && s.is_visible && !s.title.trim().is_empty())
@@ -355,8 +416,6 @@ pub fn select_best_session(
     {
         return best.clone();
     }
-
-    // 2. Actively playing (even if minimized / background)
     if let Some(cur) = current_app {
         if let Some(best) = sessions
             .iter()
@@ -375,7 +434,14 @@ pub fn select_best_session(
         return best.clone();
     }
 
-    // 3. Visible paused window with a track title (frontmost wins)
+    // 3. Nothing is playing: prefer paused music player with a track, then visible paused app
+    if let Some(best) = sessions
+        .iter()
+        .filter(|s| is_music_player(&s.app_name) && !s.title.trim().is_empty())
+        .min_by_key(|s| (!s.is_visible, s.z_rank))
+    {
+        return best.clone();
+    }
     if let Some(best) = sessions
         .iter()
         .filter(|s| s.is_visible && !s.title.trim().is_empty())
@@ -910,16 +976,32 @@ mod tests {
             visible_playing.clone(),
         ];
 
-        // Visible + Playing beats both minimized playing and foreground paused
+        // Minimized playing music player ALWAYS beats visible playing browser
         assert_eq!(
-            select_best_session(&sessions, None, Some("Spotify")),
+            select_best_session(&sessions, None, Some("Thorium")),
+            hidden_playing
+        );
+
+        // When music player is paused, actively playing browser takes over
+        let mut paused_spotify = hidden_playing.clone();
+        paused_spotify.is_playing = false;
+        let fallback_sessions = vec![paused_spotify.clone(), visible_paused.clone(), visible_playing.clone()];
+        assert_eq!(
+            select_best_session(&fallback_sessions, None, Some("Spotify")),
             visible_playing
         );
 
-        // Explicit user override still wins
+        // When both are paused, music player beats browser
+        let both_paused = vec![paused_spotify.clone(), visible_paused];
         assert_eq!(
-            select_best_session(&sessions, Some("Spotify"), Some("Thorium")),
-            hidden_playing
+            select_best_session(&both_paused, None, Some("Chrome")),
+            paused_spotify
+        );
+
+        // Explicit user override still wins even when paused
+        assert_eq!(
+            select_best_session(&fallback_sessions, Some("Spotify"), Some("Thorium")),
+            paused_spotify
         );
     }
 

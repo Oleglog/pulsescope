@@ -18,6 +18,7 @@ mod track_intel;
 mod ui;
 mod updater;
 mod vad;
+mod volume;
 
 use std::ptr;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
