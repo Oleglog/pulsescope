@@ -9,12 +9,12 @@ use crate::media::{MediaCommand, MediaInfo, MediaMonitor, RepeatMode};
 use crate::music_ai::{MusicAi, MusicMood};
 use crate::render::{
     apply_rounded_alpha_premul_with_text_rows, blend_px, composite_karaoke_mask,
-    composite_text_mask, draw_bottom_scrim, draw_edge_aura_controls, draw_volume_hud_pill,
-    edge_aura_form_rect, edge_aura_gear_rect, edge_aura_media_rects, edge_aura_mode_rect,
-    edge_aura_top_row_y, edge_aura_volume_rects, gear_button_rect, media_next_rect,
-    media_play_rect, media_prev_rect, media_repeat_rect, mini_button_rect,
-    render_frame_pixels_with_crossfade, sd_round_rect, show_edge_aura_mode, show_edge_aura_time,
-    show_edge_aura_volume, show_inline_volume, volume_widget_rects, FrameView, FxState,
+    composite_text_mask, draw_bottom_scrim, draw_edge_aura_controls, draw_vertical_volume_popup,
+    draw_volume_hud_pill, edge_aura_form_rect, edge_aura_gear_rect, edge_aura_media_rects,
+    edge_aura_mode_rect, edge_aura_top_row_y, edge_aura_volume_rect, gear_button_rect,
+    media_next_rect, media_play_rect, media_prev_rect, media_repeat_rect, media_volume_rect,
+    mini_button_rect, render_frame_pixels_with_crossfade, sd_round_rect, show_edge_aura_mode,
+    show_edge_aura_time, vol_frac_from_y, vol_popup_size, vol_popup_track_y, FrameView, FxState,
     HoverButton, VizAiFx,
 };
 use crate::scene_pack::SceneReactivity;
@@ -94,6 +94,7 @@ const ID_MODE_RADIAL: usize = 2003;
 const ID_MODE_PARTICLES: usize = 2004;
 const ID_MODE_FERRO: usize = 2005;
 const ID_MODE_AUTO: usize = 2006;
+const VOL_POPUP_CLASS: &str = "PulseScopeVolumePopup";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResizeEdge {
@@ -113,7 +114,7 @@ enum DragAction {
     None,
     GrabJoker,
     GrabDancer,
-    Volume { is_edge: bool },
+    VolumePopup,
     Move { grab_x: i32, grab_y: i32, start_x: i32, start_y: i32 },
     Resize {
         edge: ResizeEdge,
@@ -197,6 +198,12 @@ struct AppState {
     volume_level: f32,
     volume_muted: bool,
     volume_hud_timer: f32,
+    vol_popup_anim: f32,
+    vol_popup_grace: f32,
+    vol_popup_visible: bool,
+    vol_popup_pos: (i32, i32, i32, i32),
+    vol_popup_surface: Option<DibSurface>,
+    vol_popup_scratch: Option<DibSurface>,
     track_memory: TrackMemoryStore,
     track_memory_dirty: bool,
     last_mem_record: Instant,
@@ -310,6 +317,12 @@ impl AppState {
             volume_level,
             volume_muted,
             volume_hud_timer: 0.0,
+            vol_popup_anim: 0.0,
+            vol_popup_grace: 0.0,
+            vol_popup_visible: false,
+            vol_popup_pos: (0, 0, 0, 0),
+            vol_popup_surface: None,
+            vol_popup_scratch: None,
             track_memory,
             track_memory_dirty: false,
             last_mem_record: now,
@@ -389,6 +402,7 @@ impl AppState {
 thread_local! {
     static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
     static MAIN_HWND: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+    static VOL_POPUP_HWND: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
     static DPI_CELL: Cell<i32> = const { Cell::new(96) };
 }
 
@@ -963,8 +977,254 @@ fn rect_hit(rc: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
     x >= rc.0 && x <= rc.2 && y >= rc.1 && y <= rc.3
 }
 
-fn volume_frac_from_x(x: i32, bar_r: (i32, i32, i32, i32)) -> f32 {
-    ((x - bar_r.0) as f32 / (bar_r.2 - bar_r.0).max(1) as f32).clamp(0.0, 1.0)
+#[allow(clippy::too_many_arguments)]
+fn compute_vol_popup_pos_and_bridge(
+    hwnd: HWND,
+    is_edge: bool,
+    win_pos: (i32, i32, i32, i32),
+    show_mc: bool,
+    hover_anim: f32,
+    dpi: i32,
+) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    let (wx, wy, ww, wh) = win_pos;
+    let btn = if is_edge {
+        edge_aura_volume_rect(ww, wh, dpi, show_mc)
+    } else {
+        media_volume_rect(ww, wh, dpi, hover_anim.clamp(0.0, 1.0))
+    };
+    let bs = (wx + btn.0, wy + btn.1, wx + btn.2, wy + btn.3);
+    let (pw, ph) = vol_popup_size(dpi);
+    let gap = scale(4, dpi);
+    let mut work = RECT {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+        bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+    };
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+            work = mi.rcWork;
+        }
+    }
+    let px = ((bs.0 + bs.2 - pw) / 2)
+        .clamp(work.left + 4, (work.right - pw - 4).max(work.left + 4));
+    let py_above = bs.1 - gap - ph;
+    let py = if py_above >= work.top + 4 {
+        py_above
+    } else {
+        (bs.3 + gap).clamp(work.top + 4, (work.bottom - ph - 4).max(work.top + 4))
+    };
+    let bridge = if py < bs.1 {
+        (px, py + ph - 2, px + pw, bs.1 + 2)
+    } else {
+        (px, bs.3 - 2, px + pw, py + 2)
+    };
+    ((px, py, pw, ph), bridge)
+}
+
+unsafe fn present_vol_popup(popup_hwnd: HWND) {
+    if popup_hwnd.is_null() {
+        return;
+    }
+    let screen_dc = GetDC(ptr::null_mut());
+    if screen_dc.is_null() {
+        return;
+    }
+    let dpi = DPI_CELL.with(Cell::get);
+    with_state(|state| {
+        let (px, py, pw, ph) = state.vol_popup_pos;
+        if pw <= 0 || ph <= 0 || state.vol_popup_anim <= 0.02 {
+            return;
+        }
+        let needs_surf = state
+            .vol_popup_surface
+            .as_ref()
+            .map(|s| s.w != pw || s.h != ph)
+            .unwrap_or(true);
+        if needs_surf {
+            if let Some(old) = state.vol_popup_surface.take() {
+                old.destroy();
+            }
+            state.vol_popup_surface = DibSurface::new(screen_dc, pw, ph);
+        }
+        let sh = scale(26, dpi).max(18);
+        let needs_scr = state
+            .vol_popup_scratch
+            .as_ref()
+            .map(|s| s.w != pw || s.h != sh)
+            .unwrap_or(true);
+        if needs_scr {
+            if let Some(old) = state.vol_popup_scratch.take() {
+                old.destroy();
+            }
+            state.vol_popup_scratch = DibSurface::new(screen_dc, pw, sh);
+        }
+        let (Some(surf), Some(scratch)) = (state.vol_popup_surface.as_ref(), state.vol_popup_scratch.as_ref()) else {
+            return;
+        };
+        let eff_custom = if state.settings.palette == PaletteKind::Cover {
+            state.cover_colors_smooth()
+        } else {
+            CustomColors::default()
+        };
+        let pal = state.settings.palette.colors_with_custom(eff_custom);
+        let pixels = std::slice::from_raw_parts_mut(surf.bits, (pw as usize) * (ph as usize));
+        let a = state.vol_popup_anim.clamp(0.0, 1.0);
+        let (top_cy, bot_cy) = draw_vertical_volume_popup(
+            pixels,
+            (pw as usize, ph as usize),
+            dpi,
+            state.volume_level,
+            state.volume_muted,
+            state.drag == DragAction::VolumePopup,
+            a,
+            pal,
+        );
+
+        let pct = (state.volume_level.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let top_txt = format!("{pct}%");
+        let top_col = if state.volume_muted {
+            (245, 140, 140)
+        } else {
+            (246, 246, 250)
+        };
+        for (txt, cy, col, alpha_mul) in [
+            (top_txt.as_str(), top_cy, top_col, 0.96f32),
+            ("0", bot_cy, (150, 154, 166), 0.78f32),
+        ] {
+            let (ml, mw_t) = rasterize_centered_mask(scratch, state.font_mono, txt, 0, pw);
+            let mw = scratch.w as usize;
+            let mh = scratch.h as usize;
+            let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+            let dst_y0 = cy - scratch.h / 2;
+            for my in 0..mh {
+                let dy = dst_y0 + my as i32;
+                if dy < 0 || dy >= ph {
+                    continue;
+                }
+                let mrow = my * mw;
+                for mx in (ml - 1).max(0) as usize..(ml + mw_t + 2).max(0).min(mw as i32) as usize {
+                    let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+                    if cov > 0.01 {
+                        blend_premul_px(pixels, pw as usize, ph as usize, mx as i32, dy, col, cov * a * alpha_mul);
+                    }
+                }
+            }
+        }
+        let pt_dst = POINT { x: px, y: py };
+        let size = SIZE { cx: pw, cy: ph };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            popup_hwnd,
+            screen_dc,
+            &pt_dst,
+            &size,
+            surf.dc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+    });
+    ReleaseDC(ptr::null_mut(), screen_dc);
+}
+
+unsafe extern "system" fn vol_popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
+            1
+        }
+        WM_LBUTTONDOWN => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(hwnd, &mut pt);
+            let dpi = DPI_CELL.with(Cell::get);
+            let (_, ph) = vol_popup_size(dpi);
+            let (top, bot) = vol_popup_track_y(ph, dpi);
+            let frac = vol_frac_from_y(pt.y, top, bot);
+            with_state(|s| {
+                let (lvl, m) = s.volume.set_level(frac);
+                s.volume_level = lvl;
+                s.volume_muted = m;
+                s.vol_popup_grace = 0.25;
+                s.drag = DragAction::VolumePopup;
+            });
+            SetCapture(hwnd);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let dragging = with_state(|s| s.drag == DragAction::VolumePopup).unwrap_or(false);
+            if dragging {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let dpi = DPI_CELL.with(Cell::get);
+                let (_, ph) = vol_popup_size(dpi);
+                let (top, bot) = vol_popup_track_y(ph, dpi);
+                let frac = vol_frac_from_y(pt.y, top, bot);
+                with_state(|s| {
+                    let (lvl, m) = s.volume.set_level(frac);
+                    s.volume_level = lvl;
+                    s.volume_muted = m;
+                    s.vol_popup_grace = 0.25;
+                });
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let was = with_state(|s| {
+                if s.drag == DragAction::VolumePopup {
+                    s.drag = DragAction::None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if was {
+                ReleaseCapture();
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_state(|s| {
+                if s.drag == DragAction::VolumePopup {
+                    s.drag = DragAction::None;
+                }
+            });
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let z_delta = ((wparam >> 16) as u16) as i16;
+            let delta = (z_delta as f32 / WHEEL_DELTA as f32) * 0.04;
+            if delta.abs() > 1e-4 {
+                with_state(|s| {
+                    let (lvl, m) = s.volume.adjust(delta);
+                    s.volume_level = lvl;
+                    s.volume_muted = m;
+                    s.vol_popup_grace = 0.25;
+                });
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1058,29 +1318,27 @@ fn cursor_hover_state(
     if is_edge {
         if hover_anim > 0.25 {
             let scale_f = dpi.max(72) as f32 / 96.0;
-            if show_media_controls && win_w >= 260 {
-                let (pr, pl, nx, rp) = edge_aura_media_rects(win_w, win_h, dpi);
-                if rect_hit(rp, pt.x, pt.y) {
-                    return (true, HoverButton::MediaRepeat);
-                }
-                if rect_hit(nx, pt.x, pt.y) {
-                    return (true, HoverButton::MediaNext);
-                }
-                if rect_hit(pl, pt.x, pt.y) {
-                    return (true, HoverButton::MediaPlay);
-                }
-                if rect_hit(pr, pt.x, pt.y) {
-                    return (true, HoverButton::MediaPrev);
-                }
-            }
-            if show_edge_aura_volume(win_w, dpi) {
-                let (vm, vb) = edge_aura_volume_rects(win_w, win_h, dpi);
-                if rect_hit(vm, pt.x, pt.y) {
+            if show_media_controls && win_w >= 280 {
+                let m = edge_aura_media_rects(win_w, win_h, dpi);
+                if rect_hit(m.volume, pt.x, pt.y) {
                     return (true, HoverButton::VolumeMute);
                 }
-                if rect_hit(vb, pt.x, pt.y) {
-                    return (true, HoverButton::VolumeSlider);
+                if rect_hit(m.repeat, pt.x, pt.y) {
+                    return (true, HoverButton::MediaRepeat);
                 }
+                if rect_hit(m.next, pt.x, pt.y) {
+                    return (true, HoverButton::MediaNext);
+                }
+                if rect_hit(m.play, pt.x, pt.y) {
+                    return (true, HoverButton::MediaPlay);
+                }
+                if rect_hit(m.prev, pt.x, pt.y) {
+                    return (true, HoverButton::MediaPrev);
+                }
+            } else if win_w >= 260
+                && rect_hit(edge_aura_volume_rect(win_w, win_h, dpi, show_media_controls), pt.x, pt.y)
+            {
+                return (true, HoverButton::VolumeMute);
             }
             if show_edge_aura_mode(win_w, dpi)
                 && rect_hit(edge_aura_mode_rect(win_w, win_h, dpi), pt.x, pt.y)
@@ -1106,28 +1364,23 @@ fn cursor_hover_state(
     if rect_hit(mini_button_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
         return (true, HoverButton::Mini);
     }
-    let has_mc = show_media_controls && win_w >= scale(250, dpi);
-    if has_mc {
-        if rect_hit(media_repeat_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
-            return (true, HoverButton::MediaRepeat);
-        }
-        if rect_hit(media_next_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
-            return (true, HoverButton::MediaNext);
-        }
-        if rect_hit(media_play_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
-            return (true, HoverButton::MediaPlay);
-        }
-        if rect_hit(media_prev_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
-            return (true, HoverButton::MediaPrev);
-        }
-    }
-    if show_inline_volume(win_w, dpi) {
-        let (vm, vb) = volume_widget_rects(win_w, dpi, hover_anim, has_mc);
-        if rect_hit(vm, pt.x, pt.y) {
+    if win_w >= scale(250, dpi) {
+        if rect_hit(media_volume_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
             return (true, HoverButton::VolumeMute);
         }
-        if rect_hit(vb, pt.x, pt.y) {
-            return (true, HoverButton::VolumeSlider);
+        if show_media_controls {
+            if rect_hit(media_repeat_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+                return (true, HoverButton::MediaRepeat);
+            }
+            if rect_hit(media_next_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+                return (true, HoverButton::MediaNext);
+            }
+            if rect_hit(media_play_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+                return (true, HoverButton::MediaPlay);
+            }
+            if rect_hit(media_prev_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+                return (true, HoverButton::MediaPrev);
+            }
         }
     }
     (true, HoverButton::None)
@@ -1279,7 +1532,6 @@ unsafe fn present_widget(hwnd: HWND) {
             mini_mode: state.settings.mini_mode,
             volume_level: state.volume_level,
             volume_muted: state.volume_muted,
-            volume_dragging: matches!(state.drag, DragAction::Volume { .. }),
             atmosphere_fx: state.settings.atmosphere_fx,
             show_progress_bar,
             timeline_hover: state.timeline_hover,
@@ -1324,9 +1576,9 @@ unsafe fn present_widget(hwnd: HWND) {
                             let mh = scratch.h as usize;
                             let text_y = row_cy - scratch.h / 2;
                             if has_controls {
-                                let (prev_r, _, _, _) = edge_aura_media_rects(w, h, dpi);
+                                let m = edge_aura_media_rects(w, h, dpi);
                                 let pad_x = scale(24, dpi);
-                                let left_max_w = (prev_r.0 - pad_x - scale(18, dpi)).max(40);
+                                let left_max_w = (m.prev.0 - pad_x - scale(18, dpi)).max(40);
                                 let (tl, tw) = rasterize_aligned_mask(
                                     scratch,
                                     state.font_stt,
@@ -1354,13 +1606,13 @@ unsafe fn present_widget(hwnd: HWND) {
                                 );
 
                                 if dur > 0 && show_edge_aura_time(w, dpi) {
-                                    let (vol_m, _) = edge_aura_volume_rects(w, h, dpi);
+                                    let mr = edge_aura_mode_rect(w, h, dpi);
                                     let time_label = format!(
                                         "{} / {}",
                                         format_mm_ss(state.media_info.estimated_position_ms()),
                                         format_mm_ss(dur)
                                     );
-                                    let rx1 = vol_m.0 - scale(10, dpi);
+                                    let rx1 = mr.0 - scale(10, dpi);
                                     let right_max_w = scale(104, dpi);
                                     let rx0 = (rx1 - right_max_w).max(0);
                                     let (rl, rw) = rasterize_aligned_mask(
@@ -1400,10 +1652,8 @@ unsafe fn present_widget(hwnd: HWND) {
                                     media_text
                                 };
                                 let pad_x = scale(24, dpi);
-                                let left_lim = if show_edge_aura_volume(w, dpi) {
-                                    edge_aura_volume_rects(w, h, dpi).0 .0 - scale(16, dpi)
-                                } else if w >= scale(300, dpi) {
-                                    edge_aura_form_rect(w, h, dpi).0 - scale(16, dpi)
+                                let left_lim = if w >= 260 {
+                                    edge_aura_volume_rect(w, h, dpi, false).0 - scale(16, dpi)
                                 } else {
                                     w - pad_x
                                 };
@@ -1562,23 +1812,23 @@ unsafe fn present_widget(hwnd: HWND) {
                     }
                 }
             }
-            if state.volume_hud_timer > 0.02 {
+            if state.volume_hud_timer > 0.02 && state.vol_popup_anim <= 0.15 {
                 if let Some(scratch) = state.text_scratch.as_ref() {
                     let hud_a = (state.volume_hud_timer / 0.45).clamp(0.0, 1.0);
                     let hud_center = if state.edge_aura_h >= scale(36, dpi) as f32
                         && state.hover_anim > 0.25
-                        && show_edge_aura_volume(w, dpi)
+                        && show_edge_aura_mode(w, dpi)
                     {
-                        let (_, _, _, rep_r) = edge_aura_media_rects(w, h, dpi);
-                        let (vol_m, _) = edge_aura_volume_rects(w, h, dpi);
+                        let m = edge_aura_media_rects(w, h, dpi);
+                        let mr = edge_aura_mode_rect(w, h, dpi);
                         let right_x = if show_edge_aura_time(w, dpi) && state.media_info.duration_ms > 0 {
-                            vol_m.0 - scale(110, dpi)
+                            mr.0 - scale(114, dpi)
                         } else {
-                            vol_m.0
+                            mr.0
                         };
                         let (row_t, row_b) = edge_aura_top_row_y(h, dpi);
                         (
-                            (rep_r.2 + right_x) as f32 * 0.5,
+                            (m.volume.2 + right_x) as f32 * 0.5,
                             (row_t + row_b) as f32 * 0.5,
                         )
                     } else {
@@ -2100,12 +2350,10 @@ unsafe fn present_widget(hwnd: HWND) {
 
             let left_anchor = if is_collapsed_island {
                 w - scale(92, dpi)
-            } else if show_inline_volume(w, dpi) {
-                let has_mc = state.settings.show_media_controls && w >= scale(250, dpi);
-                let (vm, _) = volume_widget_rects(w, dpi, state.hover_anim, has_mc);
-                vm.0
             } else if state.settings.show_media_controls && w >= scale(250, dpi) {
                 media_prev_rect(w, dpi, state.hover_anim).0
+            } else if w >= scale(250, dpi) {
+                media_volume_rect(w, dpi, state.hover_anim).0
             } else {
                 mini_button_rect(w, dpi, state.hover_anim).0
             };
@@ -2148,7 +2396,7 @@ unsafe fn present_widget(hwnd: HWND) {
         }
 
         // Transient floating Volume HUD pill (works in Card, Mini, collapsed & expanded Island)
-        if state.volume_hud_timer > 0.02 {
+        if state.volume_hud_timer > 0.02 && state.vol_popup_anim <= 0.15 {
             if let Some(scratch) = state.text_scratch.as_ref() {
                 let hud_a = (state.volume_hud_timer / 0.45).clamp(0.0, 1.0);
                 let hud_cy = if is_collapsed_island || h < scale(130, dpi) {
@@ -2280,7 +2528,51 @@ fn tick_frame(hwnd: HWND) -> f32 {
         state.volume_muted = vm;
         state.volume_hud_timer = (state.volume_hud_timer - dt).max(0.0);
 
-        let target_anim = if hovered { 1.0 } else { 0.0 };
+        let is_edge_now = state.settings.window_form == WindowForm::EdgeAura;
+        let is_coll_now =
+            state.settings.window_form == WindowForm::DynamicIsland && state.island_expand < 0.35;
+        let can_vol_popup = (is_edge_now
+            && state.win_w >= 260
+            && state.edge_aura_h >= scale(36, dpi) as f32)
+            || (!is_edge_now && !is_coll_now && state.win_w >= scale(250, dpi));
+        let (popup_rc, bridge_rc) = compute_vol_popup_pos_and_bridge(
+            hwnd,
+            is_edge_now,
+            (state.win_x, state.win_y, state.win_w, state.win_h),
+            state.settings.show_media_controls,
+            state.hover_anim,
+            dpi,
+        );
+        state.vol_popup_pos = popup_rc;
+        let mut spt = POINT { x: 0, y: 0 };
+        let has_spt = unsafe { GetCursorPos(&mut spt) != 0 };
+        let popup_screen = (
+            popup_rc.0,
+            popup_rc.1,
+            popup_rc.0 + popup_rc.2,
+            popup_rc.1 + popup_rc.3,
+        );
+        let on_vol_btn = can_vol_popup && state.hover_anim > 0.25 && hover_btn == HoverButton::VolumeMute;
+        let on_vol_popup = can_vol_popup
+            && state.vol_popup_visible
+            && has_spt
+            && (rect_hit(popup_screen, spt.x, spt.y) || rect_hit(bridge_rc, spt.x, spt.y));
+        let vol_dragging = state.drag == DragAction::VolumePopup;
+        if on_vol_btn || on_vol_popup || vol_dragging {
+            state.vol_popup_grace = 0.22;
+            // Keep EdgeAura / DynamicIsland expanded while interacting with the vertical popup
+            state.hovered = true;
+        } else {
+            state.vol_popup_grace = (state.vol_popup_grace - dt).max(0.0);
+        }
+        let target_vp = if can_vol_popup && state.vol_popup_grace > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        state.vol_popup_anim += (target_vp - state.vol_popup_anim) * (1.0 - (-18.0 * dt).exp());
+
+        let target_anim = if state.hovered { 1.0 } else { 0.0 };
         let k = 1.0 - (-16.0 * dt).exp();
         state.hover_anim += (target_anim - state.hover_anim) * k;
 
@@ -2291,9 +2583,6 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
 
         // Smooth minimal progress/seek bar hover & cursor tracking (Card, Island, EdgeAura)
-        let is_edge_now = state.settings.window_form == WindowForm::EdgeAura;
-        let is_coll_now =
-            state.settings.window_form == WindowForm::DynamicIsland && state.island_expand < 0.35;
         let mut tl_hov_target = 0.0f32;
         let mut tl_hx: Option<i32> = None;
         let mut on_edge_seek = false;
@@ -2711,6 +3000,26 @@ fn tick_frame(hwnd: HWND) -> f32 {
     if should_draw {
         unsafe { present_widget(hwnd) };
     }
+    let popup_hwnd = VOL_POPUP_HWND.with(Cell::get);
+    if !popup_hwnd.is_null() {
+        let sync = with_state(|s| {
+            let show = s.visible && !s.fs_hidden && s.vol_popup_anim > 0.02;
+            let changed = show != s.vol_popup_visible;
+            s.vol_popup_visible = show;
+            (show, changed)
+        })
+        .unwrap_or((false, false));
+        unsafe {
+            if sync.0 {
+                present_vol_popup(popup_hwnd);
+                if sync.1 {
+                    ShowWindow(popup_hwnd, SW_SHOWNOACTIVATE);
+                }
+            } else if sync.1 {
+                ShowWindow(popup_hwnd, SW_HIDE);
+            }
+        }
+    }
     dt
 }
 
@@ -2829,15 +3138,15 @@ unsafe extern "system" fn wnd_proc(
                 let scale_f = dpi.max(72) as f32 / 96.0;
                 let on_edge_btn = form == WindowForm::EdgeAura
                     && anim > 0.25
-                    && ((show_mc && w >= 260 && {
-                        let (pr, pl, nx, rp) = edge_aura_media_rects(w, h, dpi);
-                        rect_hit(pr, pt.x, pt.y)
-                            || rect_hit(pl, pt.x, pt.y)
-                            || rect_hit(nx, pt.x, pt.y)
-                            || rect_hit(rp, pt.x, pt.y)
-                    }) || (show_edge_aura_volume(w, dpi) && {
-                        let (vm, vb) = edge_aura_volume_rects(w, h, dpi);
-                        rect_hit(vm, pt.x, pt.y) || rect_hit(vb, pt.x, pt.y)
+                    && ((show_mc && w >= 280 && {
+                        let m = edge_aura_media_rects(w, h, dpi);
+                        rect_hit(m.prev, pt.x, pt.y)
+                            || rect_hit(m.play, pt.x, pt.y)
+                            || rect_hit(m.next, pt.x, pt.y)
+                            || rect_hit(m.repeat, pt.x, pt.y)
+                            || rect_hit(m.volume, pt.x, pt.y)
+                    }) || (!show_mc && w >= 260 && {
+                        rect_hit(edge_aura_volume_rect(w, h, dpi, false), pt.x, pt.y)
                     }) || (show_edge_aura_mode(w, dpi)
                         && rect_hit(edge_aura_mode_rect(w, h, dpi), pt.x, pt.y))
                         || (w >= scale(300, dpi)
@@ -2850,15 +3159,13 @@ unsafe extern "system" fn wnd_proc(
                         && anim > 0.25
                         && (rect_hit(gear_button_rect(w, dpi, anim), pt.x, pt.y)
                             || rect_hit(mini_button_rect(w, dpi, anim), pt.x, pt.y)
+                            || (w >= scale(250, dpi)
+                                && rect_hit(media_volume_rect(w, dpi, anim), pt.x, pt.y))
                             || (has_mc
                                 && (rect_hit(media_repeat_rect(w, dpi, anim), pt.x, pt.y)
                                     || rect_hit(media_next_rect(w, dpi, anim), pt.x, pt.y)
                                     || rect_hit(media_play_rect(w, dpi, anim), pt.x, pt.y)
-                                    || rect_hit(media_prev_rect(w, dpi, anim), pt.x, pt.y)))
-                            || (show_inline_volume(w, dpi) && {
-                                let (vm, vb) = volume_widget_rects(w, dpi, anim, has_mc);
-                                rect_hit(vm, pt.x, pt.y) || rect_hit(vb, pt.x, pt.y)
-                            })));
+                                    || rect_hit(media_prev_rect(w, dpi, anim), pt.x, pt.y)))));
                 let on_timeline = has_dur
                     && ((form == WindowForm::EdgeAura
                         && anim > 0.25
@@ -2919,16 +3226,16 @@ unsafe extern "system" fn wnd_proc(
             let scale_f = dpi.max(72) as f32 / 96.0;
 
             if is_edge && anim > 0.25 {
-                if show_mc && w >= 260 {
-                    let (pr, pl, nx, rp) = edge_aura_media_rects(w, h, dpi);
+                if show_mc && w >= 280 {
+                    let m = edge_aura_media_rects(w, h, dpi);
                     let cur_rep = with_state(|s| s.media_info.repeat_mode).unwrap_or(RepeatMode::Off);
-                    let cmd = if rect_hit(pr, cpt.x, cpt.y) {
+                    let cmd = if rect_hit(m.prev, cpt.x, cpt.y) {
                         Some(MediaCommand::Prev)
-                    } else if rect_hit(pl, cpt.x, cpt.y) {
+                    } else if rect_hit(m.play, cpt.x, cpt.y) {
                         Some(MediaCommand::PlayPause)
-                    } else if rect_hit(nx, cpt.x, cpt.y) {
+                    } else if rect_hit(m.next, cpt.x, cpt.y) {
                         Some(MediaCommand::Next)
-                    } else if rect_hit(rp, cpt.x, cpt.y) {
+                    } else if rect_hit(m.repeat, cpt.x, cpt.y) {
                         Some(MediaCommand::SetRepeat(cur_rep.next()))
                     } else {
                         None
@@ -2944,30 +3251,25 @@ unsafe extern "system" fn wnd_proc(
                         });
                         return 0;
                     }
-                }
-                if show_edge_aura_volume(w, dpi) {
-                    let (vm, vb) = edge_aura_volume_rects(w, h, dpi);
-                    if rect_hit(vm, cpt.x, cpt.y) {
+                    if rect_hit(m.volume, cpt.x, cpt.y) {
                         with_state(|s| {
-                            let (lvl, m) = s.volume.toggle_mute();
+                            let (lvl, mt) = s.volume.toggle_mute();
                             s.volume_level = lvl;
-                            s.volume_muted = m;
-                            s.volume_hud_timer = 1.5;
+                            s.volume_muted = mt;
+                            s.vol_popup_grace = 0.25;
                         });
                         return 0;
                     }
-                    if rect_hit(vb, cpt.x, cpt.y) {
-                        let frac = volume_frac_from_x(cpt.x, vb);
-                        with_state(|s| {
-                            let (lvl, m) = s.volume.set_level(frac);
-                            s.volume_level = lvl;
-                            s.volume_muted = m;
-                            s.volume_hud_timer = 1.5;
-                            s.drag = DragAction::Volume { is_edge: true };
-                        });
-                        SetCapture(hwnd);
-                        return 0;
-                    }
+                } else if w >= 260
+                    && rect_hit(edge_aura_volume_rect(w, h, dpi, show_mc), cpt.x, cpt.y)
+                {
+                    with_state(|s| {
+                        let (lvl, mt) = s.volume.toggle_mute();
+                        s.volume_level = lvl;
+                        s.volume_muted = mt;
+                        s.vol_popup_grace = 0.25;
+                    });
+                    return 0;
                 }
                 if show_edge_aura_mode(w, dpi)
                     && rect_hit(edge_aura_mode_rect(w, h, dpi), cpt.x, cpt.y)
@@ -3042,29 +3344,14 @@ unsafe extern "system" fn wnd_proc(
                         return 0;
                     }
                 }
-                if show_inline_volume(w, dpi) {
-                    let (vm, vb) = volume_widget_rects(w, dpi, anim, has_mc);
-                    if rect_hit(vm, cpt.x, cpt.y) {
-                        with_state(|s| {
-                            let (lvl, m) = s.volume.toggle_mute();
-                            s.volume_level = lvl;
-                            s.volume_muted = m;
-                            s.volume_hud_timer = 1.5;
-                        });
-                        return 0;
-                    }
-                    if rect_hit(vb, cpt.x, cpt.y) {
-                        let frac = volume_frac_from_x(cpt.x, vb);
-                        with_state(|s| {
-                            let (lvl, m) = s.volume.set_level(frac);
-                            s.volume_level = lvl;
-                            s.volume_muted = m;
-                            s.volume_hud_timer = 1.5;
-                            s.drag = DragAction::Volume { is_edge: false };
-                        });
-                        SetCapture(hwnd);
-                        return 0;
-                    }
+                if w >= scale(250, dpi) && rect_hit(media_volume_rect(w, dpi, anim), cpt.x, cpt.y) {
+                    with_state(|s| {
+                        let (lvl, m) = s.volume.toggle_mute();
+                        s.volume_level = lvl;
+                        s.volume_muted = m;
+                        s.vol_popup_grace = 0.25;
+                    });
+                    return 0;
                 }
             }
 
@@ -3174,24 +3461,7 @@ unsafe extern "system" fn wnd_proc(
                         s.joker.drag_to(cpt.x as f32, cpt.y as f32, dt, uw, uh, scale_f);
                     });
                 }
-                DragAction::Volume { is_edge } => {
-                    let mut cpt = pt;
-                    ScreenToClient(hwnd, &mut cpt);
-                    with_state(|s| {
-                        let (_, vb) = if is_edge {
-                            edge_aura_volume_rects(s.win_w, s.win_h, dpi)
-                        } else {
-                            let has_mc =
-                                s.settings.show_media_controls && s.win_w >= scale(250, dpi);
-                            volume_widget_rects(s.win_w, dpi, 1.0, has_mc)
-                        };
-                        let frac = volume_frac_from_x(cpt.x, vb);
-                        let (lvl, m) = s.volume.set_level(frac);
-                        s.volume_level = lvl;
-                        s.volume_muted = m;
-                        s.volume_hud_timer = 1.5;
-                    });
-                }
+                DragAction::VolumePopup => {}
                 DragAction::Move { grab_x, grab_y, start_x, start_y } => {
                     with_state(|s| {
                         s.win_x = start_x + (pt.x - grab_x);
@@ -3449,6 +3719,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             settings_ui::destroy_settings();
+            let pop = VOL_POPUP_HWND.with(|c| {
+                let h = c.get();
+                c.set(ptr::null_mut());
+                h
+            });
+            if !pop.is_null() {
+                DestroyWindow(pop);
+            }
             let nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
@@ -3466,6 +3744,12 @@ unsafe extern "system" fn wnd_proc(
                     surf.destroy();
                 }
                 if let Some(scratch) = s.text_scratch.take() {
+                    scratch.destroy();
+                }
+                if let Some(surf) = s.vol_popup_surface.take() {
+                    surf.destroy();
+                }
+                if let Some(scratch) = s.vol_popup_scratch.take() {
                     scratch.destroy();
                 }
                 let icon = s.tray_icon;
@@ -3550,6 +3834,34 @@ pub fn run() {
             return;
         }
         MAIN_HWND.with(|c| c.set(hwnd));
+
+        let pop_class = to_wide(VOL_POPUP_CLASS);
+        let pwc = WNDCLASSW {
+            lpfnWndProc: Some(vol_popup_wnd_proc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            hbrBackground: ptr::null_mut(),
+            lpszClassName: pop_class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&pwc);
+        let pop_hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            pop_class.as_ptr(),
+            ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            44,
+            140,
+            hwnd,
+            ptr::null_mut(),
+            hinstance,
+            ptr::null(),
+        );
+        if !pop_hwnd.is_null() {
+            VOL_POPUP_HWND.with(|c| c.set(pop_hwnd));
+        }
 
         let dpi = {
             let d = GetDpiForWindow(hwnd) as i32;
