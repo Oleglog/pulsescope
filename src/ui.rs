@@ -3069,7 +3069,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
 
         state.analyzer.update(&state.samples, sr, dt, active);
-        let mut inst_target = 0.0f32;
+        let inst_target: f32;
         {
             let pos_ms = state.media_info.estimated_position_ms();
             let mut track_changed = false;

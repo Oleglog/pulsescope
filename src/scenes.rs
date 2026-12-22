@@ -690,7 +690,7 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
         ROW_CACHE.with(|row_cell| {
             let mut cols = col_cell.borrow_mut();
             cols.clear();
-            cols.reserve(w.saturating_sub(cols.capacity()));
+            cols.reserve(w);
             let phase = ctx.phase;
             for x in 0..w {
                 let u = x as f32 / wf;
@@ -722,7 +722,7 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
 
             let mut rows = row_cell.borrow_mut();
             rows.clear();
-            rows.reserve(h.saturating_sub(rows.capacity()));
+            rows.reserve(h);
             let core_scale = 0.34 * 0.42 * pulse;
             for y in 0..h {
                 let v = (y as f32 + 0.5) / hf;
