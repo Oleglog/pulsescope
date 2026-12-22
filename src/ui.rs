@@ -990,7 +990,7 @@ fn compute_vol_popup_pos_and_bridge(
     let btn = if is_edge {
         edge_aura_volume_rect(ww, wh, dpi, show_mc)
     } else {
-        media_volume_rect(ww, wh, dpi, hover_anim.clamp(0.0, 1.0))
+        media_volume_rect(ww, dpi, hover_anim.clamp(0.0, 1.0))
     };
     let bs = (wx + btn.0, wy + btn.1, wx + btn.2, wy + btn.3);
     let (pw, ph) = vol_popup_size(dpi);
