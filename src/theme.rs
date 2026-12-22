@@ -512,17 +512,6 @@ impl AppSettings {
 }
 
 impl PaletteKind {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Mono => Self::Titanium,
-            Self::Titanium => Self::Aurora,
-            Self::Aurora => Self::Solar,
-            Self::Solar => Self::Ocean,
-            Self::Ocean => Self::Cover,
-            Self::Cover => Self::Mono,
-        }
-    }
-
     pub fn colors_with_custom(self, custom: CustomColors) -> Palette {
         match self {
             Self::Mono => Palette {
@@ -719,13 +708,6 @@ mod tests {
 
         let legacy: WindowForm = serde_json::from_str("\"ghost\"").unwrap();
         assert_eq!(legacy, WindowForm::Card);
-
-        assert_eq!(PaletteKind::Mono.next(), PaletteKind::Titanium);
-        assert_eq!(PaletteKind::Titanium.next(), PaletteKind::Aurora);
-        assert_eq!(PaletteKind::Aurora.next(), PaletteKind::Solar);
-        assert_eq!(PaletteKind::Solar.next(), PaletteKind::Ocean);
-        assert_eq!(PaletteKind::Ocean.next(), PaletteKind::Cover);
-        assert_eq!(PaletteKind::Cover.next(), PaletteKind::Mono);
 
         for removed in ["\"cyberpunk\"", "\"prism\"", "\"custom\"", "\"unknown\""] {
             let pal: PaletteKind = serde_json::from_str(removed).unwrap();
