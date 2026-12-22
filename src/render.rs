@@ -312,18 +312,16 @@ pub fn edge_aura_media_rects(w: i32, h: i32, dpi: i32) -> (BtnRect, BtnRect, Btn
 #[inline]
 fn put_ui_px(
     buf: &mut [u32],
-    w: usize,
-    h: usize,
-    x: i32,
-    y: i32,
+    dims: (usize, usize),
+    pos: (i32, i32),
     color: (u8, u8, u8),
     alpha: f32,
     is_premul: bool,
 ) {
     if is_premul {
-        blend_premul_px(buf, w, h, x, y, color, alpha);
+        blend_premul_px(buf, dims.0, dims.1, pos.0, pos.1, color, alpha);
     } else {
-        blend_px(buf, w, h, x, y, color, alpha);
+        blend_px(buf, dims.0, dims.1, pos.0, pos.1, color, alpha);
     }
 }
 
@@ -366,10 +364,8 @@ fn draw_speaker_icon(
             if d_body < 0.7 {
                 put_ui_px(
                     buf,
-                    w,
-                    h,
-                    x,
-                    y,
+                    (w, h),
+                    (x, y),
                     col,
                     (0.7 - d_body).clamp(0.0, 1.0) * alpha * 0.95,
                     is_premul,
@@ -380,16 +376,14 @@ fn draw_speaker_icon(
                 // Crisp diagonal X on the right side
                 let ux = dx - 3.65;
                 if ux.abs() <= 2.35 && dy.abs() <= 2.35 {
-                    let d1 = (ux - dy).abs() * 0.7071 - 0.55;
-                    let d2 = (ux + dy).abs() * 0.7071 - 0.55;
+                    let d1 = (ux - dy).abs() * std::f32::consts::FRAC_1_SQRT_2 - 0.55;
+                    let d2 = (ux + dy).abs() * std::f32::consts::FRAC_1_SQRT_2 - 0.55;
                     let d = d1.min(d2) * scale_f;
                     if d < 0.7 {
                         put_ui_px(
                             buf,
-                            w,
-                            h,
-                            x,
-                            y,
+                            (w, h),
+                            (x, y),
                             mute_col,
                             (0.7 - d).clamp(0.0, 1.0) * alpha * 0.95,
                             is_premul,
@@ -410,10 +404,8 @@ fn draw_speaker_icon(
                     if d < 0.7 {
                         put_ui_px(
                             buf,
-                            w,
-                            h,
-                            x,
-                            y,
+                            (w, h),
+                            (x, y),
                             col,
                             (0.7 - d).clamp(0.0, 1.0) * alpha * 0.90,
                             is_premul,
@@ -464,14 +456,12 @@ fn draw_volume_pill(
             let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, radius);
             if d < 1.0 {
                 let cov = (0.7 - d).clamp(0.0, 1.0) * anim;
-                put_ui_px(buf, w, h, x, y, bg, cov * bg_alpha, is_premul);
+                put_ui_px(buf, (w, h), (x, y), bg, cov * bg_alpha, is_premul);
                 if d.abs() < 1.0 {
                     put_ui_px(
                         buf,
-                        w,
-                        h,
-                        x,
-                        y,
+                        (w, h),
+                        (x, y),
                         border,
                         (1.0 - d.abs()).clamp(0.0, 1.0) * anim * 0.9,
                         is_premul,
@@ -539,10 +529,8 @@ fn draw_volume_pill(
             if d_bg < 0.7 {
                 put_ui_px(
                     buf,
-                    w,
-                    h,
-                    x,
-                    y,
+                    (w, h),
+                    (x, y),
                     (255, 255, 255),
                     (0.7 - d_bg).clamp(0.0, 1.0) * anim * 0.20,
                     is_premul,
@@ -563,10 +551,8 @@ fn draw_volume_pill(
                 if d_fill < 0.7 {
                     put_ui_px(
                         buf,
-                        w,
-                        h,
-                        x,
-                        y,
+                        (w, h),
+                        (x, y),
                         fill_col,
                         (0.7 - d_fill).clamp(0.0, 1.0) * anim * 0.96,
                         is_premul,
@@ -577,10 +563,8 @@ fn draw_volume_pill(
             if d_th < 0.7 {
                 put_ui_px(
                     buf,
-                    w,
-                    h,
-                    x,
-                    y,
+                    (w, h),
+                    (x, y),
                     if muted { (190, 190, 200) } else { (255, 255, 255) },
                     (0.7 - d_th).clamp(0.0, 1.0) * anim * 0.98,
                     is_premul,
@@ -634,15 +618,13 @@ pub fn draw_volume_hud_pill(
         for xx in x0..=x1 {
             let d = sd_round_rect(xx as f32 + 0.5, fy, cx, cy, p_hw, p_hh, p_hh);
             if d < 0.8 {
-                put_ui_px(buf, w, h, xx, yy, (14, 14, 18), (0.8 - d).clamp(0.0, 1.0) * bg_a, is_premul);
+                put_ui_px(buf, (w, h), (xx, yy), (14, 14, 18), (0.8 - d).clamp(0.0, 1.0) * bg_a, is_premul);
             }
             if d.abs() < 0.9 {
                 put_ui_px(
                     buf,
-                    w,
-                    h,
-                    xx,
-                    yy,
+                    (w, h),
+                    (xx, yy),
                     (78, 78, 88),
                     (1.0 - d.abs() / 0.9).clamp(0.0, 1.0) * bg_a,
                     is_premul,
@@ -688,10 +670,8 @@ pub fn draw_volume_hud_pill(
             if d_bg < 0.7 {
                 put_ui_px(
                     buf,
-                    w,
-                    h,
-                    xx,
-                    yy,
+                    (w, h),
+                    (xx, yy),
                     (255, 255, 255),
                     (0.7 - d_bg).clamp(0.0, 1.0) * alpha * 0.20,
                     is_premul,
@@ -704,10 +684,8 @@ pub fn draw_volume_hud_pill(
                 if d_f < 0.7 {
                     put_ui_px(
                         buf,
-                        w,
-                        h,
-                        xx,
-                        yy,
+                        (w, h),
+                        (xx, yy),
                         fill_col,
                         (0.7 - d_f).clamp(0.0, 1.0) * alpha * 0.96,
                         is_premul,
