@@ -247,11 +247,7 @@ impl BoxRc {
             bottom: self.b,
         }
     }
-    pub fn is_capturing_hotkey() -> bool {
-    st().capturing_hk >= 0
-}
-
-#[cfg(test)]
+    #[cfg(test)]
     fn overlaps(self, other: Self) -> bool {
         self.l < other.r && self.r > other.l && self.t < other.b && self.b > other.t
     }

@@ -1513,7 +1513,6 @@ fn sample_bilinear_rgb(rgb: &[u8], idx: [usize; 4], w: [f32; 4]) -> (f32, f32, f
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn draw_sprite_deformed(
     buf: &mut [u32],
     w: usize,

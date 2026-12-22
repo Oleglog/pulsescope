@@ -1235,11 +1235,11 @@ mod tests {
             visible_playing
         );
         assert_eq!(
-            select_best_session(&[hidden_playing.clone()], None, None, SourceFilter::VideoOnly),
+            select_best_session(std::slice::from_ref(&hidden_playing), None, None, SourceFilter::VideoOnly),
             MediaInfo::default()
         );
         assert_eq!(
-            select_best_session(&[visible_playing.clone()], None, None, SourceFilter::MusicOnly),
+            select_best_session(std::slice::from_ref(&visible_playing), None, None, SourceFilter::MusicOnly),
             MediaInfo::default()
         );
 
