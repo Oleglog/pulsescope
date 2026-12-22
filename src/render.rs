@@ -773,7 +773,8 @@ fn draw_gear_icon(
             let r = (dx * dx + dy * dy).sqrt();
             if r < outer_r + 1.5 {
                 let ang = dy.atan2(dx);
-                let tooth = ((ang * 8.0).cos() * 0.5 + 0.5).powf(2.2);
+                let ct = (ang * 8.0).cos() * 0.5 + 0.5;
+                let tooth = ct * ct;
                 let gear_r = inner_r + tooth * (outer_r - inner_r);
                 let cov = (gear_r + 0.6 - r).clamp(0.0, 1.0) * (r - hole_r + 0.6).clamp(0.0, 1.0);
                 if cov > 0.01 {
@@ -1088,10 +1089,10 @@ pub fn apply_rounded_alpha_premul_with_text_rows(
             buf[idx] = 0;
         } else {
             let px = buf[idx];
-            let a = (cov * 255.0).round() as u32;
-            let pr = ((((px >> 16) & 0xFF) as f32) * cov).round() as u32;
-            let pg = ((((px >> 8) & 0xFF) as f32) * cov).round() as u32;
-            let pb = (((px & 0xFF) as f32) * cov).round() as u32;
+            let a = (cov * 255.0) as u32;
+            let pr = (((px >> 16) & 0xFF) as f32 * cov) as u32;
+            let pg = (((px >> 8) & 0xFF) as f32 * cov) as u32;
+            let pb = ((px & 0xFF) as f32 * cov) as u32;
             buf[idx] = (a << 24) | (pr << 16) | (pg << 8) | pb;
         }
     };
@@ -1971,7 +1972,24 @@ pub fn composite_text_mask(
     if c0 >= c1 {
         return;
     }
+    let alpha_q8 = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    let blend_q8 = |buf: &mut [u32], x: usize, y: usize, col: (u8, u8, u8), sa: u32| {
+        if sa == 0 || x >= w || y >= h {
+            return;
+        }
+        let inv = 256 - sa;
+        let idx = y * w + x;
+        let dst = buf[idx];
+        let dr = (dst >> 16) & 0xFF;
+        let dg = (dst >> 8) & 0xFF;
+        let db = dst & 0xFF;
+        let r = (col.0 as u32 * sa + dr * inv) >> 8;
+        let g = (col.1 as u32 * sa + dg * inv) >> 8;
+        let b = (col.2 as u32 * sa + db * inv) >> 8;
+        buf[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    };
     if let Some(scol) = shadow_col {
+        let s_alpha_q8 = alpha_q8 >> 1;
         for my in 0..mh {
             let dy = dst_y0 + my as i32 + 1;
             if dy < c0 || dy >= c1 {
@@ -1979,9 +1997,9 @@ pub fn composite_text_mask(
             }
             let mrow = my * mw;
             for mx in sx0..sx1 {
-                let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
-                if cov > 0.01 {
-                    blend_px(buf, w, h, mx as i32 + 1, dy, scol, cov * 0.50 * alpha);
+                let cov = mask[mrow + mx] & 0xFF;
+                if cov > 2 {
+                    blend_q8(buf, mx + 1, dy as usize, scol, (cov * s_alpha_q8) >> 8);
                 }
             }
         }
@@ -1993,9 +2011,9 @@ pub fn composite_text_mask(
         }
         let mrow = my * mw;
         for mx in sx0..sx1 {
-            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
-            if cov > 0.01 {
-                blend_px(buf, w, h, mx as i32, dy, color, cov * alpha);
+            let cov = mask[mrow + mx] & 0xFF;
+            if cov > 2 {
+                blend_q8(buf, mx, dy as usize, color, (cov * alpha_q8) >> 8);
             }
         }
     }

@@ -1143,24 +1143,32 @@ fn draw_floor_glow_ex(
     let glow_strength = (0.10 + 0.16 * p.energy + 0.18 * p.drop) * (1.0 - 0.65 * p.idle)
         + p.impact * 0.28;
 
+    let inv_spot_rx = 1.0 / spot_rx;
+    let inv_shad_rx = 1.0 / shad_rx;
     for y in y0..=y1 {
         let dy = y as f32 + 0.5 - p.floor_y;
         let ndy_spot = dy / spot_ry;
         let ndy_shad = dy / shad_ry;
+        let ndy_spot2 = ndy_spot * ndy_spot;
+        let ndy_shad2 = ndy_shad * ndy_shad;
         for x in x0..=x1 {
             let dx = x as f32 + 0.5 - p.anchor_x;
-            let d_spot = (dx / spot_rx) * (dx / spot_rx) + ndy_spot * ndy_spot;
+            let nsx = dx * inv_spot_rx;
+            let d_spot = nsx * nsx + ndy_spot2;
             if d_spot < 1.0 && glow_strength > 0.005 {
-                let falloff = (1.0 - d_spot).powf(1.8);
+                let f = 1.0 - d_spot;
+                let falloff = f * f;
                 if premul {
                     blend_premul_px(buf, w, h, x, y, glow_col, (falloff * glow_strength).min(0.55));
                 } else {
                     blend_px(buf, w, h, x, y, glow_col, (falloff * glow_strength).min(0.68));
                 }
             }
-            let d_shad = (dx / shad_rx) * (dx / shad_rx) + ndy_shad * ndy_shad;
+            let nhx = dx * inv_shad_rx;
+            let d_shad = nhx * nhx + ndy_shad2;
             if d_shad < 1.0 {
-                let falloff = (1.0 - d_shad).powf(1.4);
+                let f = 1.0 - d_shad;
+                let falloff = f * f.sqrt();
                 if premul {
                     blend_premul_px(buf, w, h, x, y, (6, 8, 14), falloff * 0.34 * shadow_scale);
                 } else {
@@ -1218,12 +1226,18 @@ fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>, 
     let inv_dw = 1.0 / dw;
     let inv_dh = 1.0 / dh;
 
+    let max_sx_f = max_sx as f32;
+    let max_sy_f = max_sy as f32;
+    let do_desat = blit.desat > 0.005;
+    let inv_255 = 1.0 / 255.0;
     for y in y0..=y1 {
         let dy = y as f32 + 0.5 - blit.pivot_y;
+        let dy_sin = dy * sin_t;
+        let dy_cos = dy * cos_t;
         for x in x0..=x1 {
             let dx = x as f32 + 0.5 - blit.pivot_x;
-            let lx = dx * cos_t + dy * sin_t;
-            let ly = -dx * sin_t + dy * cos_t;
+            let lx = dx * cos_t + dy_sin;
+            let ly = -dx * sin_t + dy_cos;
 
             let mut u_norm = lx * inv_dw + 0.5;
             let v_norm = ly * inv_dh + 1.0;
@@ -1234,10 +1248,10 @@ fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>, 
                 u_norm = 1.0 - u_norm;
             }
 
-            let fx = u_norm * max_sx as f32;
-            let fy = v_norm * max_sy as f32;
-            let ix0 = (fx.floor() as usize).min(max_sx);
-            let iy0 = (fy.floor() as usize).min(max_sy);
+            let fx = u_norm * max_sx_f;
+            let fy = v_norm * max_sy_f;
+            let ix0 = (fx as usize).min(max_sx);
+            let iy0 = (fy as usize).min(max_sy);
             let ix1 = (ix0 + 1).min(max_sx);
             let iy1 = (iy0 + 1).min(max_sy);
             let tx = fx - ix0 as f32;
@@ -1248,10 +1262,12 @@ fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>, 
             let w01 = (1.0 - tx) * ty;
             let w11 = tx * ty;
 
-            let i00 = (iy0 * sw + ix0) * 4;
-            let i10 = (iy0 * sw + ix1) * 4;
-            let i01 = (iy1 * sw + ix0) * 4;
-            let i11 = (iy1 * sw + ix1) * 4;
+            let row0 = iy0 * sw;
+            let row1 = iy1 * sw;
+            let i00 = (row0 + ix0) * 4;
+            let i10 = (row0 + ix1) * 4;
+            let i01 = (row1 + ix0) * 4;
+            let i11 = (row1 + ix1) * 4;
 
             let wa00 = w00 * src[i00 + 3] as f32;
             let wa10 = w10 * src[i10 + 3] as f32;
@@ -1280,18 +1296,18 @@ fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>, 
                 + wa11 * src[i11 + 2] as f32)
                 * inv_a;
 
-            if blit.desat > 0.005 {
+            if do_desat {
                 let luma = 0.299 * r + 0.587 * g + 0.114 * b;
                 r += (luma - r) * blit.desat;
                 g += (luma - g) * blit.desat;
                 b += (luma - b) * blit.desat;
             }
 
-            let alpha = (a_sum / 255.0).clamp(0.0, 1.0) * blit.opacity;
+            let alpha = (a_sum * inv_255).clamp(0.0, 1.0) * blit.opacity;
             let col = (
-                r.round().clamp(0.0, 255.0) as u8,
-                g.round().clamp(0.0, 255.0) as u8,
-                b.round().clamp(0.0, 255.0) as u8,
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
             );
             if premul {
                 blend_premul_px(buf, w, h, x, y, col, alpha);

@@ -162,6 +162,28 @@ fn draw_circle_outline_aa(
     }
 }
 
+#[inline]
+fn fast_atan2_norm(y: f32, x: f32) -> f32 {
+    // Returns angle in [0, 1) representing [0, TAU); max error < 0.0008 turns (~0.3 deg)
+    let ax = x.abs();
+    let ay = y.abs();
+    let mn = ax.min(ay);
+    let mx = ax.max(ay).max(1e-7);
+    let a = mn / mx;
+    let s = a * a;
+    let mut r = ((-0.046_496_474 * s + 0.159_314_22) * s - 0.327_622_76) * s * a + a;
+    if ay > ax {
+        r = 1.570_796_4 - r;
+    }
+    if x < 0.0 {
+        r = std::f32::consts::PI - r;
+    }
+    if y < 0.0 {
+        r = TAU - r;
+    }
+    (r * (1.0 / TAU)).rem_euclid(1.0)
+}
+
 /// Liquid-metal ferrofluid core with true polar-gradient normals, dual studio rim lighting,
 /// tethered orbiting droplets, and flanking magnetic field arcs.
 pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
@@ -178,18 +200,21 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
     let snare_rip = ctx.ai.snare_ripple * ctx.reactivity.snare_ripple;
     let base_r = min_dim * (0.215 + sub_boost * 0.18 + kick_boost * 0.16);
     let max_r = (base_r * 1.92).max(20.0);
+    let max_r2 = max_r * max_r;
 
     let t = ctx.phase;
     let lobe_amp = 0.12 + ctx.bass * 0.11 + snare_rip * 0.14 + ctx.ai.drop * 0.09;
     let spikes = 0.045 + ctx.ai.hihat_roll * 0.10 * ctx.reactivity.hihat_spark;
     let shift = ctx.ai.chord_shift * 0.35 * ctx.reactivity.chord_hue_shift;
 
-    // 256-entry polar radius LUT + derivative LUT for real liquid-metal surface normals
+    // 256-entry polar radius LUT + derivative LUT + sin LUT (zero transcendentals in pixel loop)
     const LUT_N: usize = 256;
     let mut r_lut = [base_r; LUT_N];
     let mut dr_lut = [0.0f32; LUT_N];
-    for (i, slot) in r_lut.iter_mut().enumerate() {
+    let mut sin_lut = [0.0f32; LUT_N];
+    for i in 0..LUT_N {
         let ang = (i as f32 / LUT_N as f32) * TAU;
+        sin_lut[i] = ang.sin() * 0.5 + 0.5;
         let fidx = (i as f32 / LUT_N as f32) * (NUM_BANDS - 1) as f32;
         let b0 = fidx.floor() as usize;
         let b1 = (b0 + 1).min(NUM_BANDS - 1);
@@ -199,13 +224,13 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
             + (ang * 5.0 - t * 2.05).cos() * 0.30
             + (ang * 8.0 + t * 3.4).sin() * (0.20 + snare_rip * 0.28);
         let fine = (ang * 14.0 - t * 4.8).sin() * spikes;
-        *slot = base_r * (1.0 + wave * lobe_amp + band_v * 0.20 + fine);
+        r_lut[i] = base_r * (1.0 + wave * lobe_amp + band_v * 0.20 + fine);
     }
-    let dtheta = TAU / LUT_N as f32;
+    let inv_2dtheta = LUT_N as f32 / (2.0 * TAU);
     for i in 0..LUT_N {
         let prev = r_lut[(i + LUT_N - 1) & (LUT_N - 1)];
         let next = r_lut[(i + 1) & (LUT_N - 1)];
-        dr_lut[i] = (next - prev) / (2.0 * dtheta);
+        dr_lut[i] = (next - prev) * inv_2dtheta;
     }
 
     let c_a = ctx.palette.sample_base_color(
@@ -224,6 +249,10 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
         t,
     );
     let dark_core = lerp_rgb((6, 8, 13), c_a, 0.14);
+    let (dc_r, dc_g, dc_b) = (dark_core.0 as f32, dark_core.1 as f32, dark_core.2 as f32);
+    let (ca_r, ca_g, ca_b) = (c_a.0 as f32, c_a.1 as f32, c_a.2 as f32);
+    let (cb_r, cb_g, cb_b) = (c_b.0 as f32, c_b.1 as f32, c_b.2 as f32);
+    let (cc_r, cc_g, cc_b) = (c_c.0 as f32, c_c.1 as f32, c_c.2 as f32);
 
     // Wide-window flanking magnetic field wave arcs so wide frames feel balanced
     if wf > avail_h * 1.45 {
@@ -239,8 +268,9 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
                 for s in 0..=segs {
                     let u = s as f32 / segs as f32;
                     let x = cx + side * (base_r * 1.08 + u * arc_span);
-                    let env = (1.0 - u).powf(0.85) * (u * PI).sin().powf(0.35);
-                    let bi = ((u * (NUM_BANDS - 1) as f32).round() as usize).min(NUM_BANDS - 1);
+                    let su = (u * PI).sin().max(0.0);
+                    let env = (1.0 - u) * su.sqrt();
+                    let bi = ((u * (NUM_BANDS - 1) as f32) as usize).min(NUM_BANDS - 1);
                     let wave = (u * 8.0 - t * (2.6 + layer as f32 * 0.4)).sin()
                         * (ctx.bands[bi] * 24.0 + ctx.bass * 10.0)
                         * env
@@ -258,7 +288,8 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
 
     // Soft outer magnetic induction rings
     for i in 0..2 {
-        let rr = base_r * (1.28 + i as f32 * 0.28) + ctx.ai.kick_pulse * (8.0 + i as f32 * 6.0) * ctx.scale_f;
+        let rr = base_r * (1.28 + i as f32 * 0.28)
+            + ctx.ai.kick_pulse * (8.0 + i as f32 * 6.0) * ctx.scale_f;
         let col = if i == 0 { c_b } else { c_c };
         draw_circle_outline_aa(
             buf,
@@ -272,65 +303,114 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
         );
     }
 
-    // Smooth full-res liquid-metal core shading
-    let x0 = ((cx - max_r).floor() as i32).max(0) as usize;
-    let x1 = ((cx + max_r).ceil() as i32).min(w as i32 - 1).max(0) as usize;
+    // Smooth liquid-metal core shading (row-clipped, zero per-pixel powf/atan2/sin)
     let y0 = ((cy - max_r).floor() as i32).max(0) as usize;
     let y1 = ((cy + max_r).ceil() as i32).min(h as i32 - 1).max(0) as usize;
     let halo_w = 22.0 * ctx.scale_f;
+    let inv_halo = 1.0 / halo_w.max(1.0);
+    let halo_strength = 0.30 + ctx.bass * 0.22 + ctx.ai.drop_flash * 0.22;
+    let ripple_phase = (t * 3.2 / TAU).rem_euclid(1.0) * LUT_N as f32;
+    let ripple_freq = 10.0 / TAU * LUT_N as f32;
 
     for y in y0..=y1 {
         let dy = y as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
+        if dy2 >= max_r2 {
+            continue;
+        }
+        let span = (max_r2 - dy2).sqrt();
+        let x0 = ((cx - span).floor() as i32).max(0) as usize;
+        let x1 = ((cx + span).ceil() as i32).min(w as i32 - 1).max(0) as usize;
         for x in x0..=x1 {
             let dx = x as f32 + 0.5 - cx;
-            let dist2 = dx * dx + dy * dy;
-            if dist2 >= max_r * max_r {
+            let dist2 = dx * dx + dy2;
+            if dist2 >= max_r2 {
                 continue;
             }
             let dist = dist2.sqrt();
-            let ang = dy.atan2(dx).rem_euclid(TAU);
-            let fi = (ang / TAU) * LUT_N as f32;
-            let i0 = fi.floor() as usize & (LUT_N - 1);
+            let ang_u = fast_atan2_norm(dy, dx);
+            let fi = ang_u * LUT_N as f32;
+            let fi_fl = fi.floor();
+            let i0 = fi_fl as usize & (LUT_N - 1);
             let i1 = (i0 + 1) & (LUT_N - 1);
-            let frac = fi - fi.floor();
-            let surf_r = r_lut[i0] * (1.0 - frac) + r_lut[i1] * frac;
-            let dr = dr_lut[i0] * (1.0 - frac) + dr_lut[i1] * frac;
+            let frac = fi - fi_fl;
+            let surf_r = r_lut[i0] + (r_lut[i1] - r_lut[i0]) * frac;
+            let dr = dr_lut[i0] + (dr_lut[i1] - dr_lut[i0]) * frac;
             let sd = dist - surf_r;
 
             if sd < 0.9 {
+                let inv_dist = 1.0 / dist.max(0.001);
                 let norm_r = (dist / surf_r.max(1.0)).clamp(0.0, 1.0);
-                let ca = dx / dist.max(0.001);
-                let sa = dy / dist.max(0.001);
-                // Real outward normal of polar contour tilted by radial dome curvature
+                let ca = dx * inv_dist;
+                let sa = dy * inv_dist;
                 let tx = ca * dr - sa * surf_r;
                 let ty = sa * dr + ca * surf_r;
-                let tlen = (tx * tx + ty * ty).sqrt().max(0.001);
-                let cnx = ty / tlen;
-                let cny = -tx / tlen;
-                let rim_slope = norm_r.powf(1.45);
-                let nx = (ca * (1.0 - rim_slope * 0.45) + cnx * rim_slope * 0.95) * (0.25 + 0.75 * norm_r);
-                let ny = (sa * (1.0 - rim_slope * 0.45) + cny * rim_slope * 0.95) * (0.25 + 0.75 * norm_r);
+                let inv_tlen = 1.0 / (tx * tx + ty * ty).sqrt().max(0.001);
+                let cnx = ty * inv_tlen;
+                let cny = -tx * inv_tlen;
+                let rim_slope = norm_r * norm_r.sqrt();
+                let sc = 0.25 + 0.75 * norm_r;
+                let nx = (ca * (1.0 - rim_slope * 0.45) + cnx * rim_slope * 0.95) * sc;
+                let ny = (sa * (1.0 - rim_slope * 0.45) + cny * rim_slope * 0.95) * sc;
                 let nz = (1.0 - (nx * nx + ny * ny).min(0.98)).sqrt();
 
-                // Two-point studio lighting (cool key top-left + warm/accent rim bottom-right)
                 let key = (nx * -0.48 + ny * -0.62 + nz * 0.62).max(0.0);
                 let fill = (nx * 0.62 + ny * 0.54 + nz * 0.56).max(0.0);
-                let spec_key = (nx * -0.32 + ny * -0.40 + nz * 0.86).max(0.0).powf(28.0);
-                let spec_rim = (nx * 0.52 + ny * 0.48 + nz * 0.70).max(0.0).powf(14.0);
-                let fresnel = (1.0 - nz).powf(2.15);
-                let ripple = (norm_r * 10.0 - t * 3.2).sin() * 0.5 + 0.5;
+                let sk = (nx * -0.32 + ny * -0.40 + nz * 0.86).max(0.0);
+                let sk2 = sk * sk;
+                let sk4 = sk2 * sk2;
+                let sk8 = sk4 * sk4;
+                let sk16 = sk8 * sk8;
+                let spec_key = sk16 * sk8 * sk4;
+                let sr_v = (nx * 0.52 + ny * 0.48 + nz * 0.70).max(0.0);
+                let sr2 = sr_v * sr_v;
+                let sr4 = sr2 * sr2;
+                let spec_rim = sr4 * sr4 * sr4 * sr2;
+                let omnz = 1.0 - nz;
+                let fresnel = omnz * omnz;
+                let rip_idx = ((norm_r * ripple_freq - ripple_phase) as i32) & (LUT_N as i32 - 1);
+                let ripple = sin_lut[rip_idx as usize];
 
-                let rim_mix = lerp_rgb(c_b, c_c, (ang / TAU + 0.12).rem_euclid(1.0));
-                let mut col = lerp_rgb(dark_core, c_a, ripple * 0.16 * norm_r);
-                col = lerp_rgb(col, rim_mix, (fresnel * 0.95 + key * 0.22).clamp(0.0, 1.0));
-                col = lerp_rgb(col, c_c, fill * 0.26 * norm_r);
-                col = lerp_rgb(col, (255, 255, 255), (spec_key * 0.95 + spec_rim * 0.42).clamp(0.0, 1.0));
+                let rm_t = (ang_u + 0.12).rem_euclid(1.0);
+                let rm_r = cb_r + (cc_r - cb_r) * rm_t;
+                let rm_g = cb_g + (cc_g - cb_g) * rm_t;
+                let rm_b = cb_b + (cc_b - cb_b) * rm_t;
+
+                let k1 = ripple * 0.16 * norm_r;
+                let mut r = dc_r + (ca_r - dc_r) * k1;
+                let mut g = dc_g + (ca_g - dc_g) * k1;
+                let mut b = dc_b + (ca_b - dc_b) * k1;
+
+                let k2 = (fresnel * 0.95 + key * 0.22).clamp(0.0, 1.0);
+                r += (rm_r - r) * k2;
+                g += (rm_g - g) * k2;
+                b += (rm_b - b) * k2;
+
+                let k3 = fill * 0.26 * norm_r;
+                r += (cc_r - r) * k3;
+                g += (cc_g - g) * k3;
+                b += (cc_b - b) * k3;
+
+                let k4 = (spec_key * 0.95 + spec_rim * 0.42).clamp(0.0, 1.0);
+                r += (255.0 - r) * k4;
+                g += (255.0 - g) * k4;
+                b += (255.0 - b) * k4;
+
+                let col = (
+                    r.clamp(0.0, 255.0) as u8,
+                    g.clamp(0.0, 255.0) as u8,
+                    b.clamp(0.0, 255.0) as u8,
+                );
                 let cov = (0.9 - sd).clamp(0.0, 1.0);
                 blend_px(buf, w, h, x as i32, y as i32, col, cov);
             } else if sd < halo_w {
-                let halo = (1.0 - sd / halo_w).powf(2.4)
-                    * (0.30 + ctx.bass * 0.22 + ctx.ai.drop_flash * 0.22);
-                let glow_col = lerp_rgb(c_a, c_c, (ang / TAU).rem_euclid(1.0));
+                let hu = 1.0 - sd * inv_halo;
+                let halo = hu * hu * hu * halo_strength;
+                let glow_col = (
+                    (ca_r + (cc_r - ca_r) * ang_u) as u8,
+                    (ca_g + (cc_g - ca_g) * ang_u) as u8,
+                    (ca_b + (cc_b - ca_b) * ang_u) as u8,
+                );
                 add_px(buf, w, h, x as i32, y as i32, glow_col, halo);
             }
         }
@@ -343,10 +423,11 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
         let ang = fi * TAU + t * (0.72 + (i % 3) as f32 * 0.28);
         let orbit = base_r * (1.30 + 0.14 * (t * 1.6 + fi * 9.0).sin())
             + ctx.ai.hihat_roll * 14.0 * ctx.scale_f * ctx.reactivity.hihat_spark;
-        let px = cx + ang.cos() * orbit;
-        let py = cy + ang.sin() * orbit;
-        let anchor_x = cx + ang.cos() * (base_r * 0.92);
-        let anchor_y = cy + ang.sin() * (base_r * 0.92);
+        let (sa, ca) = ang.sin_cos();
+        let px = cx + ca * orbit;
+        let py = cy + sa * orbit;
+        let anchor_x = cx + ca * (base_r * 0.92);
+        let anchor_y = cy + sa * (base_r * 0.92);
         let col = ctx.palette.sample_base_color(ctx.custom_colors, fi, t);
         draw_line_aa(
             buf,
@@ -358,6 +439,7 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
             true,
         );
         let dr = (3.0 + ctx.bands[(i * 6) % NUM_BANDS] * 4.5 + ctx.ai.drop * 1.6) * ctx.scale_f;
+        let inv_dr = 1.0 / dr.max(0.5);
         let bx0 = (px - dr - 3.0).floor() as i32;
         let bx1 = (px + dr + 3.0).ceil() as i32;
         let by0 = (py - dr - 3.0).floor() as i32;
@@ -369,12 +451,22 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
                 let dist = (ddx * ddx + ddy * ddy).sqrt();
                 let dd = dist - dr;
                 if dd < 0.85 {
-                    let nr = (dist / dr.max(0.5)).clamp(0.0, 1.0);
-                    let spec = ((-ddx / dr.max(0.5)) * 0.45 + (-ddy / dr.max(0.5)) * 0.55 + (1.0 - nr * nr).max(0.0).sqrt() * 0.7).max(0.0).powf(10.0);
-                    let c = lerp_rgb(shade_color(col, 0.45 + 0.5 * (1.0 - nr)), (255, 255, 255), spec * 0.85);
+                    let nr = (dist * inv_dr).clamp(0.0, 1.0);
+                    let sv = ((-ddx * inv_dr) * 0.45
+                        + (-ddy * inv_dr) * 0.55
+                        + (1.0 - nr * nr).max(0.0).sqrt() * 0.7)
+                        .max(0.0);
+                    let s2 = sv * sv;
+                    let s4 = s2 * s2;
+                    let spec = s4 * s4 * s2;
+                    let c = lerp_rgb(
+                        shade_color(col, 0.45 + 0.5 * (1.0 - nr)),
+                        (255, 255, 255),
+                        spec * 0.85,
+                    );
                     blend_px(buf, w, h, pxi, pyi, c, (0.85 - dd).clamp(0.0, 1.0) * 0.96);
                 } else if dd < 4.0 {
-                    add_px(buf, w, h, pxi, pyi, col, (1.0 - dd / 4.0) * 0.28);
+                    add_px(buf, w, h, pxi, pyi, col, (1.0 - dd * 0.25) * 0.28);
                 }
             }
         }
@@ -682,31 +774,32 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
     let gain = ctx.edge_intensity.clamp(0.2, 1.6);
 
     thread_local! {
-        static COL_CACHE: std::cell::RefCell<Vec<(f32, f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
-        static ROW_CACHE: std::cell::RefCell<Vec<(f32, f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COL_CACHE: std::cell::RefCell<Vec<(u32, u32, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ROW_CACHE: std::cell::RefCell<Vec<(u32, u32, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
+    let gain_q8 = (gain * 256.0) as u32;
     COL_CACHE.with(|col_cell| {
         ROW_CACHE.with(|row_cell| {
             let mut cols = col_cell.borrow_mut();
             cols.clear();
             cols.reserve(w);
             let phase = ctx.phase;
-            for x in 0..w {
+            let sample_col = |x: usize| -> (u32, u32, u32, u32) {
                 let u = x as f32 / wf;
                 let sym = (u - 0.5).abs() * 2.0;
                 let fidx = sym * (NUM_BANDS - 1) as f32;
-                let i0 = fidx.floor() as usize;
+                let i0 = (fidx as usize).min(NUM_BANDS - 1);
                 let i1 = (i0 + 1).min(NUM_BANDS - 1);
                 let frac = fidx - i0 as f32;
-                let amp = ctx.bands[i0] * (1.0 - frac) + ctx.bands[i1] * frac;
+                let amp = ctx.bands[i0] + (ctx.bands[i1] - ctx.bands[i0]) * frac;
 
                 let drift = u + phase * 0.04;
                 let shimmer = 0.88
                     + 0.12 * (u * 11.0 - phase * 2.2).sin()
                     + 0.06 * (u * 23.0 + phase * 2.9).sin();
                 let col = sample_cyclic_palette(pal, drift);
-                let d_play = (u - play_u).abs();
+                let d_play = u - play_u;
                 let play_glow = (-d_play * d_play * 260.0).exp() * 0.42;
                 let played_k = 1.0 - smoothstep(play_u - feather, play_u + feather, u);
                 let played_floor = 0.08 + 0.16 * played_k;
@@ -717,7 +810,31 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
                     (255, 245, 228),
                     (play_glow * 0.65 + amp * 0.16).clamp(0.0, 0.78),
                 );
-                cols.push((inten, col_mix.0 as f32, col_mix.1 as f32, col_mix.2 as f32));
+                (
+                    (inten * 256.0) as u32,
+                    col_mix.0 as u32,
+                    col_mix.1 as u32,
+                    col_mix.2 as u32,
+                )
+            };
+            // Evaluate trig/exp/palette every 2nd pixel with midpoint lerp (smooth Ambilight ribbon)
+            let mut prev = sample_col(0);
+            cols.push(prev);
+            let mut x = 2usize;
+            while x < w {
+                let next = sample_col(x);
+                cols.push((
+                    (prev.0 + next.0) >> 1,
+                    (prev.1 + next.1) >> 1,
+                    (prev.2 + next.2) >> 1,
+                    (prev.3 + next.3) >> 1,
+                ));
+                cols.push(next);
+                prev = next;
+                x += 2;
+            }
+            if cols.len() < w {
+                cols.push(sample_col(w - 1));
             }
 
             let mut rows = row_cell.borrow_mut();
@@ -726,21 +843,27 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
             let core_scale = 0.34 * 0.42 * pulse;
             for y in 0..h {
                 let v = (y as f32 + 0.5) / hf;
-                let v_pow = v.powf(1.32);
-                let core_term = smoothstep(0.74, 1.0, v) * core_scale;
+                let v_pow_q8 = (v.powf(1.32) * 256.0) as u32;
+                let core_q8 = (smoothstep(0.74, 1.0, v) * core_scale * 256.0) as u32;
                 let white_k = smoothstep(0.84, 1.0, v) * 0.38;
-                rows.push((v_pow, core_term, 1.0 - white_k, 255.0 * white_k));
+                let inv_wk_q8 = ((1.0 - white_k) * 256.0) as u32;
+                let w_add_q8 = (255.0 * white_k * 256.0) as u32;
+                rows.push((v_pow_q8, core_q8, inv_wk_q8, w_add_q8));
             }
 
-            // Row-major sequential writes for cache locality (no redundant buf.fill(0))
-            for (y, &(v_pow, core_term, inv_wk, w_add)) in rows.iter().enumerate() {
+            // Pure integer fixed-point row-major writes (auto-vectorizable, zero f32::round)
+            for (y, &(v_pow_q8, core_q8, inv_wk_q8, w_add_q8)) in rows.iter().enumerate() {
                 let dst_row = &mut buf[y * w..(y + 1) * w];
-                for (px, &(inten, cr, cg, cb)) in dst_row.iter_mut().zip(cols.iter()) {
-                    let cov = ((v_pow * inten + core_term) * gain).clamp(0.0, 1.0);
-                    let a = (cov * 255.0).round() as u32;
-                    let pr = ((cr * inv_wk + w_add) * cov).round() as u32;
-                    let pg = ((cg * inv_wk + w_add) * cov).round() as u32;
-                    let pb = ((cb * inv_wk + w_add) * cov).round() as u32;
+                if core_q8 == 0 && (v_pow_q8 * gain_q8) < 256 {
+                    dst_row.fill(0);
+                    continue;
+                }
+                for (px, &(inten_q8, cr, cg, cb)) in dst_row.iter_mut().zip(cols.iter()) {
+                    let cov_raw = (((v_pow_q8 * inten_q8) >> 8) + core_q8) * gain_q8 >> 8;
+                    let a = cov_raw.min(255);
+                    let pr = (((cr * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
+                    let pg = (((cg * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
+                    let pb = (((cb * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
                     *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
                 }
             }

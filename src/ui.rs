@@ -1645,6 +1645,27 @@ fn cursor_hover_state(
     (true, HoverButton::None)
 }
 
+#[derive(Clone)]
+struct CachedTextMask {
+    font_key: usize,
+    pad_x: i32,
+    max_w: i32,
+    align_flag: u32,
+    text: String,
+    text_left: i32,
+    text_w: i32,
+    x0: usize,
+    y0: usize,
+    crop_w: usize,
+    crop_h: usize,
+    alpha: Vec<u8>,
+}
+
+thread_local! {
+    static TEXT_MASK_CACHE: RefCell<Vec<CachedTextMask>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH_DIRTY: Cell<(usize, usize, usize, usize)> = const { Cell::new((0, 0, 0, 0)) };
+}
+
 unsafe fn rasterize_aligned_mask(
     scratch: &DibSurface,
     font: HFONT,
@@ -1653,8 +1674,18 @@ unsafe fn rasterize_aligned_mask(
     max_w: i32,
     align_flag: u32,
 ) -> (i32, i32) {
-    let buf = std::slice::from_raw_parts_mut(scratch.bits, (scratch.w as usize) * (scratch.h as usize));
-    buf.fill(0);
+    let sw = scratch.w as usize;
+    let sh = scratch.h as usize;
+    let buf = std::slice::from_raw_parts_mut(scratch.bits, sw * sh);
+    let (dx0, dy0, dx1, dy1) = SCRATCH_DIRTY.with(Cell::get);
+    if dx1 > dx0 && dy1 > dy0 && dx1 <= sw && dy1 <= sh {
+        for y in dy0..dy1 {
+            let row = y * sw;
+            buf[row + dx0..row + dx1].fill(0);
+        }
+    } else {
+        buf.fill(0);
+    }
 
     let wide = to_wide(text);
     let old_f = SelectObject(scratch.dc, font);
@@ -1697,7 +1728,170 @@ unsafe fn rasterize_aligned_mask(
         align_flag | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
     SelectObject(scratch.dc, old_f);
+    let nx0 = (text_left - 4).max(0) as usize;
+    let nx1 = (text_left + text_w + 4).max(0).min(sw as i32) as usize;
+    SCRATCH_DIRTY.with(|c| c.set((nx0, 0, nx1, sh)));
     (text_left, text_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_cached_text_alpha(
+    pixels: &mut [u32],
+    dims: (usize, usize),
+    scratch: &DibSurface,
+    font: HFONT,
+    text: &str,
+    pad_x: i32,
+    max_w: i32,
+    align_flag: u32,
+    dst_y0: i32,
+    color: (u8, u8, u8),
+    alpha: f32,
+    shadow: bool,
+) -> (i32, i32) {
+    let font_key = font as usize;
+    let (w, h) = dims;
+    let sa_q8 = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    let hit = TEXT_MASK_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|e| {
+            e.font_key == font_key
+                && e.pad_x == pad_x
+                && e.max_w == max_w
+                && e.align_flag == align_flag
+                && e.text == text
+        }) {
+            let entry = cache.remove(pos);
+            let res = (entry.text_left, entry.text_w);
+            blit_cached_alpha(pixels, w, h, &entry, dst_y0, color, sa_q8, shadow);
+            cache.push(entry);
+            return Some(res);
+        }
+        None
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+
+    let (text_left, text_w) = rasterize_aligned_mask(scratch, font, text, pad_x, max_w, align_flag);
+    let sw = scratch.w as usize;
+    let sh = scratch.h as usize;
+    let buf = std::slice::from_raw_parts(scratch.bits, sw * sh);
+    let x0 = (text_left - 2).max(0) as usize;
+    let x1 = (text_left + text_w + 2).max(0).min(sw as i32) as usize;
+    let mut min_y = sh;
+    let mut max_y = 0usize;
+    for y in 0..sh {
+        let row = y * sw;
+        if buf[row + x0..row + x1].iter().any(|&p| (p & 0xFF) > 2) {
+            if y < min_y {
+                min_y = y;
+            }
+            max_y = y + 1;
+        }
+    }
+    let (y0, crop_h) = if max_y > min_y {
+        (min_y, max_y - min_y)
+    } else {
+        (0, 0)
+    };
+    let crop_w = x1.saturating_sub(x0);
+    let mut mask_u8 = Vec::with_capacity(crop_w * crop_h);
+    for y in y0..y0 + crop_h {
+        let row = y * sw;
+        for &p in &buf[row + x0..row + x1] {
+            mask_u8.push((p & 0xFF) as u8);
+        }
+    }
+    let entry = CachedTextMask {
+        font_key,
+        pad_x,
+        max_w,
+        align_flag,
+        text: text.to_string(),
+        text_left,
+        text_w,
+        x0,
+        y0,
+        crop_w,
+        crop_h,
+        alpha: mask_u8,
+    };
+    blit_cached_alpha(pixels, w, h, &entry, dst_y0, color, sa_q8, shadow);
+    TEXT_MASK_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= 24 {
+            cache.remove(0);
+        }
+        cache.push(entry);
+    });
+    (text_left, text_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_cached_alpha(
+    pixels: &mut [u32],
+    w: usize,
+    h: usize,
+    entry: &CachedTextMask,
+    dst_y0: i32,
+    color: (u8, u8, u8),
+    sa_q8: u32,
+    shadow: bool,
+) {
+    if sa_q8 == 0 || entry.crop_w == 0 || entry.crop_h == 0 {
+        return;
+    }
+    let blend_q8 = |dst: u32, col: (u8, u8, u8), cov_q8: u32| -> u32 {
+        let inv = 256 - cov_q8;
+        let da = (dst >> 24) & 0xFF;
+        let dr = (dst >> 16) & 0xFF;
+        let dg = (dst >> 8) & 0xFF;
+        let db = dst & 0xFF;
+        let oa = (cov_q8 + ((da * inv) >> 8)).min(255);
+        let r = ((col.0 as u32 * cov_q8 + dr * inv) >> 8).min(255);
+        let g = ((col.1 as u32 * cov_q8 + dg * inv) >> 8).min(255);
+        let b = ((col.2 as u32 * cov_q8 + db * inv) >> 8).min(255);
+        (oa << 24) | (r << 16) | (g << 8) | b
+    };
+    let (cw, ch) = (entry.crop_w, entry.crop_h);
+    if shadow {
+        let sh_q8 = sa_q8 >> 1;
+        for ry in 0..ch {
+            let dy = dst_y0 + (entry.y0 + ry) as i32 + 1;
+            if dy < 0 || dy >= h as i32 {
+                continue;
+            }
+            let drow = dy as usize * w;
+            let mrow = ry * cw;
+            for rx in 0..cw {
+                let cov = entry.alpha[mrow + rx] as u32;
+                if cov > 2 {
+                    let dx = entry.x0 + rx + 1;
+                    if dx < w {
+                        pixels[drow + dx] = blend_q8(pixels[drow + dx], (0, 0, 0), (cov * sh_q8) >> 8);
+                    }
+                }
+            }
+        }
+    }
+    for ry in 0..ch {
+        let dy = dst_y0 + (entry.y0 + ry) as i32;
+        if dy < 0 || dy >= h as i32 {
+            continue;
+        }
+        let drow = dy as usize * w;
+        let mrow = ry * cw;
+        for rx in 0..cw {
+            let cov = entry.alpha[mrow + rx] as u32;
+            if cov > 2 {
+                let dx = entry.x0 + rx;
+                if dx < w {
+                    pixels[drow + dx] = blend_q8(pixels[drow + dx], color, (cov * sa_q8) >> 8);
+                }
+            }
+        }
+    }
 }
 
 unsafe fn rasterize_centered_mask(
@@ -1881,8 +2075,6 @@ unsafe fn present_widget(hwnd: HWND) {
                     let media_text = state.media_info.format_display();
                     if !media_text.is_empty() {
                         if let Some(scratch) = state.text_scratch.as_ref() {
-                            let mw = scratch.w as usize;
-                            let mh = scratch.h as usize;
                             let text_y = row_cy - scratch.h / 2;
                             if has_controls {
                                 let m = edge_aura_media_rects(
@@ -1908,30 +2100,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                         (pad_x, (m.prev.0 - pad_x - scale(18, dpi)).max(40))
                                     }
                                 };
-                                let (tl, tw) = rasterize_aligned_mask(
+                                draw_cached_text_alpha(
+                                    pixels,
+                                    (uw, uh),
                                     scratch,
                                     state.font_stt,
                                     &media_text,
                                     title_x,
                                     title_max_w,
                                     DT_LEFT,
-                                );
-                                let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                                composite_text_mask(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
                                     text_y,
-                                    0,
-                                    h,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
                                     (245, 248, 255),
                                     alpha,
-                                    Some((0, 0, 0)),
+                                    true,
                                 );
 
                                 if dur > 0 && show_edge_aura_time(w, dpi) {
@@ -1944,30 +2125,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                     let rx1 = gr.0 - scale(12, dpi);
                                     let right_max_w = scale(104, dpi);
                                     let rx0 = (rx1 - right_max_w).max(0);
-                                    let (rl, rw) = rasterize_aligned_mask(
+                                    draw_cached_text_alpha(
+                                        pixels,
+                                        (uw, uh),
                                         scratch,
                                         state.font_mono,
                                         &time_label,
                                         rx0,
                                         (rx1 - rx0).max(40),
                                         DT_RIGHT,
-                                    );
-                                    let rmask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                                    composite_text_mask(
-                                        pixels,
-                                        uw,
-                                        uh,
-                                        rmask,
-                                        mw,
-                                        mh,
                                         text_y,
-                                        0,
-                                        h,
-                                        (rl - 2).max(0) as usize,
-                                        (rl + rw + 2).max(0) as usize,
                                         (228, 232, 242),
                                         alpha * 0.90,
-                                        Some((0, 0, 0)),
+                                        true,
                                     );
                                 }
                             } else {
@@ -1995,30 +2165,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                     w - pad_x
                                 };
                                 let max_w = (left_lim - pad_x).max(40);
-                                let (tl, tw) = rasterize_aligned_mask(
+                                draw_cached_text_alpha(
+                                    pixels,
+                                    (uw, uh),
                                     scratch,
                                     state.font_stt,
                                     &label,
                                     pad_x,
                                     max_w,
                                     DT_LEFT,
-                                );
-                                let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                                composite_text_mask(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
                                     text_y,
-                                    0,
-                                    h,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
                                     (245, 248, 255),
                                     alpha,
-                                    Some((0, 0, 0)),
+                                    true,
                                 );
                             }
                         }
