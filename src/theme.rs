@@ -29,6 +29,49 @@ impl VizMode {
             Self::Chladni => Self::Bars,
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bars => "Спектр",
+            Self::Mirror => "Волна",
+            Self::Radial => "Пульс",
+            Self::Particles => "Искры",
+            Self::Ferrofluid => "Ферро",
+            Self::Horizon => "Рельеф",
+            Self::Chladni => "Хладни",
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Self::Bars => "Классические полосы спектра с пиками и отражением",
+            Self::Mirror => "Симметричная двойная лента с плавным эхо",
+            Self::Radial => "Круговой спектр с ударными волнами от басов",
+            Self::Particles => "Поле неоновых частиц и мягкая волна снизу",
+            Self::Ferrofluid => "Жидкий металл с бликами на саб, кик и снейр",
+            Self::Horizon => "Объёмные 3D-волны спектра с сеткой и светом",
+            Self::Chladni => "Стерео гониометр XY поверх фигур резонанса",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdaptivePool {
+    #[default]
+    All,
+    Classic,
+    Modern,
+}
+
+impl AdaptivePool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Все",
+            Self::Classic => "Классика",
+            Self::Modern => "Новые",
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,34 +102,63 @@ impl DesignSkin {
             Self::EditorialGlass => "Эдитор",
         }
     }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Self::Default => "Чистый тёмный корпус с мягкой верхней гранью",
+            Self::FieldInstrument => "Матовый металл, винты и аналоговый VU-метр dB",
+            Self::RetroCrt => "Линии развёртки, фосфор, сетка и виньетка ЭЛТ",
+            Self::EditorialGlass => "Двойная рамка, диагональный блик и чистая грань",
+        }
+    }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowForm {
     #[default]
     Card,
-    Ghost,
     EdgeAura,
     DynamicIsland,
+}
+
+impl<'de> Deserialize<'de> for WindowForm {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer).unwrap_or_default();
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "edgeaura" => Self::EdgeAura,
+            "dynamicisland" => Self::DynamicIsland,
+            // Legacy "ghost" and unknown values safely fall back to Card
+            _ => Self::Card,
+        })
+    }
 }
 
 impl WindowForm {
     pub fn next(self) -> Self {
         match self {
-            Self::Card => Self::Ghost,
-            Self::Ghost => Self::EdgeAura,
-            Self::EdgeAura => Self::DynamicIsland,
-            Self::DynamicIsland => Self::Card,
+            Self::Card => Self::DynamicIsland,
+            Self::DynamicIsland => Self::EdgeAura,
+            Self::EdgeAura => Self::Card,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Card => "Карточка",
-            Self::Ghost => "Призрак",
             Self::EdgeAura => "Кромка",
             Self::DynamicIsland => "Остров",
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Self::Card => "Обычное окно с ресайзом и магнитом к плееру",
+            Self::DynamicIsland => "Компактный виджет — можно свободно перетаскивать",
+            Self::EdgeAura => "Амбилайт-полоса над панелью задач с треком при наведении",
         }
     }
 }
@@ -285,6 +357,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub adaptive_mood: bool,
     #[serde(default)]
+    pub adaptive_pool: AdaptivePool,
+    #[serde(default)]
+    pub island_pos: Option<(i32, i32)>,
+    #[serde(default)]
     pub active_theme_pack: String,
     #[serde(default)]
     pub palette: PaletteKind,
@@ -360,6 +436,8 @@ impl Default for AppSettings {
             atmosphere_fx: true,
             speech_capsule: true,
             adaptive_mood: false,
+            adaptive_pool: AdaptivePool::All,
+            island_pos: None,
             active_theme_pack: String::new(),
             palette: PaletteKind::Aurora,
             custom_colors: CustomColors::default(),
@@ -665,10 +743,12 @@ mod tests {
         assert_eq!(DesignSkin::RetroCrt.next(), DesignSkin::EditorialGlass);
         assert_eq!(DesignSkin::EditorialGlass.next(), DesignSkin::Default);
 
-        assert_eq!(WindowForm::Card.next(), WindowForm::Ghost);
-        assert_eq!(WindowForm::Ghost.next(), WindowForm::EdgeAura);
-        assert_eq!(WindowForm::EdgeAura.next(), WindowForm::DynamicIsland);
-        assert_eq!(WindowForm::DynamicIsland.next(), WindowForm::Card);
+        assert_eq!(WindowForm::Card.next(), WindowForm::DynamicIsland);
+        assert_eq!(WindowForm::DynamicIsland.next(), WindowForm::EdgeAura);
+        assert_eq!(WindowForm::EdgeAura.next(), WindowForm::Card);
+
+        let legacy: WindowForm = serde_json::from_str("\"ghost\"").unwrap();
+        assert_eq!(legacy, WindowForm::Card);
 
         assert_eq!(PaletteKind::Aurora.next(), PaletteKind::Cyberpunk);
         assert_eq!(PaletteKind::Prism.next(), PaletteKind::Cover);
@@ -706,6 +786,8 @@ mod tests {
             atmosphere_fx: false,
             speech_capsule: true,
             adaptive_mood: true,
+            adaptive_pool: AdaptivePool::Modern,
+            island_pos: Some((640, 24)),
             active_theme_pack: "midnight_ferro".to_string(),
             palette: PaletteKind::Custom,
             custom_colors: CustomColors {

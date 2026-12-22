@@ -9,20 +9,20 @@ use crate::media::{MediaCommand, MediaInfo, MediaMonitor};
 use crate::music_ai::{MusicAi, MusicMood};
 use crate::poster::{generate_and_export_poster, PosterSpec};
 use crate::render::{
-    apply_rounded_alpha_premul_with_text_rows, composite_karaoke_mask, composite_text_mask,
-    composite_text_mask_ghost, draw_bottom_scrim, gear_button_rect, media_next_rect,
-    media_play_rect, media_prev_rect, mini_button_rect, render_frame_pixels, FrameView, FxState,
-    HoverButton, VizAiFx,
+    apply_rounded_alpha_premul_with_text_rows, blend_px, composite_karaoke_mask,
+    composite_text_mask, draw_bottom_scrim, gear_button_rect, media_next_rect, media_play_rect,
+    media_prev_rect, mini_button_rect, render_frame_pixels_with_crossfade, sd_round_rect,
+    FrameView, FxState, HoverButton, VizAiFx,
 };
 use crate::scene_pack::{
-    ensure_themes_dir_with_readme, load_theme_packs, select_adaptive_mode, ScenePack,
-    SceneReactivity,
+    ensure_themes_dir_with_readme, load_theme_packs, mood_reason_label, select_adaptive_mode,
+    ScenePack, SceneReactivity,
 };
-use crate::scenes::{draw_instrumental_bloom, timeline_seek_ms};
+use crate::scenes::{anticipation_timeline_rect, draw_instrumental_bloom, timeline_seek_ms};
 use crate::settings_ui;
 use crate::theme::{
-    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, DesignSkin, PaletteKind, SttProvider,
-    VizMode, WindowForm,
+    lerp_rgb, rgb, AdaptivePool, AppSettings, CustomColors, DancerSide, DesignSkin, PaletteKind,
+    SttProvider, VizMode, WindowForm,
 };
 use crate::track_intel::{
     normalize_track_key, AiTrackProfiler, TimelineSnapshot, TrackMemoryStore,
@@ -206,8 +206,16 @@ struct AppState {
     speech_morph: f32,
     island_expand: f32,
     island_upcoming: bool,
+    edge_aura_h: f32,
+    timeline_hover: f32,
+    timeline_hover_x: Option<i32>,
     instrumental_fade: f32,
     adaptive_mode_override: Option<VizMode>,
+    adaptive_candidate_mood: Option<(MusicMood, Instant)>,
+    adaptive_reason: String,
+    adaptive_variation: u8,
+    adaptive_crossfade: Option<(VizMode, f32)>,
+    crossfade_buf: Vec<u32>,
     last_adaptive_switch: Instant,
     saved_card_geom: Option<(i32, i32, i32, i32)>,
     last_poster_status: String,
@@ -333,8 +341,16 @@ impl AppState {
             speech_morph: 0.0,
             island_expand: 0.0,
             island_upcoming: false,
+            edge_aura_h: 18.0,
+            timeline_hover: 0.0,
+            timeline_hover_x: None,
             instrumental_fade: 0.0,
             adaptive_mode_override: None,
+            adaptive_candidate_mood: None,
+            adaptive_reason: String::new(),
+            adaptive_variation: 0,
+            adaptive_crossfade: None,
+            crossfade_buf: Vec::new(),
             last_adaptive_switch: now,
             saved_card_geom: None,
             last_poster_status: String::new(),
@@ -418,10 +434,28 @@ pub fn save_settings() {
     with_state(|s| s.save());
 }
 
+fn format_mm_ss(ms: u64) -> String {
+    let total_s = ms / 1000;
+    let m = total_s / 60;
+    let s = total_s % 60;
+    format!("{m}:{s:02}")
+}
+
 pub fn set_mode(mode: VizMode) {
     with_state(|s| {
+        let prev = if s.settings.adaptive_mood {
+            s.adaptive_mode_override.unwrap_or(s.settings.mode)
+        } else {
+            s.settings.mode
+        };
+        if prev != mode {
+            s.adaptive_crossfade = Some((prev, 1.0));
+        }
         s.settings.mode = mode;
         s.adaptive_mode_override = None;
+        s.adaptive_candidate_mood = None;
+        s.adaptive_reason = "вручную".to_string();
+        s.last_adaptive_switch = Instant::now();
         s.save();
     });
 }
@@ -435,12 +469,12 @@ pub fn set_skin(skin: DesignSkin) {
 
 pub fn set_window_form(form: WindowForm) {
     with_state(|s| {
-        if matches!(s.settings.window_form, WindowForm::Card | WindowForm::Ghost)
+        if s.settings.window_form == WindowForm::Card
             && matches!(form, WindowForm::EdgeAura | WindowForm::DynamicIsland)
         {
             s.saved_card_geom = Some((s.win_x, s.win_y, s.win_w, s.win_h));
         } else if matches!(s.settings.window_form, WindowForm::EdgeAura | WindowForm::DynamicIsland)
-            && matches!(form, WindowForm::Card | WindowForm::Ghost)
+            && form == WindowForm::Card
         {
             if let Some((gx, gy, gw, gh)) = s.saved_card_geom.take() {
                 s.win_x = gx;
@@ -450,6 +484,13 @@ pub fn set_window_form(form: WindowForm) {
             }
         }
         s.settings.window_form = form;
+        s.save();
+    });
+}
+
+pub fn reset_island_position() {
+    with_state(|s| {
+        s.settings.island_pos = None;
         s.save();
     });
 }
@@ -498,12 +539,42 @@ pub fn set_speech_capsule(enabled: bool) {
 pub fn set_adaptive_mood(enabled: bool) {
     with_state(|s| {
         s.settings.adaptive_mood = enabled;
+        s.adaptive_candidate_mood = None;
         if !enabled {
             s.adaptive_mode_override = None;
+            s.adaptive_reason.clear();
+        } else {
+            s.last_adaptive_switch = Instant::now();
+            s.adaptive_reason = "анализ...".to_string();
         }
         sync_mir_state(s);
         s.save();
     });
+}
+
+pub fn set_adaptive_pool(pool: AdaptivePool) {
+    with_state(|s| {
+        s.settings.adaptive_pool = pool;
+        s.adaptive_candidate_mood = None;
+        s.last_adaptive_switch = Instant::now();
+        s.save();
+    });
+}
+
+pub fn adaptive_status_label() -> String {
+    with_state(|s| {
+        if !s.settings.adaptive_mood {
+            "Плавный кроссфейд по настроению трека".to_string()
+        } else {
+            let eff = s.adaptive_mode_override.unwrap_or(s.settings.mode);
+            if s.adaptive_reason.is_empty() {
+                format!("Сейчас: {}", eff.label())
+            } else {
+                format!("Сейчас: {} ({})", eff.label(), s.adaptive_reason)
+            }
+        }
+    })
+    .unwrap_or_else(|| "Плавный кроссфейд по настроению трека".to_string())
 }
 
 pub fn open_theme_packs_folder() {
@@ -1339,7 +1410,6 @@ unsafe fn present_widget(hwnd: HWND) {
         } else {
             state.settings.custom_colors
         };
-        let is_ghost = state.settings.window_form == WindowForm::Ghost;
         let is_edge = state.settings.window_form == WindowForm::EdgeAura;
         let is_collapsed_island =
             state.settings.window_form == WindowForm::DynamicIsland && state.island_expand < 0.35;
@@ -1363,6 +1433,8 @@ unsafe fn present_widget(hwnd: HWND) {
             mini_mode: state.settings.mini_mode,
             atmosphere_fx: state.settings.atmosphere_fx,
             anticipation_timeline: state.settings.anticipation_timeline,
+            timeline_hover: state.timeline_hover,
+            timeline_hover_x: state.timeline_hover_x,
             timeline: &state.timeline_snap,
             reactivity: state.active_reactivity,
             speech_morph: if state.settings.speech_capsule {
@@ -1384,13 +1456,65 @@ unsafe fn present_widget(hwnd: HWND) {
                 None
             },
         };
-        render_frame_pixels(pixels, w as usize, h as usize, &view);
+        let xfade = state
+            .adaptive_crossfade
+            .map(|(m, a)| (m, a, &mut state.crossfade_buf));
+        render_frame_pixels_with_crossfade(pixels, w as usize, h as usize, &view, xfade);
 
         let pal = state.settings.palette.colors_with_custom(eff_custom);
         let uw = w as usize;
         let uh = h as usize;
 
         if is_edge {
+            if state.settings.show_media
+                && state.edge_aura_h >= scale(30, dpi) as f32
+                && state.hover_anim > 0.25
+            {
+                let media_text = state.media_info.format_display();
+                if !media_text.is_empty() {
+                    if let Some(scratch) = state.text_scratch.as_ref() {
+                        let dur = state.media_info.duration_ms.max(state.timeline_snap.duration_ms);
+                        let label = if dur > 0 {
+                            format!(
+                                "{media_text}  ·  {} / {}",
+                                format_mm_ss(state.media_info.estimated_position_ms()),
+                                format_mm_ss(dur)
+                            )
+                        } else {
+                            media_text
+                        };
+                        let pad_x = scale(24, dpi);
+                        let max_w = (w - pad_x * 2).max(40);
+                        let (tl, tw) = rasterize_centered_mask(
+                            scratch,
+                            state.font_stt,
+                            &label,
+                            pad_x,
+                            max_w,
+                        );
+                        let mw = scratch.w as usize;
+                        let mh = scratch.h as usize;
+                        let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                        let alpha = ((state.hover_anim - 0.25) / 0.75).clamp(0.0, 1.0) * 0.95;
+                        composite_text_mask(
+                            pixels,
+                            uw,
+                            uh,
+                            mask,
+                            mw,
+                            mh,
+                            h / 2 - scratch.h / 2 + scale(4, dpi),
+                            0,
+                            h,
+                            (tl - 2).max(0) as usize,
+                            (tl + tw + 2).max(0) as usize,
+                            (245, 248, 255),
+                            alpha,
+                            Some((0, 0, 0)),
+                        );
+                    }
+                }
+            }
             let pt_dst = POINT { x: state.win_x, y: state.win_y };
             let size = SIZE { cx: w, cy: h };
             let pt_src = POINT { x: 0, y: 0 };
@@ -1458,41 +1582,23 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            if is_ghost {
-                                composite_text_mask_ghost(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    dst_y0,
-                                    stage_top,
-                                    clip_y1,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
-                                    pal.text,
-                                    0.95,
-                                );
-                            } else {
-                                composite_karaoke_mask(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    dst_y0,
-                                    stage_top,
-                                    clip_y1,
-                                    tl as f32,
-                                    tw as f32,
-                                    state.lyric_window.progress,
-                                    1.0,
-                                    scale_f,
-                                    pal,
-                                );
-                            }
+                            composite_karaoke_mask(
+                                pixels,
+                                uw,
+                                uh,
+                                mask,
+                                mw,
+                                mh,
+                                dst_y0,
+                                stage_top,
+                                clip_y1,
+                                tl as f32,
+                                tw as f32,
+                                state.lyric_window.progress,
+                                1.0,
+                                scale_f,
+                                pal,
+                            );
                         } else {
                             let (tl, tw) = rasterize_centered_mask(
                                 scratch,
@@ -1502,40 +1608,22 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            if is_ghost {
-                                composite_text_mask_ghost(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    dst_y0,
-                                    stage_top,
-                                    clip_y1,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
-                                    pal.text,
-                                    0.45,
-                                );
-                            } else {
-                                composite_text_mask(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    dst_y0,
-                                    stage_top,
-                                    clip_y1,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
-                                    pal.text,
-                                    0.36,
-                                    Some(pal.bg),
-                                );
-                            }
+                            composite_text_mask(
+                                pixels,
+                                uw,
+                                uh,
+                                mask,
+                                mw,
+                                mh,
+                                dst_y0,
+                                stage_top,
+                                clip_y1,
+                                (tl - 2).max(0) as usize,
+                                (tl + tw + 2).max(0) as usize,
+                                pal.text,
+                                0.36,
+                                Some(pal.bg),
+                            );
                         }
                     } else {
                         let sc = state.lyric_scroll.clamp(0.0, 1.0);
@@ -1555,40 +1643,22 @@ unsafe fn present_widget(hwnd: HWND) {
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
                             let alpha = (0.28 * (1.0 - sc * 0.45)).clamp(0.0, 1.0);
-                            if is_ghost {
-                                composite_text_mask_ghost(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    py - scratch.h / 2,
-                                    stage_top,
-                                    clip_y1,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
-                                    pal.text,
-                                    alpha,
-                                );
-                            } else {
-                                composite_text_mask(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    py - scratch.h / 2,
-                                    stage_top,
-                                    clip_y1,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
-                                    pal.text,
-                                    alpha,
-                                    None,
-                                );
-                            }
+                            composite_text_mask(
+                                pixels,
+                                uw,
+                                uh,
+                                mask,
+                                mw,
+                                mh,
+                                py - scratch.h / 2,
+                                stage_top,
+                                clip_y1,
+                                (tl - 2).max(0) as usize,
+                                (tl + tw + 2).max(0) as usize,
+                                pal.text,
+                                alpha,
+                                None,
+                            );
                         }
 
                         if !cur.is_empty() {
@@ -1614,23 +1684,7 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            if is_ghost {
-                                composite_text_mask_ghost(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    cy - scratch.h / 2,
-                                    stage_top,
-                                    clip_y1,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
-                                    lerp_rgb(pal.text, pal.accent, state.lyric_window.word_pulse * 0.45),
-                                    0.96,
-                                );
-                            } else if state.settings.living_lyrics
+                            if state.settings.living_lyrics
                                 && !state.lyric_window.words_progress.is_empty()
                                 && state.lyric_window.words_progress.len() <= 14
                             {
@@ -1730,40 +1784,22 @@ unsafe fn present_widget(hwnd: HWND) {
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
                             let alpha = (0.30 * enter).clamp(0.0, 1.0);
-                            if is_ghost {
-                                composite_text_mask_ghost(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    ny - scratch.h / 2,
-                                    stage_top,
-                                    clip_y1,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
-                                    pal.text,
-                                    alpha,
-                                );
-                            } else {
-                                composite_text_mask(
-                                    pixels,
-                                    uw,
-                                    uh,
-                                    mask,
-                                    mw,
-                                    mh,
-                                    ny - scratch.h / 2,
-                                    stage_top,
-                                    clip_y1,
-                                    (tl - 2).max(0) as usize,
-                                    (tl + tw + 2).max(0) as usize,
-                                    pal.text,
-                                    alpha,
-                                    None,
-                                );
-                            }
+                            composite_text_mask(
+                                pixels,
+                                uw,
+                                uh,
+                                mask,
+                                mw,
+                                mh,
+                                ny - scratch.h / 2,
+                                stage_top,
+                                clip_y1,
+                                (tl - 2).max(0) as usize,
+                                (tl + tw + 2).max(0) as usize,
+                                pal.text,
+                                alpha,
+                                None,
+                            );
                         }
                     }
                 }
@@ -1776,9 +1812,7 @@ unsafe fn present_widget(hwnd: HWND) {
             && !is_collapsed_island
             && h >= scale(120, dpi);
         if show_bottom_stt {
-            if !is_ghost {
-                draw_bottom_scrim(pixels, uw, uh, pal, scale_f);
-            }
+            draw_bottom_scrim(pixels, uw, uh, pal, scale_f);
             if let Some(scratch) = state.text_scratch.as_ref() {
                 let pad_x = scale(18, dpi);
                 let max_w = (w - pad_x * 2).max(20);
@@ -1792,41 +1826,130 @@ unsafe fn present_widget(hwnd: HWND) {
                 let mw = scratch.w as usize;
                 let mh = scratch.h as usize;
                 let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                let cy = h - scale(if state.settings.anticipation_timeline { 32 } else { 19 }, dpi);
+                let cy = h - scale(if state.settings.anticipation_timeline { 36 } else { 19 }, dpi);
                 let col = lerp_rgb(pal.text, pal.accent, 0.35);
-                if is_ghost {
-                    composite_text_mask_ghost(
-                        pixels,
-                        uw,
-                        uh,
-                        mask,
-                        mw,
-                        mh,
-                        cy - scratch.h / 2,
-                        h - scale(54, dpi),
-                        h,
-                        (tl - 2).max(0) as usize,
-                        (tl + tw + 2).max(0) as usize,
-                        col,
-                        0.96,
-                    );
+                composite_text_mask(
+                    pixels,
+                    uw,
+                    uh,
+                    mask,
+                    mw,
+                    mh,
+                    cy - scratch.h / 2,
+                    h - scale(60, dpi),
+                    h,
+                    (tl - 2).max(0) as usize,
+                    (tl + tw + 2).max(0) as usize,
+                    col,
+                    0.96,
+                    Some(pal.bg),
+                );
+            }
+        }
+
+        // Real visible DROP countdown badge + interactive timeline hover timestamp tooltip
+        if state.settings.anticipation_timeline && !is_collapsed_island && h >= scale(110, dpi) {
+            if let Some(scratch) = state.text_scratch.as_ref() {
+                let (tl_l, _tl_t, tl_r, _tl_b) = anticipation_timeline_rect(w, h, dpi);
+                let tw_f = (tl_r - tl_l).max(1) as f32;
+                let dur = state.media_info.duration_ms.max(state.timeline_snap.duration_ms);
+                let badge_info = if let Some(eta) = state.viz_ai_fx.drop_eta_sec.filter(|e| (0.0..=3.8).contains(e)) {
+                    let frac = if dur > 0 {
+                        (state.viz_ai_fx.track_pos_ms as f32 / dur as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let cx = tl_l as f32 + frac * tw_f;
+                    let urgency = (1.0 - eta / 3.8).clamp(0.0, 1.0);
+                    let col = lerp_rgb(pal.stop_b, (255, 232, 160), urgency);
+                    Some((format!("DROP {:.1}с", eta.max(0.0)), cx, col, true))
+                } else if state.timeline_hover > 0.35 && dur > 0 {
+                    if let Some(hx) = state.timeline_hover_x.filter(|&x| x >= tl_l && x <= tl_r) {
+                        let frac = ((hx - tl_l) as f32 / tw_f).clamp(0.0, 1.0);
+                        let hover_ms = (frac as f64 * dur as f64).round() as u64;
+                        let near_drop = state
+                            .timeline_snap
+                            .drop_markers_ms
+                            .iter()
+                            .any(|&dm| (dm as i64 - hover_ms as i64).abs() <= 3_500);
+                        let in_chorus = state
+                            .timeline_snap
+                            .chorus_spans
+                            .iter()
+                            .any(|&(s, e)| hover_ms >= s && hover_ms <= e);
+                        let lbl = if near_drop {
+                            format!("Дроп · {}", format_mm_ss(hover_ms))
+                        } else if in_chorus {
+                            format!("Припев · {}", format_mm_ss(hover_ms))
+                        } else {
+                            format!("{} / {}", format_mm_ss(hover_ms), format_mm_ss(dur))
+                        };
+                        let col = if near_drop { (255, 232, 168) } else { pal.text };
+                        Some((lbl, hx as f32, col, false))
+                    } else {
+                        None
+                    }
                 } else {
-                    composite_text_mask(
-                        pixels,
-                        uw,
-                        uh,
-                        mask,
-                        mw,
-                        mh,
-                        cy - scratch.h / 2,
-                        h - scale(54, dpi),
-                        h,
-                        (tl - 2).max(0) as usize,
-                        (tl + tw + 2).max(0) as usize,
-                        col,
-                        0.96,
-                        Some(pal.bg),
+                    None
+                };
+
+                if let Some((text, target_cx, accent_col, is_drop)) = badge_info {
+                    let (ml, mw_t) = rasterize_centered_mask(
+                        scratch,
+                        state.font_stt,
+                        &text,
+                        scale(10, dpi),
+                        (w - scale(20, dpi)).max(40),
                     );
+                    let mw = scratch.w as usize;
+                    let mh = scratch.h as usize;
+                    let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                    let pill_pad_x = scale(8, dpi) as f32;
+                    let pill_w = mw_t as f32 + pill_pad_x * 2.0;
+                    let pill_h = scale(20, dpi) as f32;
+                    let pill_cx = target_cx.clamp(
+                        scale(12, dpi) as f32 + pill_w * 0.5,
+                        (w - scale(12, dpi)) as f32 - pill_w * 0.5,
+                    );
+                    let bar_top = h as f32 - (10.0 + state.timeline_hover * 16.0) * scale_f;
+                    let pill_cy = (bar_top - pill_h * 0.5 - 6.0 * scale_f).max(scale(48, dpi) as f32);
+                    let p_hw = pill_w * 0.5;
+                    let p_hh = pill_h * 0.5;
+                    let py0 = (pill_cy - p_hh - 1.5).floor().max(0.0) as i32;
+                    let py1 = (pill_cy + p_hh + 1.5).ceil().min(h as f32 - 1.0) as i32;
+                    let px0 = (pill_cx - p_hw - 1.5).floor().max(0.0) as i32;
+                    let px1 = (pill_cx + p_hw + 1.5).ceil().min(w as f32 - 1.0) as i32;
+                    let bg_col = if is_drop { lerp_rgb(pal.bg, pal.stop_b, 0.25) } else { pal.bg };
+                    let bdr_col = if is_drop { accent_col } else { pal.border };
+                    let bg_a = if is_drop { 0.88 } else { 0.82 * state.timeline_hover.clamp(0.0, 1.0) };
+                    for yy in py0..=py1 {
+                        for xx in px0..=px1 {
+                            let d = sd_round_rect(xx as f32 + 0.5, yy as f32 + 0.5, pill_cx, pill_cy, p_hw, p_hh, p_hh);
+                            if d < 0.8 {
+                                blend_px(pixels, uw, uh, xx, yy, bg_col, (0.8 - d).clamp(0.0, 1.0) * bg_a);
+                            }
+                            if d.abs() < 0.9 {
+                                blend_px(pixels, uw, uh, xx, yy, bdr_col, (1.0 - d.abs() / 0.9) * bg_a);
+                            }
+                        }
+                    }
+                    let mask_cx = ml as f32 + mw_t as f32 * 0.5;
+                    let shift_x = (pill_cx - mask_cx).round() as i32;
+                    let dst_y0 = (pill_cy - scratch.h as f32 * 0.5).round() as i32;
+                    let text_a = if is_drop { 0.98 } else { 0.95 * state.timeline_hover.clamp(0.0, 1.0) };
+                    for my in 0..mh {
+                        let dy = dst_y0 + my as i32;
+                        if dy < 0 || dy >= h {
+                            continue;
+                        }
+                        let mrow = my * mw;
+                        for mx in (ml - 1).max(0) as usize..(ml + mw_t + 2).max(0).min(mw as i32) as usize {
+                            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+                            if cov > 0.01 {
+                                blend_px(pixels, uw, uh, mx as i32 + shift_x, dy, accent_col, cov * text_a);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1834,7 +1957,7 @@ unsafe fn present_widget(hwnd: HWND) {
         // Clean Now Playing track ONLY
         let media_text = state.media_info.format_display();
         let drew_media = state.settings.show_media && !media_text.is_empty();
-        if drew_media && !is_ghost {
+        if drew_media {
             SetBkMode(surf.dc, TRANSPARENT as i32);
 
             let left_anchor = if is_collapsed_island {
@@ -1882,24 +2005,22 @@ unsafe fn present_widget(hwnd: HWND) {
             SelectObject(surf.dc, old_f);
         }
 
-        // Smooth sub-pixel premultiplied rounded corners AFTER GDI text drawing (skipped in Ghost mode)
-        if !is_ghost {
-            let radius = if state.settings.window_form == WindowForm::DynamicIsland {
-                (h as f32 * 0.48).min(24.0 * scale_f)
+        // Smooth sub-pixel premultiplied rounded corners AFTER GDI text drawing
+        let radius = if state.settings.window_form == WindowForm::DynamicIsland {
+            (h as f32 * 0.48).min(24.0 * scale_f)
+        } else {
+            (18.0 * scale_f).min((w.min(h) as f32) * 0.45)
+        };
+        let text_rows = if drew_media {
+            if is_collapsed_island {
+                h as usize
             } else {
-                (18.0 * scale_f).min((w.min(h) as f32) * 0.45)
-            };
-            let text_rows = if drew_media {
-                if is_collapsed_island {
-                    h as usize
-                } else {
-                    scale(38, dpi) as usize
-                }
-            } else {
-                0
-            };
-            apply_rounded_alpha_premul_with_text_rows(pixels, uw, uh, radius, text_rows);
-        }
+                scale(38, dpi) as usize
+            }
+        } else {
+            0
+        };
+        apply_rounded_alpha_premul_with_text_rows(pixels, uw, uh, radius, text_rows);
 
         let pt_dst = POINT { x: state.win_x, y: state.win_y };
         let size = SIZE { cx: w, cy: h };
@@ -1989,6 +2110,40 @@ fn tick_frame(hwnd: HWND) -> f32 {
         let target_anim = if hovered { 1.0 } else { 0.0 };
         let k = 1.0 - (-16.0 * dt).exp();
         state.hover_anim += (target_anim - state.hover_anim) * k;
+
+        // Smooth crossfade decay for mode transitions
+        if let Some((pm, mut pa)) = state.adaptive_crossfade {
+            pa -= dt / 0.72;
+            state.adaptive_crossfade = if pa <= 0.01 { None } else { Some((pm, pa)) };
+        }
+
+        // Smooth Anticipation Timeline hover expand & scrub cursor tracking
+        let is_edge_now = state.settings.window_form == WindowForm::EdgeAura;
+        let is_coll_now =
+            state.settings.window_form == WindowForm::DynamicIsland && state.island_expand < 0.35;
+        let mut tl_hov_target = 0.0f32;
+        let mut tl_hx: Option<i32> = None;
+        if state.settings.anticipation_timeline && !is_edge_now && !is_coll_now && hovered {
+            let mut cpt = POINT { x: 0, y: 0 };
+            if unsafe { GetCursorPos(&mut cpt) != 0 && ScreenToClient(hwnd, &mut cpt) != 0 } {
+                let (tl_l, tl_t, tl_r, tl_b) =
+                    anticipation_timeline_rect(state.win_w, state.win_h, dpi);
+                if cpt.x >= tl_l - scale(8, dpi)
+                    && cpt.x <= tl_r + scale(8, dpi)
+                    && cpt.y >= tl_t - scale(6, dpi)
+                    && cpt.y <= tl_b + scale(4, dpi)
+                {
+                    tl_hov_target = 1.0;
+                    tl_hx = Some(cpt.x.clamp(tl_l, tl_r));
+                }
+            }
+        }
+        state.timeline_hover += (tl_hov_target - state.timeline_hover) * (1.0 - (-11.0 * dt).exp());
+        if tl_hx.is_some() {
+            state.timeline_hover_x = tl_hx;
+        } else if state.timeline_hover < 0.03 {
+            state.timeline_hover_x = None;
+        }
 
         let (sr, active, _) = state
             .audio
@@ -2300,21 +2455,39 @@ fn tick_frame(hwnd: HWND) -> f32 {
             };
             state.instrumental_fade += (inst_target - state.instrumental_fade) * (1.0 - (-4.0 * dt).exp());
 
-            // Adaptive Mood Director (gentle 12-second hysteresis so modes never flicker)
-            if state.settings.adaptive_mood
-                && !telemetry.is_silent
-                && now.duration_since(state.last_adaptive_switch).as_secs_f32() >= 12.0
-            {
-                let cur_m = state.adaptive_mode_override.unwrap_or(state.settings.mode);
-                let next_m = select_adaptive_mode(
-                    telemetry.energy_class_hint,
-                    telemetry.mood,
-                    cur_m,
-                    telemetry.energy,
-                );
-                if next_m != cur_m {
-                    state.adaptive_mode_override = Some(next_m);
-                    state.last_adaptive_switch = now;
+            // Adaptive Mood Director: mood debounce (2.0s) + musical boundary + 14s cooldown + crossfade
+            if state.settings.adaptive_mood && !telemetry.is_silent {
+                let held_secs = match state.adaptive_candidate_mood {
+                    Some((m, since)) if m == telemetry.mood => {
+                        now.duration_since(since).as_secs_f32()
+                    }
+                    _ => {
+                        state.adaptive_candidate_mood = Some((telemetry.mood, now));
+                        0.0
+                    }
+                };
+                let cooldown_ok = now.duration_since(state.last_adaptive_switch).as_secs_f32() >= 14.0;
+                let boundary_ok = telemetry.drop_erupted
+                    || (telemetry.kick_hit && telemetry.bar_phase < 0.25)
+                    || telemetry.in_chorus
+                    || held_secs >= 4.5;
+                if cooldown_ok && held_secs >= 2.0 && boundary_ok {
+                    let cur_m = state.adaptive_mode_override.unwrap_or(state.settings.mode);
+                    let next_m = select_adaptive_mode(
+                        telemetry.energy_class_hint,
+                        telemetry.mood,
+                        cur_m,
+                        telemetry.energy,
+                        state.settings.adaptive_pool,
+                        state.adaptive_variation,
+                    );
+                    if next_m != cur_m {
+                        state.adaptive_crossfade = Some((cur_m, 1.0));
+                        state.adaptive_mode_override = Some(next_m);
+                        state.adaptive_reason = mood_reason_label(telemetry.mood).to_string();
+                        state.adaptive_variation = state.adaptive_variation.wrapping_add(1);
+                        state.last_adaptive_switch = now;
+                    }
                 }
             }
 
@@ -2353,7 +2526,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 .step_scene_state(dt, &state.analyzer.bands, state.viz_ai_fx, false);
         }
 
-        // Spatial window geometry sync (EdgeAura / DynamicIsland / Dock-to-Player)
+        // Spatial window geometry sync (EdgeAura / freely draggable DynamicIsland / Dock-to-Player)
         if state.drag == DragAction::None {
             let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
             let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
@@ -2363,11 +2536,13 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 let work = mi.rcWork;
                 match state.settings.window_form {
                     WindowForm::EdgeAura => {
-                        let aura_h = if state.hovered {
-                            scale(44, dpi)
+                        let target_h = if state.hovered {
+                            scale(46, dpi) as f32
                         } else {
-                            scale(18, dpi)
+                            scale(18, dpi) as f32
                         };
+                        state.edge_aura_h += (target_h - state.edge_aura_h) * (1.0 - (-12.0 * dt).exp());
+                        let aura_h = state.edge_aura_h.round().max(12.0) as i32;
                         state.win_x = work.left;
                         state.win_w = (work.right - work.left).max(200);
                         state.win_h = aura_h;
@@ -2376,16 +2551,30 @@ fn tick_frame(hwnd: HWND) -> f32 {
                     WindowForm::DynamicIsland => {
                         let target_exp = if state.hovered || state.island_upcoming { 1.0 } else { 0.0 };
                         state.island_expand += (target_exp - state.island_expand) * (1.0 - (-9.0 * dt).exp());
-                        let ew = scale(268, dpi) as f32
-                            + (scale(492, dpi) - scale(268, dpi)) as f32 * state.island_expand;
-                        let eh = scale(42, dpi) as f32
-                            + (scale(174, dpi) - scale(42, dpi)) as f32 * state.island_expand;
+                        let coll_w = scale(268, dpi) as f32;
+                        let coll_h = scale(42, dpi) as f32;
+                        let ew = coll_w + (scale(492, dpi) as f32 - coll_w) * state.island_expand;
+                        let eh = coll_h + (scale(178, dpi) as f32 - coll_h) * state.island_expand;
                         state.win_w = ew.round() as i32;
                         state.win_h = eh.round() as i32;
-                        state.win_x = work.left + ((work.right - work.left) - state.win_w) / 2;
-                        state.win_y = work.top + scale(10, dpi);
+
+                        let default_cx = work.left + (work.right - work.left) / 2;
+                        let default_y = work.top + scale(10, dpi);
+                        let (cx, ay) = state.settings.island_pos.unwrap_or((default_cx, default_y));
+                        state.win_x = (cx - state.win_w / 2)
+                            .clamp(work.left + 8, (work.right - state.win_w - 8).max(work.left + 8));
+                        // Expand upward when user placed the island in the lower half of the screen
+                        let work_mid_y = (work.top + work.bottom) / 2;
+                        let coll_hi = coll_h.round() as i32;
+                        let raw_y = if ay + coll_hi / 2 > work_mid_y {
+                            ay + coll_hi - state.win_h
+                        } else {
+                            ay
+                        };
+                        state.win_y = raw_y
+                            .clamp(work.top + 8, (work.bottom - state.win_h - 8).max(work.top + 8));
                     }
-                    WindowForm::Card | WindowForm::Ghost => {
+                    WindowForm::Card => {
                         state.island_expand = 1.0;
                         if state.settings.dock_to_player {
                             if let Some((pl, pt, pr, pb)) = state.media_info.window_rect {
@@ -2502,7 +2691,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_SETCURSOR => {
-            let (mini, ct, anim, w, h, show_mc, j_on, d_on) = with_state(|s| {
+            let (mini, ct, anim, w, h, show_mc, j_on, d_on, form, tl_on) = with_state(|s| {
                 (
                     s.settings.mini_mode,
                     s.settings.click_through,
@@ -2512,9 +2701,11 @@ unsafe extern "system" fn wnd_proc(
                     s.settings.show_media_controls,
                     s.settings.joker_mode,
                     s.settings.dancer_mode,
+                    s.settings.window_form,
+                    s.settings.anticipation_timeline,
                 )
             })
-            .unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false));
+            .unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, WindowForm::Card, true));
             if ct {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
@@ -2522,7 +2713,8 @@ unsafe extern "system" fn wnd_proc(
             if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
                 let dpi = DPI_CELL.with(Cell::get);
                 let scale_f = dpi.max(72) as f32 / 96.0;
-                let on_btn = anim > 0.25
+                let on_btn = form != WindowForm::EdgeAura
+                    && anim > 0.25
                     && (rect_hit(gear_button_rect(w, dpi, anim), pt.x, pt.y)
                         || rect_hit(mini_button_rect(w, dpi, anim), pt.x, pt.y)
                         || (show_mc
@@ -2530,7 +2722,15 @@ unsafe extern "system" fn wnd_proc(
                             && (rect_hit(media_next_rect(w, dpi, anim), pt.x, pt.y)
                                 || rect_hit(media_play_rect(w, dpi, anim), pt.x, pt.y)
                                 || rect_hit(media_prev_rect(w, dpi, anim), pt.x, pt.y))));
-                let edge = hit_test_resize_edge(pt.x, pt.y, w, h, dpi, mini);
+                let on_timeline = tl_on
+                    && form != WindowForm::EdgeAura
+                    && h >= scale(110, dpi)
+                    && rect_hit(anticipation_timeline_rect(w, h, dpi), pt.x, pt.y);
+                let edge = if form == WindowForm::Card {
+                    hit_test_resize_edge(pt.x, pt.y, w, h, dpi, mini)
+                } else {
+                    ResizeEdge::None
+                };
                 let on_char = edge == ResizeEdge::None
                     && (j_on || d_on)
                     && with_state(|s| {
@@ -2540,7 +2740,7 @@ unsafe extern "system" fn wnd_proc(
                             || (j_on && s.joker.hit_test(pt.x as f32, pt.y as f32, uw, uh, scale_f))
                     })
                     .unwrap_or(false);
-                let cur_id = if on_btn || on_char {
+                let cur_id = if on_btn || on_char || on_timeline {
                     IDC_HAND
                 } else {
                     match edge {
@@ -2638,7 +2838,12 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
 
-            let edge = hit_test_resize_edge(cpt.x, cpt.y, w, h, dpi, mini);
+            let form_now = with_state(|s| s.settings.window_form).unwrap_or(WindowForm::Card);
+            let edge = if form_now == WindowForm::Card {
+                hit_test_resize_edge(cpt.x, cpt.y, w, h, dpi, mini)
+            } else {
+                ResizeEdge::None
+            };
             let action = if edge != ResizeEdge::None {
                 DragAction::Resize {
                     edge,
@@ -2776,6 +2981,32 @@ unsafe extern "system" fn wnd_proc(
                         s.save();
                         need_sync = true;
                     }
+                    DragAction::Move { .. } if s.settings.window_form == WindowForm::DynamicIsland => {
+                        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                        let mut cx = s.win_x + s.win_w / 2;
+                        let mut ay = s.win_y;
+                        if !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut mi) != 0 } {
+                            let work = mi.rcWork;
+                            let snap = scale(18, dpi);
+                            let coll_h = scale(42, dpi);
+                            let mid_x = work.left + (work.right - work.left) / 2;
+                            let work_mid_y = (work.top + work.bottom) / 2;
+                            if (cx - mid_x).abs() <= snap {
+                                cx = mid_x;
+                            }
+                            if (s.win_y - (work.top + scale(10, dpi))).abs() <= snap {
+                                ay = work.top + scale(10, dpi);
+                            } else if ((s.win_y + s.win_h) - (work.bottom - scale(10, dpi))).abs() <= snap {
+                                ay = work.bottom - scale(10, dpi) - coll_h;
+                            } else if s.win_y + s.win_h / 2 > work_mid_y {
+                                ay = s.win_y + s.win_h - coll_h;
+                            }
+                        }
+                        s.settings.island_pos = Some((cx, ay));
+                        s.save();
+                    }
                     _ => {}
                 }
                 (prev != DragAction::None, need_sync)
@@ -2823,12 +3054,9 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONDBLCLK => {
-            let next = with_state(|s| {
-                s.settings.mode = s.settings.mode.next();
-                s.save();
-                s.settings.mode
-            });
-            if next.is_some() {
+            let next = with_state(|s| s.settings.mode.next());
+            if let Some(m) = next {
+                set_mode(m);
                 settings_ui::sync_settings_ui();
             }
             0

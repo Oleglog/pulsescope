@@ -13,7 +13,7 @@ use std::f32::consts::PI;
 
 const MAX_PARTICLES: usize = 52;
 const MAX_RINGS: usize = 4;
-const HORIZON_LAYERS: usize = 12;
+const HORIZON_LAYERS: usize = 20;
 
 #[derive(Clone, Copy)]
 struct Particle {
@@ -234,6 +234,8 @@ pub struct FrameView<'a> {
     pub mini_mode: bool,
     pub atmosphere_fx: bool,
     pub anticipation_timeline: bool,
+    pub timeline_hover: f32,
+    pub timeline_hover_x: Option<i32>,
     pub timeline: &'a TimelineSnapshot,
     pub reactivity: SceneReactivity,
     pub speech_morph: f32,
@@ -499,11 +501,11 @@ fn draw_ambient_glow(
     }
 }
 
-fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
+fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32, timeline_reserve: f32) {
     let compact = (h as f32) < 150.0 * scale_f;
     let pad_x = if compact { 14.0 } else { 22.0 } * scale_f;
     let pad_top = if compact { 30.0 } else { 44.0 } * scale_f;
-    let pad_bottom = if compact { 14.0 } else { 28.0 } * scale_f;
+    let pad_bottom = (if compact { 14.0 } else { 28.0 }) * scale_f + timeline_reserve;
     let area_w = (w as f32 - pad_x * 2.0).max(20.0);
     let area_h = (h as f32 - pad_top - pad_bottom).max(20.0);
     let base_y = h as f32 - pad_bottom;
@@ -667,12 +669,13 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
     }
 }
 
-fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
-    let compact = (h as f32) < 150.0 * scale_f;
+fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32, timeline_reserve: f32) {
+    let avail_h = (h as f32 - timeline_reserve).max(40.0);
+    let compact = avail_h < 140.0 * scale_f;
     let pad_x = if compact { 14.0 } else { 22.0 } * scale_f;
     let pad_y = if compact { 24.0 } else { 38.0 } * scale_f;
-    let center_y = h as f32 * if compact { 0.58 } else { 0.54 };
-    let half_h = (h as f32 * 0.5 - pad_y).max(16.0);
+    let center_y = avail_h * if compact { 0.58 } else { 0.54 };
+    let half_h = (avail_h * 0.5 - pad_y).max(16.0);
     let area_w = (w as f32 - pad_x * 2.0).max(20.0);
 
     let mut sym = [0.0f32; NUM_BANDS];
@@ -744,10 +747,11 @@ fn draw_mirror(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
     }
 }
 
-fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
+fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32, timeline_reserve: f32) {
+    let avail_h = (h as f32 - timeline_reserve).max(40.0);
     let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.54;
-    let min_dim = (w.min(h)) as f32;
+    let cy = avail_h * 0.54;
+    let min_dim = (w as f32).min(avail_h);
     let base_r = min_dim * 0.22 + view.bass * 10.0 * scale_f;
     let max_len = min_dim * 0.22;
     let pal = view.palette.colors_with_custom(view.custom_colors);
@@ -888,13 +892,14 @@ fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
     }
 }
 
-fn draw_particles(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32) {
+fn draw_particles(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32, timeline_reserve: f32) {
     let wf = w as f32;
     let hf = h as f32;
+    let avail_h = (hf - timeline_reserve).max(40.0);
 
-    // Subtle glowing horizon wave along the bottom
-    let base_y = hf * 0.86;
-    let amp_h = hf * 0.28;
+    // Subtle glowing horizon wave along the bottom (above timeline when enabled)
+    let base_y = avail_h * 0.88;
+    let amp_h = avail_h * 0.28;
     for x in 0..w {
         let t = x as f32 / wf;
         let fidx = t * (NUM_BANDS - 1) as f32;
@@ -1389,61 +1394,38 @@ pub fn composite_karaoke_mask(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn composite_text_mask_ghost(
+fn render_mode_layer(
     buf: &mut [u32],
     w: usize,
     h: usize,
-    mask: &[u32],
-    mw: usize,
-    mh: usize,
-    dst_y0: i32,
-    clip_y0: i32,
-    clip_y1: i32,
-    scan_x0: usize,
-    scan_x1: usize,
-    color: (u8, u8, u8),
-    alpha: f32,
+    view: &FrameView<'_>,
+    mode: VizMode,
+    scale_f: f32,
+    scene_ctx: &SceneDrawCtx<'_>,
 ) {
-    if alpha <= 0.005 || w == 0 || h == 0 || mw == 0 || mh == 0 {
-        return;
-    }
-    let sx0 = scan_x0.min(mw);
-    let sx1 = scan_x1.min(mw).min(w);
-    let c0 = clip_y0.max(0);
-    let c1 = clip_y1.min(h as i32);
-    if sx0 >= sx1 || c0 >= c1 {
-        return;
-    }
-    for my in 0..mh {
-        let dy = dst_y0 + my as i32;
-        if dy < c0 || dy >= c1 {
-            continue;
-        }
-        let mrow = my * mw;
-        for mx in sx0..sx1 {
-            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
-            if cov <= 0.01 {
-                continue;
-            }
-            let src_a = (cov * alpha).clamp(0.0, 1.0);
-            let idx = dy as usize * w + mx;
-            let dst = buf[idx];
-            let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
-            let dr = ((dst >> 16) & 0xFF) as f32;
-            let dg = ((dst >> 8) & 0xFF) as f32;
-            let db = (dst & 0xFF) as f32;
-            let out_a = (src_a + da * (1.0 - src_a)).clamp(0.0, 1.0);
-            let pr = (color.0 as f32 * src_a + dr * (1.0 - src_a)).min(255.0) as u32;
-            let pg = (color.1 as f32 * src_a + dg * (1.0 - src_a)).min(255.0) as u32;
-            let pb = (color.2 as f32 * src_a + db * (1.0 - src_a)).min(255.0) as u32;
-            let pa = (out_a * 255.0).round() as u32;
-            buf[idx] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
-        }
+    let tr = scene_ctx.timeline_reserve;
+    match mode {
+        VizMode::Bars => draw_bars(buf, w, h, view, scale_f, tr),
+        VizMode::Mirror => draw_mirror(buf, w, h, view, scale_f, tr),
+        VizMode::Radial => draw_radial(buf, w, h, view, scale_f, tr),
+        VizMode::Particles => draw_particles(buf, w, h, view, scale_f, tr),
+        VizMode::Ferrofluid => draw_ferrofluid(buf, w, h, scene_ctx),
+        VizMode::Horizon => draw_horizon(buf, w, h, scene_ctx),
+        VizMode::Chladni => draw_chladni(buf, w, h, scene_ctx),
     }
 }
 
 pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
+    render_frame_pixels_with_crossfade(buf, w, h, view, None);
+}
+
+pub fn render_frame_pixels_with_crossfade(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    view: &FrameView<'_>,
+    crossfade: Option<(VizMode, f32, &mut Vec<u32>)>,
+) {
     if w == 0 || h == 0 || buf.len() < w * h {
         return;
     }
@@ -1452,18 +1434,28 @@ pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView
     match view.skin {
         DesignSkin::Default => {}
         DesignSkin::FieldInstrument => {
-            pal.bg = (22, 24, 28);
-            pal.border = (86, 92, 106);
+            pal.bg = (20, 22, 26);
+            pal.border = (108, 114, 128);
+            pal.glow = lerp_rgb(pal.glow, (251, 146, 60), 0.25);
         }
         DesignSkin::RetroCrt => {
-            pal.bg = (9, 14, 11);
-            pal.accent = lerp_rgb(pal.accent, (124, 255, 164), 0.45);
+            pal.bg = (6, 13, 9);
+            pal.accent = lerp_rgb(pal.accent, (108, 255, 158), 0.58);
+            pal.glow = lerp_rgb(pal.glow, (64, 255, 138), 0.45);
         }
         DesignSkin::EditorialGlass => {
-            pal.bg = lerp_rgb(pal.bg, (28, 32, 46), 0.35);
-            pal.border = lerp_rgb(pal.border, (210, 220, 240), 0.28);
+            pal.bg = lerp_rgb(pal.bg, (28, 34, 52), 0.44);
+            pal.border = lerp_rgb(pal.border, (226, 232, 248), 0.42);
         }
     }
+    let is_edge = view.window_form == WindowForm::EdgeAura;
+    let island_collapsed =
+        view.window_form == WindowForm::DynamicIsland && view.island_expand < 0.35;
+    let timeline_reserve = if view.anticipation_timeline && !is_edge && !island_collapsed && h >= 110 {
+        22.0 * scale_f
+    } else {
+        0.0
+    };
     let scene_ctx = SceneDrawCtx {
         bands: view.bands,
         stereo: view.stereo,
@@ -1473,12 +1465,13 @@ pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView
         custom_colors: view.custom_colors,
         pal,
         scale_f,
+        timeline_reserve,
         ai: view.ai_fx,
         reactivity: view.reactivity,
         fx: view.fx,
     };
 
-    if view.window_form == WindowForm::EdgeAura {
+    if is_edge {
         draw_edge_aura(buf, w, h, &scene_ctx);
         return;
     }
@@ -1489,28 +1482,43 @@ pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView
         (18.0 * scale_f).min((w.min(h) as f32) * 0.45)
     };
 
-    if view.window_form == WindowForm::Ghost {
-        buf[..w * h].fill(0);
-    } else {
-        draw_ambient_glow(buf, w, h, pal, view.bass, view.phase, view.ai_fx);
-    }
+    draw_ambient_glow(buf, w, h, pal, view.bass, view.phase, view.ai_fx);
 
-    let island_collapsed =
-        view.window_form == WindowForm::DynamicIsland && view.island_expand < 0.35;
     if island_collapsed {
         draw_island_pill_bars(buf, w, h, &scene_ctx);
+        draw_skin_overlay(buf, w, h, view.skin, &scene_ctx);
         draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
         return;
     }
 
-    match view.mode {
-        VizMode::Bars => draw_bars(buf, w, h, view, scale_f),
-        VizMode::Mirror => draw_mirror(buf, w, h, view, scale_f),
-        VizMode::Radial => draw_radial(buf, w, h, view, scale_f),
-        VizMode::Particles => draw_particles(buf, w, h, view, scale_f),
-        VizMode::Ferrofluid => draw_ferrofluid(buf, w, h, &scene_ctx),
-        VizMode::Horizon => draw_horizon(buf, w, h, &scene_ctx),
-        VizMode::Chladni => draw_chladni(buf, w, h, &scene_ctx),
+    if let Some((prev_mode, prev_alpha, scratch)) = crossfade {
+        let len = w * h;
+        let a = prev_alpha.clamp(0.0, 1.0);
+        if prev_mode != view.mode && a > 0.01 {
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            scratch[..len].copy_from_slice(&buf[..len]);
+            render_mode_layer(&mut scratch[..len], w, h, view, prev_mode, scale_f, &scene_ctx);
+            render_mode_layer(buf, w, h, view, view.mode, scale_f, &scene_ctx);
+            let inv_a = 1.0 - a;
+            for (d, &s) in buf[..len].iter_mut().zip(&scratch[..len]) {
+                let dr = ((*d >> 16) & 0xFF) as f32;
+                let dg = ((*d >> 8) & 0xFF) as f32;
+                let db = (*d & 0xFF) as f32;
+                let sr = ((s >> 16) & 0xFF) as f32;
+                let sg = ((s >> 8) & 0xFF) as f32;
+                let sb = (s & 0xFF) as f32;
+                let r = (dr * inv_a + sr * a).min(255.0) as u32;
+                let g = (dg * inv_a + sg * a).min(255.0) as u32;
+                let b = (db * inv_a + sb * a).min(255.0) as u32;
+                *d = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        } else {
+            render_mode_layer(buf, w, h, view, view.mode, scale_f, &scene_ctx);
+        }
+    } else {
+        render_mode_layer(buf, w, h, view, view.mode, scale_f, &scene_ctx);
     }
 
     if view.atmosphere_fx {
@@ -1530,19 +1538,22 @@ pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView
     }
 
     if view.anticipation_timeline {
-        draw_anticipation_timeline(buf, w, h, view.dpi, view.timeline, view.ai_fx, pal);
+        draw_anticipation_timeline(
+            buf,
+            w,
+            h,
+            view.dpi,
+            view.timeline,
+            view.ai_fx,
+            pal,
+            view.timeline_hover,
+            view.timeline_hover_x,
+        );
     }
 
-    if view.window_form != WindowForm::Ghost {
-        draw_skin_overlay(buf, w, h, view.skin, &scene_ctx);
-        draw_hover_controls(buf, w, h, view, scale_f);
-        draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
-    } else {
-        crate::scenes::apply_ghost_luminance_alpha(buf, w, h);
-        if view.hover_anim > 0.02 {
-            draw_hover_controls(buf, w, h, view, scale_f);
-        }
-    }
+    draw_skin_overlay(buf, w, h, view.skin, &scene_ctx);
+    draw_hover_controls(buf, w, h, view, scale_f);
+    draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
 }
 
 #[cfg(test)]
@@ -1605,6 +1616,8 @@ mod tests {
                     mini_mode: false,
                     atmosphere_fx: false,
                     anticipation_timeline: false,
+                    timeline_hover: 0.0,
+                    timeline_hover_x: None,
                     timeline: &empty_tl,
                     reactivity: SceneReactivity::default(),
                     speech_morph: 0.0,
@@ -1667,6 +1680,8 @@ mod tests {
                 mini_mode: false,
                 atmosphere_fx: true,
                 anticipation_timeline: true,
+                timeline_hover: 0.7,
+                timeline_hover_x: Some(800),
                 timeline: &empty_tl,
                 reactivity: SceneReactivity::default(),
                 speech_morph: 0.0,
@@ -1728,6 +1743,8 @@ mod tests {
             mini_mode: false,
             atmosphere_fx: false,
             anticipation_timeline: false,
+            timeline_hover: 0.0,
+            timeline_hover_x: None,
             timeline: &empty_tl,
             reactivity: SceneReactivity::default(),
             speech_morph: 0.0,
@@ -1739,7 +1756,7 @@ mod tests {
         };
         draw_ambient_glow(&mut bar_buf, 400, 200, pal, 0.6, 0.2, VizAiFx::default());
         let bg_sample = bar_buf[180 * 400 + 200];
-        draw_bars(&mut bar_buf, 400, 200, &view, 1.0);
+        draw_bars(&mut bar_buf, 400, 200, &view, 1.0, 0.0);
         let glow_sample = bar_buf[180 * 400 + 200];
         assert_eq!((glow_sample >> 24) & 0xFF, 255);
         assert!(luma(glow_sample) > luma(bg_sample));

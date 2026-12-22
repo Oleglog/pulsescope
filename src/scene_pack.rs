@@ -1,5 +1,5 @@
 use crate::music_ai::MusicMood;
-use crate::theme::{CustomColors, DesignSkin, PaletteKind, VizMode};
+use crate::theme::{AdaptivePool, CustomColors, DesignSkin, PaletteKind, VizMode};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -166,23 +166,94 @@ pub fn load_theme_packs_from(dir: &Path) -> Vec<ScenePack> {
     packs
 }
 
-/// Chooses a fitting visualizer mode for Adaptive Mood Director without aggressive thrashing.
+/// Chooses a balanced visualizer mode for Adaptive Mood Director respecting the user's mode pool.
 pub fn select_adaptive_mode(
     energy_class: u8,
     mood: MusicMood,
     current: VizMode,
     energy: f32,
+    pool: AdaptivePool,
+    variation: u8,
 ) -> VizMode {
-    match (energy_class, mood) {
-        (0, MusicMood::Calm) if energy < 0.32 => VizMode::Horizon,
-        (0, _) => VizMode::Particles,
-        (2, MusicMood::Drop) => VizMode::Ferrofluid,
-        (2, MusicMood::Buildup) => VizMode::Chladni,
-        (2, _) => VizMode::Bars,
-        (_, MusicMood::Drop) => VizMode::Ferrofluid,
-        (_, MusicMood::Buildup) => VizMode::Radial,
-        (_, MusicMood::Calm) if energy < 0.25 => VizMode::Horizon,
-        _ => current,
+    match pool {
+        AdaptivePool::Classic => match mood {
+            MusicMood::Calm => {
+                if energy < 0.30 || variation.is_multiple_of(2) {
+                    VizMode::Particles
+                } else {
+                    VizMode::Mirror
+                }
+            }
+            MusicMood::Groove => {
+                if energy_class == 0 || variation.is_multiple_of(2) {
+                    VizMode::Mirror
+                } else {
+                    VizMode::Bars
+                }
+            }
+            MusicMood::Buildup => VizMode::Radial,
+            MusicMood::Drop => {
+                if variation.is_multiple_of(3) {
+                    VizMode::Radial
+                } else {
+                    VizMode::Bars
+                }
+            }
+        },
+        AdaptivePool::Modern => match mood {
+            MusicMood::Calm => VizMode::Horizon,
+            MusicMood::Groove => {
+                if variation.is_multiple_of(2) {
+                    VizMode::Chladni
+                } else {
+                    VizMode::Horizon
+                }
+            }
+            MusicMood::Buildup => VizMode::Chladni,
+            MusicMood::Drop => VizMode::Ferrofluid,
+        },
+        AdaptivePool::All => match mood {
+            MusicMood::Calm => {
+                if energy < 0.28 {
+                    if variation.is_multiple_of(2) {
+                        VizMode::Horizon
+                    } else {
+                        VizMode::Particles
+                    }
+                } else {
+                    VizMode::Mirror
+                }
+            }
+            MusicMood::Groove => match (energy_class, variation % 3) {
+                (0, _) => VizMode::Mirror,
+                (2, 0) => VizMode::Bars,
+                (2, 1) => VizMode::Chladni,
+                (_, 0) => VizMode::Mirror,
+                (_, 1) => VizMode::Bars,
+                _ => VizMode::Particles,
+            },
+            MusicMood::Buildup => {
+                if energy_class == 2 && variation.is_multiple_of(2) {
+                    VizMode::Chladni
+                } else {
+                    VizMode::Radial
+                }
+            }
+            MusicMood::Drop => match variation % 3 {
+                0 => VizMode::Ferrofluid,
+                1 => VizMode::Bars,
+                _ => VizMode::Radial,
+            },
+        },
+    }
+}
+
+pub fn mood_reason_label(mood: MusicMood) -> &'static str {
+    match mood {
+        MusicMood::Calm => "спокойно",
+        MusicMood::Groove => "грув",
+        MusicMood::Buildup => "билдап",
+        MusicMood::Drop => "дроп",
     }
 }
 
@@ -231,19 +302,27 @@ mod tests {
     #[test]
     fn adaptive_mode_maps_energy_classes() {
         assert_eq!(
-            select_adaptive_mode(0, MusicMood::Calm, VizMode::Bars, 0.15),
+            select_adaptive_mode(0, MusicMood::Calm, VizMode::Bars, 0.15, AdaptivePool::All, 0),
             VizMode::Horizon
         );
         assert_eq!(
-            select_adaptive_mode(2, MusicMood::Drop, VizMode::Bars, 0.90),
+            select_adaptive_mode(0, MusicMood::Calm, VizMode::Bars, 0.15, AdaptivePool::All, 1),
+            VizMode::Particles
+        );
+        assert_eq!(
+            select_adaptive_mode(2, MusicMood::Drop, VizMode::Bars, 0.90, AdaptivePool::All, 0),
             VizMode::Ferrofluid
         );
         assert_eq!(
-            select_adaptive_mode(2, MusicMood::Buildup, VizMode::Bars, 0.65),
+            select_adaptive_mode(2, MusicMood::Drop, VizMode::Bars, 0.90, AdaptivePool::Classic, 1),
+            VizMode::Bars
+        );
+        assert_eq!(
+            select_adaptive_mode(2, MusicMood::Buildup, VizMode::Bars, 0.65, AdaptivePool::Modern, 0),
             VizMode::Chladni
         );
         assert_eq!(
-            select_adaptive_mode(1, MusicMood::Groove, VizMode::Mirror, 0.50),
+            select_adaptive_mode(1, MusicMood::Groove, VizMode::Mirror, 0.50, AdaptivePool::Classic, 0),
             VizMode::Mirror
         );
     }
