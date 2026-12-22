@@ -2578,7 +2578,7 @@ mod tests {
                     gear_button_rect(w, dpi, 1.0),
                 ];
                 for &(l, t, r, b) in &rects {
-                    assert!(l >= 0 && t >= 0 && r <= w && l < r && t < b, "bounds failed on {base_w}@{dpi}: {(l, t, r, b)}");
+                    assert!(l >= 0 && t >= 0 && r <= w && l < r && t < b, "bounds failed on {base_w}@{dpi}: ({l}, {t}, {r}, {b})");
                 }
                 for pair in rects.windows(2) {
                     assert!(pair[0].2 <= pair[1].0, "overlap between {pair:?} on {base_w}@{dpi}");

@@ -2335,7 +2335,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             && state.drag == DragAction::None
             && hover_btn == HoverButton::None
             && !on_edge_seek;
-        unsafe { apply_click_through(hwnd, want_ct) };
+        apply_click_through(hwnd, want_ct);
 
         state.timeline_hover += (tl_hov_target - state.timeline_hover) * (1.0 - (-11.0 * dt).exp());
         if tl_hx.is_some() {
