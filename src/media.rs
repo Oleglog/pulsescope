@@ -24,7 +24,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub enum MediaCommand {
     Prev,
     PlayPause,
-    Stop,
     Next,
     Seek(u64),
 }
@@ -768,7 +767,6 @@ fn execute_media_command(cmd: MediaCommand, target_app: Option<&str>) {
     let _ = match cmd {
         MediaCommand::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.get()),
-        MediaCommand::Stop => session.TryStopAsync().and_then(|o| o.get()),
         MediaCommand::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
         MediaCommand::Seek(pos_ms) => {
             let ticks = pos_ms.saturating_mul(10_000).min(i64::MAX as u64) as i64;

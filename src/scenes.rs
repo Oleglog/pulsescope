@@ -532,7 +532,8 @@ pub fn draw_default_frame_highlight(
     }
 }
 
-/// Vibrant Edge Aura ribbon anchored above the taskbar (programmatic Ambilight).
+/// Vibrant Edge Aura ribbon anchored above the taskbar (programmatic Ambilight)
+/// with a tiny non-intrusive silhouette runner along the glowing floor.
 pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
     buf.fill(0);
     let wf = w as f32;
@@ -579,6 +580,156 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
             buf[y * w + x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
         }
     }
+
+    draw_edge_aura_runner(buf, w, h, ctx);
+}
+
+#[inline]
+fn blend_premul_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, col: (u8, u8, u8), alpha: f32) {
+    if x < 0 || y < 0 || alpha <= 0.004 {
+        return;
+    }
+    let ux = x as usize;
+    let uy = y as usize;
+    if ux >= w || uy >= h {
+        return;
+    }
+    let idx = uy * w + ux;
+    let dst = buf[idx];
+    let sa = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - sa;
+    let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
+    let dr = ((dst >> 16) & 0xFF) as f32 / 255.0;
+    let dg = ((dst >> 8) & 0xFF) as f32 / 255.0;
+    let db = (dst & 0xFF) as f32 / 255.0;
+
+    let oa = (sa + da * inv).clamp(0.0, 1.0);
+    let or = (col.0 as f32 / 255.0 * sa + dr * inv).clamp(0.0, 1.0);
+    let og = (col.1 as f32 / 255.0 * sa + dg * inv).clamp(0.0, 1.0);
+    let ob = (col.2 as f32 / 255.0 * sa + db * inv).clamp(0.0, 1.0);
+
+    let a_u = (oa * 255.0).round() as u32;
+    let r_u = (or * 255.0).round() as u32;
+    let g_u = (og * 255.0).round() as u32;
+    let b_u = (ob * 255.0).round() as u32;
+    buf[idx] = (a_u << 24) | (r_u << 16) | (g_u << 8) | b_u;
+}
+
+fn draw_capsule_premul(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    a: (f32, f32),
+    b: (f32, f32),
+    radius: f32,
+    col: (u8, u8, u8),
+    alpha: f32,
+) {
+    let (w, h) = dims;
+    let pad = radius + 1.2;
+    let x0 = (a.0.min(b.0) - pad).floor().max(0.0) as i32;
+    let x1 = (a.0.max(b.0) + pad).ceil().min(w as f32 - 1.0) as i32;
+    let y0 = (a.1.min(b.1) - pad).floor().max(0.0) as i32;
+    let y1 = (a.1.max(b.1) + pad).ceil().min(h as f32 - 1.0) as i32;
+    let bax = b.0 - a.0;
+    let bay = b.1 - a.1;
+    let denom = (bax * bax + bay * bay).max(1e-5);
+    for y in y0..=y1 {
+        let fy = y as f32 + 0.5;
+        for x in x0..=x1 {
+            let fx = x as f32 + 0.5;
+            let pax = fx - a.0;
+            let pay = fy - a.1;
+            let t = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+            let dx = pax - bax * t;
+            let dy = pay - bay * t;
+            let d = (dx * dx + dy * dy).sqrt() - radius;
+            if d < 0.85 {
+                let cov = (0.85 - d).clamp(0.0, 1.0) * alpha;
+                blend_premul_px(buf, w, h, x, y, col, cov);
+            }
+        }
+    }
+}
+
+/// Tiny minimalist runner along the bottom rim of Edge Aura (never covers controls).
+fn draw_edge_aura_runner(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
+    if w < 120 || h < 16 {
+        return;
+    }
+    let sc = ctx.scale_f * if h > (36.0 * ctx.scale_f) as usize { 1.08 } else { 0.96 };
+    let wf = w as f32;
+    let hf = h as f32;
+    let pad = 28.0 * sc;
+    let span = (wf - pad * 2.0).max(40.0);
+
+    // Smooth back-and-forth horizontal patrol synced slowly to phase
+    let active = ctx.bass > 0.05 || ctx.ai.drop > 0.05 || ctx.ai.kick_pulse > 0.08;
+    let speed = if active { 0.032 + ctx.ai.drop * 0.018 } else { 0.008 };
+    let raw_p = (ctx.phase * speed).rem_euclid(2.0);
+    let (u, dir) = if raw_p <= 1.0 {
+        (raw_p, 1.0f32)
+    } else {
+        (2.0 - raw_p, -1.0f32)
+    };
+    let cx = pad + u * span;
+
+    // Fade softly near dead center when EdgeAura is tall/hovered so buttons stay unobstructed
+    let mut base_alpha = if active { 0.90 } else { 0.52 };
+    if h >= (38.0 * ctx.scale_f) as usize {
+        let dist_mid = (cx - wf * 0.5).abs();
+        let hide_r = 72.0 * ctx.scale_f;
+        if dist_mid < hide_r {
+            base_alpha *= 0.25 + 0.75 * (dist_mid / hide_r);
+        }
+    }
+
+    let stride_freq = if active { 6.2 + ctx.ai.drop * 2.4 } else { 1.8 };
+    let cyc = ctx.phase * stride_freq;
+    let stride = if active { 1.0 } else { 0.22 };
+    let hop = if active {
+        cyc.sin().abs() * 1.9 * sc + ctx.ai.kick_pulse * 4.2 * sc
+    } else {
+        cyc.sin().abs() * 0.4 * sc
+    };
+    let floor_y = hf - 2.0 * sc;
+    let hip_y = floor_y - 5.2 * sc - hop;
+    let sh_y = hip_y - 4.4 * sc;
+    let lean = dir * (if active { 1.5 } else { 0.3 }) * sc;
+    let hip = (cx, hip_y);
+    let sh = (cx + lean, sh_y);
+    let head = (sh.0 + dir * 0.5 * sc, sh.1 - 2.6 * sc);
+
+    let leg_a = cyc.sin() * 3.4 * sc * stride;
+    let leg_b = -leg_a;
+    let arm_a = -cyc.sin() * 2.8 * sc * stride;
+    let arm_b = -arm_a;
+
+    // Subtle soft contact shadow on the luminous floor
+    let shadow_r = (3.8 * sc * (1.0 - (hop / (12.0 * sc)).clamp(0.0, 0.55))).max(1.5);
+    draw_capsule_premul(
+        buf,
+        (w, h),
+        (cx - shadow_r, floor_y),
+        (cx + shadow_r, floor_y),
+        1.1 * sc,
+        (10, 12, 16),
+        0.42 * base_alpha,
+    );
+
+    let body_col = lerp_rgb(ctx.pal.accent, (255, 255, 255), 0.72);
+    let limb_r = (0.78 * sc).max(0.65);
+    let back_col = lerp_rgb(ctx.pal.accent, (210, 220, 235), 0.42);
+
+    // Back limbs
+    draw_capsule_premul(buf, (w, h), hip, (cx + leg_b, floor_y - hop * 0.35 - (cyc + PI).sin().max(0.0) * 1.4 * sc * stride), limb_r, back_col, 0.85 * base_alpha);
+    draw_capsule_premul(buf, (w, h), sh, (sh.0 + arm_b, sh.1 + 3.2 * sc - cyc.cos().abs() * 0.6 * sc), limb_r * 0.9, back_col, 0.80 * base_alpha);
+    // Torso
+    draw_capsule_premul(buf, (w, h), hip, sh, limb_r * 1.25, body_col, base_alpha);
+    // Front limbs
+    draw_capsule_premul(buf, (w, h), hip, (cx + leg_a, floor_y - hop * 0.35 - cyc.sin().max(0.0) * 1.4 * sc * stride), limb_r, body_col, base_alpha);
+    draw_capsule_premul(buf, (w, h), sh, (sh.0 + arm_a, sh.1 + 3.2 * sc - cyc.cos().abs() * 0.6 * sc), limb_r * 0.9, body_col, 0.95 * base_alpha);
+    // Head
+    draw_capsule_premul(buf, (w, h), head, head, 1.95 * sc, body_col, base_alpha);
 }
 
 /// Compact pill header bars for collapsed Dynamic Island mode.

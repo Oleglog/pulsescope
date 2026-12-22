@@ -35,7 +35,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     ScreenToClient, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD,
     FW_SEMIBOLD, HBITMAP, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_PEN,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
@@ -167,8 +167,11 @@ struct AppState {
     stt: GeminiStt,
     media_info: MediaInfo,
     lyric_window: LyricsWindow,
-    lyric_scroll: f32,
+    lyric_trans: f32,
+    lyric_out_prev: String,
+    lyric_out_cur: String,
     stt_line: String,
+    stt_fade: f32,
     available_sources: Vec<String>,
     analyzer: SpectrumAnalyzer,
     music_ai: MusicAi,
@@ -271,8 +274,11 @@ impl AppState {
             stt,
             media_info: MediaInfo::default(),
             lyric_window: LyricsWindow::default(),
-            lyric_scroll: 0.0,
+            lyric_trans: 1.0,
+            lyric_out_prev: String::new(),
+            lyric_out_cur: String::new(),
             stt_line: String::new(),
+            stt_fade: 0.0,
             available_sources: Vec::new(),
             analyzer: SpectrumAnalyzer::new(),
             music_ai,
@@ -509,7 +515,9 @@ pub fn set_show_lyrics(show: bool) {
         s.settings.show_lyrics = show;
         if !show {
             s.lyric_window = LyricsWindow::default();
-            s.lyric_scroll = 0.0;
+            s.lyric_out_prev.clear();
+            s.lyric_out_cur.clear();
+            s.lyric_trans = 1.0;
         }
         s.save();
     });
@@ -949,12 +957,9 @@ fn cursor_hover_state(
     let dpi = DPI_CELL.with(Cell::get);
     if is_edge {
         if show_media_controls && hover_anim > 0.25 && win_w >= 220 {
-            let (pr, pl, st, nx) = edge_aura_media_rects(win_w, win_h, dpi);
+            let (pr, pl, nx) = edge_aura_media_rects(win_w, win_h, dpi);
             if rect_hit(nx, pt.x, pt.y) {
                 return (true, HoverButton::MediaNext);
-            }
-            if rect_hit(st, pt.x, pt.y) {
-                return (true, HoverButton::MediaStop);
             }
             if rect_hit(pl, pt.x, pt.y) {
                 return (true, HoverButton::MediaPlay);
@@ -985,12 +990,13 @@ fn cursor_hover_state(
     (true, HoverButton::None)
 }
 
-unsafe fn rasterize_centered_mask(
+unsafe fn rasterize_aligned_mask(
     scratch: &DibSurface,
     font: HFONT,
     text: &str,
     pad_x: i32,
     max_w: i32,
+    align_flag: u32,
 ) -> (i32, i32) {
     let buf = std::slice::from_raw_parts_mut(scratch.bits, (scratch.w as usize) * (scratch.h as usize));
     buf.fill(0);
@@ -1014,7 +1020,13 @@ unsafe fn rasterize_centered_mask(
         DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
     );
     let text_w = (measure.right - measure.left).clamp(1, max_w);
-    let text_left = pad_x + (max_w - text_w) / 2;
+    let text_left = if align_flag == DT_LEFT {
+        pad_x
+    } else if align_flag == DT_RIGHT {
+        pad_x + (max_w - text_w)
+    } else {
+        pad_x + (max_w - text_w) / 2
+    };
 
     let mut draw_rc = RECT {
         left: pad_x,
@@ -1027,10 +1039,20 @@ unsafe fn rasterize_centered_mask(
         wide.as_ptr(),
         -1,
         &mut draw_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        align_flag | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
     SelectObject(scratch.dc, old_f);
     (text_left, text_w)
+}
+
+unsafe fn rasterize_centered_mask(
+    scratch: &DibSurface,
+    font: HFONT,
+    text: &str,
+    pad_x: i32,
+    max_w: i32,
+) -> (i32, i32) {
+    rasterize_aligned_mask(scratch, font, text, pad_x, max_w, DT_CENTER)
 }
 
 unsafe fn present_widget(hwnd: HWND) {
@@ -1140,55 +1162,117 @@ unsafe fn present_widget(hwnd: HWND) {
 
         if is_edge {
             if state.edge_aura_h >= scale(32, dpi) as f32 && state.hover_anim > 0.25 {
-                let controls_w = if state.settings.show_media_controls && w >= 220 {
-                    let (prev_r, _, _, _) = edge_aura_media_rects(w, h, dpi);
-                    (w - prev_r.0 + scale(12, dpi)).max(0)
-                } else {
-                    scale(24, dpi)
-                };
+                let alpha = ((state.hover_anim - 0.25) / 0.75).clamp(0.0, 1.0) * 0.96;
+                let has_controls = state.settings.show_media_controls && w >= 220;
                 if state.settings.show_media {
                     let media_text = state.media_info.format_display();
                     if !media_text.is_empty() {
                         if let Some(scratch) = state.text_scratch.as_ref() {
                             let dur = state.media_info.duration_ms;
-                            let label = if dur > 0 {
-                                format!(
-                                    "{media_text}  ·  {} / {}",
-                                    format_mm_ss(state.media_info.estimated_position_ms()),
-                                    format_mm_ss(dur)
-                                )
-                            } else {
-                                media_text
-                            };
-                            let pad_x = scale(24, dpi);
-                            let max_w = (w - pad_x - controls_w).max(40);
-                            let (tl, tw) = rasterize_centered_mask(
-                                scratch,
-                                state.font_stt,
-                                &label,
-                                pad_x,
-                                max_w,
-                            );
                             let mw = scratch.w as usize;
                             let mh = scratch.h as usize;
-                            let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            let alpha = ((state.hover_anim - 0.25) / 0.75).clamp(0.0, 1.0) * 0.96;
-                            composite_text_mask(
-                                pixels,
-                                uw,
-                                uh,
-                                mask,
-                                mw,
-                                mh,
-                                h / 2 - scratch.h / 2 + scale(3, dpi),
-                                0,
-                                h,
-                                (tl - 2).max(0) as usize,
-                                (tl + tw + 2).max(0) as usize,
-                                (245, 248, 255),
-                                alpha,
-                                Some((0, 0, 0)),
-                            );
+                            let text_y = h / 2 - scratch.h / 2 + scale(3, dpi);
+                            if has_controls {
+                                let (prev_r, _, next_r) = edge_aura_media_rects(w, h, dpi);
+                                let pad_x = scale(24, dpi);
+                                let left_max_w = (prev_r.0 - pad_x - scale(18, dpi)).max(40);
+                                let (tl, tw) = rasterize_aligned_mask(
+                                    scratch,
+                                    state.font_stt,
+                                    &media_text,
+                                    pad_x,
+                                    left_max_w,
+                                    DT_LEFT,
+                                );
+                                let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                                composite_text_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    text_y,
+                                    0,
+                                    h,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    (245, 248, 255),
+                                    alpha,
+                                    Some((0, 0, 0)),
+                                );
+
+                                if dur > 0 {
+                                    let time_label = format!(
+                                        "{} / {}",
+                                        format_mm_ss(state.media_info.estimated_position_ms()),
+                                        format_mm_ss(dur)
+                                    );
+                                    let rx0 = next_r.2 + scale(18, dpi);
+                                    let right_max_w = (w - pad_x - rx0).max(40);
+                                    let (rl, rw) = rasterize_aligned_mask(
+                                        scratch,
+                                        state.font_mono,
+                                        &time_label,
+                                        rx0,
+                                        right_max_w,
+                                        DT_RIGHT,
+                                    );
+                                    let rmask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                                    composite_text_mask(
+                                        pixels,
+                                        uw,
+                                        uh,
+                                        rmask,
+                                        mw,
+                                        mh,
+                                        text_y,
+                                        0,
+                                        h,
+                                        (rl - 2).max(0) as usize,
+                                        (rl + rw + 2).max(0) as usize,
+                                        (228, 232, 242),
+                                        alpha * 0.90,
+                                        Some((0, 0, 0)),
+                                    );
+                                }
+                            } else {
+                                let label = if dur > 0 {
+                                    format!(
+                                        "{media_text}  ·  {} / {}",
+                                        format_mm_ss(state.media_info.estimated_position_ms()),
+                                        format_mm_ss(dur)
+                                    )
+                                } else {
+                                    media_text
+                                };
+                                let pad_x = scale(24, dpi);
+                                let max_w = (w - pad_x * 2).max(40);
+                                let (tl, tw) = rasterize_centered_mask(
+                                    scratch,
+                                    state.font_stt,
+                                    &label,
+                                    pad_x,
+                                    max_w,
+                                );
+                                let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                                composite_text_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    text_y,
+                                    0,
+                                    h,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    (245, 248, 255),
+                                    alpha,
+                                    Some((0, 0, 0)),
+                                );
+                            }
                         }
                     }
                 }
@@ -1223,6 +1307,8 @@ unsafe fn present_widget(hwnd: HWND) {
                 let lw = state.lyric_window.prev.trim();
                 let cur = state.lyric_window.current.trim();
                 let nxt = state.lyric_window.next.trim();
+                let out_prev = state.lyric_out_prev.trim();
+                let out_cur = state.lyric_out_cur.trim();
                 let pad_x = scale(22, dpi);
                 let max_w = (w - pad_x * 2).max(20);
                 let stage_top = scale(38, dpi);
@@ -1235,6 +1321,9 @@ unsafe fn present_widget(hwnd: HWND) {
                 let clip_y1 = (stage_top + stage_h).min(h - scale(10, dpi));
                 let mw = scratch.w as usize;
                 let mh = scratch.h as usize;
+                let raw_t = state.lyric_trans.clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - raw_t).powi(3);
+                let transitioning = raw_t < 0.995;
 
                 if cur.is_empty() && state.instrumental_fade > 0.05 && !compact {
                     draw_instrumental_bloom(
@@ -1248,10 +1337,37 @@ unsafe fn present_widget(hwnd: HWND) {
                     );
                 }
 
-                if !cur.is_empty() || !nxt.is_empty() {
+                if !cur.is_empty() || !nxt.is_empty() || (transitioning && (!out_cur.is_empty() || !out_prev.is_empty())) {
                     if compact {
-                        let cy = (stage_top + clip_y1) / 2;
-                        let dst_y0 = cy - scratch.h / 2;
+                        let cy = (stage_top + clip_y1) as f32 * 0.5;
+                        if transitioning && !out_cur.is_empty() {
+                            let oy = (cy - ease * 11.0 * scale_f).round() as i32 - scratch.h / 2;
+                            let (tl, tw) = rasterize_centered_mask(
+                                scratch,
+                                state.font_lyric_side,
+                                out_cur,
+                                pad_x,
+                                max_w,
+                            );
+                            let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                            composite_text_mask(
+                                pixels,
+                                uw,
+                                uh,
+                                mask,
+                                mw,
+                                mh,
+                                oy,
+                                stage_top,
+                                clip_y1,
+                                (tl - 2).max(0) as usize,
+                                (tl + tw + 2).max(0) as usize,
+                                pal.text,
+                                (1.0 - ease) * 0.85,
+                                Some(pal.bg),
+                            );
+                        }
+                        let dst_y0 = (cy + (1.0 - ease) * 11.0 * scale_f).round() as i32 - scratch.h / 2;
                         if !cur.is_empty() {
                             let (tl, tw) = rasterize_centered_mask(
                                 scratch,
@@ -1274,11 +1390,11 @@ unsafe fn present_widget(hwnd: HWND) {
                                 tl as f32,
                                 tw as f32,
                                 state.lyric_window.progress,
-                                1.0,
+                                ease,
                                 scale_f,
                                 pal,
                             );
-                        } else {
+                        } else if !nxt.is_empty() {
                             let (tl, tw) = rasterize_centered_mask(
                                 scratch,
                                 state.font_lyric_side,
@@ -1300,19 +1416,76 @@ unsafe fn present_widget(hwnd: HWND) {
                                 (tl - 2).max(0) as usize,
                                 (tl + tw + 2).max(0) as usize,
                                 pal.text,
-                                0.36,
+                                0.36 * ease,
                                 Some(pal.bg),
                             );
                         }
                     } else {
-                        let sc = state.lyric_scroll.clamp(0.0, 1.0);
-                        let enter = 1.0 - sc;
                         let center_y = stage_top as f32 + stage_h as f32 * 0.48;
                         let line_gap = (31.0 * scale_f).min(stage_h as f32 * 0.34);
-                        let shift = sc * line_gap;
+                        let sc = 1.0 - ease;
 
-                        if !lw.is_empty() {
-                            let py = (center_y - line_gap + shift).round() as i32;
+                        if transitioning {
+                            // Retiring previous line smoothly glides up and fades out
+                            if !out_prev.is_empty() {
+                                let py = (center_y - line_gap - ease * line_gap).round() as i32;
+                                let (tl, tw) = rasterize_centered_mask(
+                                    scratch,
+                                    state.font_lyric_side,
+                                    out_prev,
+                                    pad_x,
+                                    max_w,
+                                );
+                                let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                                composite_text_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    py - scratch.h / 2,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    (0.28 * (1.0 - ease)).clamp(0.0, 1.0),
+                                    None,
+                                );
+                            }
+                            // Outgoing active line smoothly glides into prev slot and dims
+                            if !out_cur.is_empty() {
+                                let py = (center_y - ease * line_gap).round() as i32;
+                                let (tl, tw) = rasterize_centered_mask(
+                                    scratch,
+                                    state.font_lyric_side,
+                                    out_cur,
+                                    pad_x,
+                                    max_w,
+                                );
+                                let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                                let target_a = if !lw.is_empty() && lw == out_cur { 0.28 } else { 0.0 };
+                                let alpha = (0.86 * (1.0 - ease) + target_a * ease).clamp(0.0, 1.0);
+                                composite_text_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    py - scratch.h / 2,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    alpha,
+                                    None,
+                                );
+                            }
+                        } else if !lw.is_empty() {
+                            let py = (center_y - line_gap).round() as i32;
                             let (tl, tw) = rasterize_centered_mask(
                                 scratch,
                                 state.font_lyric_side,
@@ -1321,7 +1494,6 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            let alpha = (0.28 * (1.0 - sc * 0.45)).clamp(0.0, 1.0);
                             composite_text_mask(
                                 pixels,
                                 uw,
@@ -1335,10 +1507,13 @@ unsafe fn present_widget(hwnd: HWND) {
                                 (tl - 2).max(0) as usize,
                                 (tl + tw + 2).max(0) as usize,
                                 pal.text,
-                                alpha,
+                                0.28,
                                 None,
                             );
                         }
+
+                        let shift = sc * line_gap;
+                        let enter = ease;
 
                         if !cur.is_empty() {
                             let pitch_lift = if state.settings.living_lyrics {
@@ -1363,6 +1538,7 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                            let enter_gain = (0.30 + 0.70 * enter).clamp(0.0, 1.0);
                             if state.settings.living_lyrics
                                 && !state.lyric_window.words_progress.is_empty()
                                 && state.lyric_window.words_progress.len() <= 14
@@ -1407,12 +1583,12 @@ unsafe fn present_widget(hwnd: HWND) {
                                     } else {
                                         pal.text
                                     };
-                                    let a = if is_active {
+                                    let base_a = if is_active {
                                         1.0
                                     } else if *wp >= 0.99 {
-                                        (0.76 + 0.24 * enter).clamp(0.0, 1.0)
+                                        0.86
                                     } else {
-                                        (0.32 * enter.max(0.5)).clamp(0.0, 1.0)
+                                        0.34
                                     };
                                     composite_text_mask(
                                         pixels,
@@ -1427,7 +1603,7 @@ unsafe fn present_widget(hwnd: HWND) {
                                         x0.max(0) as usize,
                                         x1.max(0) as usize,
                                         col,
-                                        a,
+                                        (base_a * enter_gain).clamp(0.0, 1.0),
                                         Some(pal.bg),
                                     );
                                 }
@@ -1445,7 +1621,7 @@ unsafe fn present_widget(hwnd: HWND) {
                                     tl as f32,
                                     tw as f32,
                                     state.lyric_window.progress,
-                                    enter,
+                                    enter_gain,
                                     scale_f,
                                     pal,
                                 );
@@ -1485,11 +1661,12 @@ unsafe fn present_widget(hwnd: HWND) {
             }
         }
 
-        // Bottom live speech-only STT overlay
+        // Bottom live speech-only STT overlay (smooth fade on line changes)
         let show_bottom_stt = state.settings.show_stt
             && !state.stt_line.trim().is_empty()
             && !is_collapsed_island
-            && h >= scale(120, dpi);
+            && h >= scale(120, dpi)
+            && state.stt_fade > 0.02;
         if show_bottom_stt {
             draw_bottom_scrim(pixels, uw, uh, pal, scale_f);
             if let Some(scratch) = state.text_scratch.as_ref() {
@@ -1505,7 +1682,7 @@ unsafe fn present_widget(hwnd: HWND) {
                 let mw = scratch.w as usize;
                 let mh = scratch.h as usize;
                 let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                let cy = h - scale(19, dpi);
+                let cy = h - scale(19, dpi) + ((1.0 - state.stt_fade) * 6.0 * scale_f).round() as i32;
                 let col = lerp_rgb(pal.text, pal.accent, 0.35);
                 composite_text_mask(
                     pixels,
@@ -1520,7 +1697,7 @@ unsafe fn present_widget(hwnd: HWND) {
                     (tl - 2).max(0) as usize,
                     (tl + tw + 2).max(0) as usize,
                     col,
-                    0.96,
+                    0.96 * state.stt_fade.clamp(0.0, 1.0),
                     Some(pal.bg),
                 );
             }
@@ -1830,17 +2007,22 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 state.media_info.duration_ms,
                 state.settings.lyrics_offset_ms,
             );
-            if next_win.line_id != state.lyric_window.line_id && next_win.line_id > 0 {
-                state.lyric_scroll = 1.0;
+            if next_win.line_id != state.lyric_window.line_id {
+                state.lyric_out_prev = std::mem::take(&mut state.lyric_window.prev);
+                state.lyric_out_cur = std::mem::take(&mut state.lyric_window.current);
+                state.lyric_trans = 0.0;
             }
-            state.lyric_scroll *= (-10.5 * dt).exp();
-            if state.lyric_scroll < 0.002 {
-                state.lyric_scroll = 0.0;
+            state.lyric_trans = (state.lyric_trans + dt / 0.42).min(1.0);
+            if state.lyric_trans >= 0.995 {
+                state.lyric_out_prev.clear();
+                state.lyric_out_cur.clear();
             }
             state.lyric_window = next_win;
         } else {
             state.lyric_window = LyricsWindow::default();
-            state.lyric_scroll = 0.0;
+            state.lyric_out_prev.clear();
+            state.lyric_out_cur.clear();
+            state.lyric_trans = 1.0;
         }
 
         if state.settings.show_stt {
@@ -1849,7 +2031,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 state.stt.push_audio(stt_chunk, stt_sr);
             }
             let raw_stt = state.stt.current_text();
-            if state.settings.show_lyrics
+            let next_stt = if state.settings.show_lyrics
                 && is_lyric_duplicate(
                     &raw_stt,
                     &state.lyric_window.prev,
@@ -1857,12 +2039,19 @@ fn tick_frame(hwnd: HWND) -> f32 {
                     &state.lyric_window.next,
                 )
             {
-                state.stt_line.clear();
+                String::new()
             } else {
-                state.stt_line = raw_stt;
+                raw_stt
+            };
+            if next_stt != state.stt_line {
+                state.stt_line = next_stt;
+                state.stt_fade = 0.0;
             }
+            let stt_target = if state.stt_line.trim().is_empty() { 0.0 } else { 1.0 };
+            state.stt_fade += (stt_target - state.stt_fade) * (1.0 - (-9.0 * dt).exp());
         } else {
             state.stt_line.clear();
+            state.stt_fade = 0.0;
         }
 
         let mut names: Vec<String> = Vec::new();
@@ -2205,10 +2394,9 @@ unsafe extern "system" fn wnd_proc(
                     && anim > 0.25
                     && w >= 220
                     && {
-                        let (pr, pl, st, nx) = edge_aura_media_rects(w, h, dpi);
+                        let (pr, pl, nx) = edge_aura_media_rects(w, h, dpi);
                         rect_hit(pr, pt.x, pt.y)
                             || rect_hit(pl, pt.x, pt.y)
-                            || rect_hit(st, pt.x, pt.y)
                             || rect_hit(nx, pt.x, pt.y)
                     };
                 let on_btn = on_edge_btn
@@ -2277,13 +2465,11 @@ unsafe extern "system" fn wnd_proc(
             let scale_f = dpi.max(72) as f32 / 96.0;
 
             if is_edge && anim > 0.25 && show_mc && w >= 220 {
-                let (pr, pl, st, nx) = edge_aura_media_rects(w, h, dpi);
+                let (pr, pl, nx) = edge_aura_media_rects(w, h, dpi);
                 let cmd = if rect_hit(pr, cpt.x, cpt.y) {
                     Some(MediaCommand::Prev)
                 } else if rect_hit(pl, cpt.x, cpt.y) {
                     Some(MediaCommand::PlayPause)
-                } else if rect_hit(st, cpt.x, cpt.y) {
-                    Some(MediaCommand::Stop)
                 } else if rect_hit(nx, cpt.x, cpt.y) {
                     Some(MediaCommand::Next)
                 } else {

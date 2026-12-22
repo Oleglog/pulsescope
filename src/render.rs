@@ -59,7 +59,6 @@ pub enum HoverButton {
     Mini,
     MediaPrev,
     MediaPlay,
-    MediaStop,
     MediaNext,
 }
 
@@ -232,26 +231,20 @@ pub fn media_prev_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32
 
 pub type BtnRect = (i32, i32, i32, i32);
 
-/// Returns `(prev, play_pause, stop, next)` hit rects anchored right inside expanded EdgeAura.
-pub fn edge_aura_media_rects(
-    w: i32,
-    h: i32,
-    dpi: i32,
-) -> (BtnRect, BtnRect, BtnRect, BtnRect) {
+/// Returns centered `(prev, play_pause, next)` hit rects inside the expanded EdgeAura strip.
+pub fn edge_aura_media_rects(w: i32, h: i32, dpi: i32) -> (BtnRect, BtnRect, BtnRect) {
     let scale_f = (dpi.max(72) as f32) / 96.0;
     let size = (28.0 * scale_f).round() as i32;
-    let gap = (6.0 * scale_f).round() as i32;
-    let margin = (18.0 * scale_f).round() as i32;
+    let gap = (8.0 * scale_f).round() as i32;
+    let total_w = size * 3 + gap * 2;
+    let prev_l = (w - total_w) / 2;
+    let play_l = prev_l + size + gap;
+    let next_l = play_l + size + gap;
     let top = ((h - size) / 2 + (3.0 * scale_f).round() as i32).max(2);
     let bottom = top + size;
-    let next_l = w - margin - size;
-    let stop_l = next_l - gap - size;
-    let play_l = stop_l - gap - size;
-    let prev_l = play_l - gap - size;
     (
         (prev_l, top, prev_l + size, bottom),
         (play_l, top, play_l + size, bottom),
-        (stop_l, top, stop_l + size, bottom),
         (next_l, top, next_l + size, bottom),
     )
 }
@@ -263,7 +256,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
     }
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
     let pal = view.palette.colors_with_custom(view.custom_colors);
-    let (prev_r, play_r, stop_r, next_r) = edge_aura_media_rects(w as i32, h as i32, view.dpi);
+    let (prev_r, play_r, next_r) = edge_aura_media_rects(w as i32, h as i32, view.dpi);
 
     let (vcx, vcy, vcol) = draw_hover_button_bg(
         buf,
@@ -289,18 +282,6 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
     );
     draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim);
 
-    let (scx, scy, scol) = draw_hover_button_bg(
-        buf,
-        (w, h),
-        stop_r,
-        view.hover_btn == HoverButton::MediaStop,
-        false,
-        anim,
-        pal,
-        scale_f,
-    );
-    draw_stop_icon(buf, (w, h), (scx, scy), scale_f, scol, anim);
-
     let (ncx, ncy, ncol) = draw_hover_button_bg(
         buf,
         (w, h),
@@ -312,35 +293,6 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         scale_f,
     );
     draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim);
-}
-
-fn draw_stop_icon(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    center: (f32, f32),
-    scale_f: f32,
-    col: (u8, u8, u8),
-    anim: f32,
-) {
-    let (w, h) = dims;
-    let (cx, cy) = center;
-    let hs = 4.1 * scale_f;
-    let rad = 1.0 * scale_f;
-    let r = (6.0 * scale_f).ceil() as i32;
-    let y0 = (cy as i32 - r).max(0);
-    let y1 = (cy as i32 + r).min(h as i32 - 1);
-    let x0 = (cx as i32 - r).max(0);
-    let x1 = (cx as i32 + r).min(w as i32 - 1);
-    for y in y0..=y1 {
-        let dy = y as f32 + 0.5 - cy;
-        for x in x0..=x1 {
-            let dx = x as f32 + 0.5 - cx;
-            let d = sd_round_rect(dx, dy, 0.0, 0.0, hs, hs, rad);
-            if d < 0.7 {
-                blend_px(buf, w, h, x, y, col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.95);
-            }
-        }
-    }
 }
 
 #[inline]
@@ -1814,14 +1766,16 @@ mod tests {
             }
             let ew = (1920 * dpi + 48) / 96;
             let eh = (56 * dpi + 48) / 96;
-            let (ep, epl, es, en) = edge_aura_media_rects(ew, eh, dpi);
-            let erects = [ep, epl, es, en];
+            let (ep, epl, en) = edge_aura_media_rects(ew, eh, dpi);
+            let erects = [ep, epl, en];
             for &(l, t, r, b) in &erects {
                 assert!(l >= 0 && t >= 0 && r <= ew && b <= eh && l < r && t < b);
             }
             for pair in erects.windows(2) {
                 assert!(pair[0].2 <= pair[1].0, "EdgeAura overlap between {pair:?}");
             }
+            let center_x = (ep.0 + en.2) / 2;
+            assert!((center_x - ew / 2).abs() <= 2, "EdgeAura buttons must be centered");
         }
     }
 }

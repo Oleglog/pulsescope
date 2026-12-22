@@ -107,7 +107,7 @@ pub fn ensure_dancer_pack_dir_with_readme() -> io::Result<PathBuf> {
             "PulseScope — свой пак анимаций для Танцора в углу\r\n",
             "===================================================\r\n\r\n",
             "Положите сюда прозрачные GIF / анимированные WebP / PNG для нужных состояний\r\n",
-            "и нажмите \"Обновить\" в настройках (вкладка \"Эффект\").\r\n\r\n",
+            "и нажмите \"Обновить\" в настройках (вкладка \"Герои\").\r\n\r\n",
             "Поддерживаемые имена файлов (без учёта регистра):\r\n",
             "  idle    — пауза, тишина или речь\r\n",
             "  groove  — спокойная музыка / грув / билдап\r\n",
@@ -201,9 +201,15 @@ fn frames_to_sprite_anim(decoded: Vec<Frame>, max_dim: Option<u32>) -> Option<Sp
         };
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = if den == 0 {
-            40.0
+            100.0
         } else {
-            (num as f32 / den as f32).clamp(16.0, 250.0)
+            let raw = num as f32 / den as f32;
+            // Standard GIF convention: 0..=10ms delays default to 100ms (10 FPS) instead of hyper-speed
+            if raw <= 10.0 {
+                100.0
+            } else {
+                raw.clamp(16.0, 250.0)
+            }
         };
         frames.push(SpriteFrame {
             rgba,
