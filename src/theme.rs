@@ -79,6 +79,42 @@ pub enum SttProvider {
     Gemini,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DancerKind {
+    #[default]
+    Combo,
+    Toothless,
+    Breakdance,
+}
+
+impl DancerKind {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Combo => Self::Toothless,
+            Self::Toothless => Self::Breakdance,
+            Self::Breakdance => Self::Combo,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DancerSide {
+    #[default]
+    Right,
+    Left,
+}
+
+impl DancerSide {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Right => Self::Left,
+            Self::Left => Self::Right,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MusicAiConfig {
@@ -194,6 +230,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub joker_mode: bool,
     #[serde(default)]
+    pub dancer_mode: bool,
+    #[serde(default)]
+    pub dancer_kind: DancerKind,
+    #[serde(default)]
+    pub dancer_side: DancerSide,
+    #[serde(default)]
     pub lyrics_offset_ms: i32,
     #[serde(default)]
     pub music_ai: MusicAiConfig,
@@ -227,6 +269,9 @@ impl Default for AppSettings {
             click_through: false,
             mini_mode: false,
             joker_mode: false,
+            dancer_mode: false,
+            dancer_kind: DancerKind::Combo,
+            dancer_side: DancerSide::Right,
             lyrics_offset_ms: 0,
             music_ai: MusicAiConfig::default(),
             joker_switch: JokerSwitchConfig::default(),
@@ -492,6 +537,12 @@ mod tests {
         assert_eq!(PaletteKind::Aurora.next(), PaletteKind::Cyberpunk);
         assert_eq!(PaletteKind::Prism.next(), PaletteKind::Custom);
         assert_eq!(PaletteKind::Custom.next(), PaletteKind::Aurora);
+
+        assert_eq!(DancerKind::Combo.next(), DancerKind::Toothless);
+        assert_eq!(DancerKind::Toothless.next(), DancerKind::Breakdance);
+        assert_eq!(DancerKind::Breakdance.next(), DancerKind::Combo);
+        assert_eq!(DancerSide::Right.toggle(), DancerSide::Left);
+        assert_eq!(DancerSide::Left.toggle(), DancerSide::Right);
     }
 
     #[test]
@@ -528,6 +579,9 @@ mod tests {
             click_through: false,
             mini_mode: true,
             joker_mode: true,
+            dancer_mode: true,
+            dancer_kind: DancerKind::Breakdance,
+            dancer_side: DancerSide::Left,
             lyrics_offset_ms: -200,
             music_ai: MusicAiConfig::default(),
             joker_switch: JokerSwitchConfig::default(),

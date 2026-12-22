@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod dancer;
 mod dsp;
 mod gemini_stt;
 mod icon;

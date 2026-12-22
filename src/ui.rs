@@ -1,4 +1,5 @@
 use crate::audio::AudioCapture;
+use crate::dancer::DancerState;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::gemini_stt::{is_lyric_duplicate, GeminiStt};
 use crate::icon::create_tray_icon;
@@ -172,6 +173,7 @@ struct AppState {
     last_mir_pos_ms: u64,
     fx: FxState,
     joker: JokerState,
+    dancer: DancerState,
     joker_pack_count: usize,
     samples: [f32; FFT_SIZE],
     settings: AppSettings,
@@ -202,9 +204,10 @@ impl AppState {
     fn new() -> Self {
         let settings_path = AppSettings::default_path();
         let settings = AppSettings::load_from_path(&settings_path);
+        let mir_active = settings.joker_mode || settings.dancer_mode;
         let audio = AudioCapture::start_loopback();
         audio.set_stt_enabled(settings.show_stt);
-        audio.set_mir_enabled(settings.joker_mode);
+        audio.set_mir_enabled(mir_active);
         let stt = GeminiStt::start();
         stt.configure(
             settings.show_stt,
@@ -214,7 +217,7 @@ impl AppState {
             settings.music_ai.silero_vad,
         );
         let vad = LiveVadMonitor::start();
-        vad.set_enabled(settings.joker_mode && settings.music_ai.silero_vad);
+        vad.set_enabled(mir_active && settings.music_ai.silero_vad);
         let track_memory = TrackMemoryStore::load_default();
         let ai_profiler = AiTrackProfiler::start();
         ai_profiler.configure(
@@ -228,6 +231,9 @@ impl AppState {
         let mut joker = JokerState::new();
         joker.set_switch_config(settings.joker_switch.clone());
         let joker_pack_count = joker.reload_custom_pack();
+        let mut dancer = DancerState::new();
+        dancer.set_kind(settings.dancer_kind);
+        dancer.set_side(settings.dancer_side);
         let now = Instant::now();
         Self {
             audio,
@@ -254,6 +260,7 @@ impl AppState {
             last_mir_pos_ms: 0,
             fx: FxState::new(),
             joker,
+            dancer,
             joker_pack_count,
             samples: [0.0; FFT_SIZE],
             settings,
@@ -469,10 +476,28 @@ pub fn set_stt_api_key(key: String) {
     });
 }
 
+fn sync_mir_state(s: &mut AppState) {
+    let mir_active = s.settings.joker_mode || s.settings.dancer_mode;
+    s.audio.set_mir_enabled(mir_active);
+    s.vad.set_enabled(mir_active && s.settings.music_ai.silero_vad);
+    if !mir_active {
+        s.audio.set_mir_target_pid(None);
+        s.music_ai.reset_track();
+        s.vad.reset();
+        s.last_mir_track_key.clear();
+        s.last_mir_pos_ms = 0;
+        s.pending_drop_for_mem = false;
+        if s.track_memory_dirty {
+            let _ = s.track_memory.save_default();
+            s.track_memory_dirty = false;
+        }
+    }
+}
+
 pub fn set_silero_vad(enabled: bool) {
     with_state(|s| {
         s.settings.music_ai.silero_vad = enabled;
-        s.vad.set_enabled(s.settings.joker_mode && enabled);
+        sync_mir_state(s);
         s.stt.configure(
             s.settings.show_stt,
             s.settings.stt_provider,
@@ -554,20 +579,31 @@ pub fn set_mini_mode(enabled: bool) {
 pub fn set_joker_mode(enabled: bool) {
     with_state(|s| {
         s.settings.joker_mode = enabled;
-        s.audio.set_mir_enabled(enabled);
-        s.vad.set_enabled(enabled && s.settings.music_ai.silero_vad);
-        if !enabled {
-            s.audio.set_mir_target_pid(None);
-            s.music_ai.reset_track();
-            s.vad.reset();
-            s.last_mir_track_key.clear();
-            s.last_mir_pos_ms = 0;
-            s.pending_drop_for_mem = false;
-            if s.track_memory_dirty {
-                let _ = s.track_memory.save_default();
-                s.track_memory_dirty = false;
-            }
-        }
+        sync_mir_state(s);
+        s.save();
+    });
+}
+
+pub fn set_dancer_mode(enabled: bool) {
+    with_state(|s| {
+        s.settings.dancer_mode = enabled;
+        sync_mir_state(s);
+        s.save();
+    });
+}
+
+pub fn cycle_dancer_kind() {
+    with_state(|s| {
+        s.settings.dancer_kind = s.settings.dancer_kind.next();
+        s.dancer.set_kind(s.settings.dancer_kind);
+        s.save();
+    });
+}
+
+pub fn toggle_dancer_side() {
+    with_state(|s| {
+        s.settings.dancer_side = s.settings.dancer_side.toggle();
+        s.dancer.set_side(s.settings.dancer_side);
         s.save();
     });
 }
@@ -826,6 +862,11 @@ unsafe fn present_widget(hwnd: HWND) {
             fx: &state.fx,
             joker: if state.settings.joker_mode {
                 Some(&state.joker)
+            } else {
+                None
+            },
+            dancer: if state.settings.dancer_mode {
+                Some(&state.dancer)
             } else {
                 None
             },
@@ -1154,8 +1195,9 @@ fn tick_frame(hwnd: HWND) -> f32 {
         let snap = state.media_monitor.snapshot(pref);
         state.media_info = snap.current;
 
+        let mir_active = state.settings.joker_mode || state.settings.dancer_mode;
         let fetch_lyrics = state.settings.show_lyrics
-            || (state.settings.joker_mode
+            || (mir_active
                 && (state.settings.music_ai.lrclib_structure
                     || state.settings.music_ai.ai_track_profile));
         state.lyrics.update_track(
@@ -1166,7 +1208,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
         );
         if let Some(new_struct) = state.lyrics.structure_if_changed(&mut state.cached_lyric_rev) {
             state.cached_lyric_struct = new_struct;
-            if state.settings.joker_mode && state.settings.music_ai.ai_track_profile {
+            if mir_active && state.settings.music_ai.ai_track_profile {
                 let tk = normalize_track_key(&state.media_info.artist, &state.media_info.title);
                 if !tk.is_empty()
                     && state.cached_lyric_struct.track_key == tk
@@ -1242,7 +1284,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
 
         state.analyzer.update(&state.samples, sr, dt, active);
         state.fx.update(dt, state.analyzer.bass, state.analyzer.energy);
-        if state.settings.joker_mode {
+        if mir_active {
             let track_key = normalize_track_key(&state.media_info.artist, &state.media_info.title);
             let pos_ms = state.media_info.estimated_position_ms();
             if !track_key.is_empty() && track_key != state.last_mir_track_key {
@@ -1342,7 +1384,12 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 state.track_memory_dirty = false;
                 state.last_mem_save = now;
             }
-            state.joker.update(dt, &telemetry, active);
+            if state.settings.joker_mode {
+                state.joker.update(dt, &telemetry, active);
+            }
+            if state.settings.dancer_mode {
+                state.dancer.update(dt, &telemetry, active);
+            }
         }
         (dt, true)
     })
@@ -1558,6 +1605,11 @@ unsafe extern "system" fn wnd_proc(
                 0x46 => {
                     let next = with_state(|s| !s.settings.mini_mode).unwrap_or(false);
                     set_mini_mode(next);
+                    settings_ui::sync_settings_ui();
+                }
+                0x47 => {
+                    let next = with_state(|s| !s.settings.dancer_mode).unwrap_or(false);
+                    set_dancer_mode(next);
                     settings_ui::sync_settings_ui();
                 }
                 0x4A => {

@@ -1,5 +1,8 @@
 use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
-use crate::theme::{hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, PaletteKind, SttProvider, VizMode};
+use crate::theme::{
+    hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, DancerKind, DancerSide, PaletteKind, SttProvider,
+    VizMode,
+};
 use crate::ui;
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -29,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 const BASE_W: i32 = 408;
-const BASE_H: i32 = 496;
+const BASE_H: i32 = 568;
 
 const BG_TOP: (u8, u8, u8) = (20, 22, 30);
 const BG_BOT: (u8, u8, u8) = (15, 16, 23);
@@ -53,6 +56,8 @@ enum HoverTarget {
     Slider,
     JokerPackBtn,
     JokerReloadBtn,
+    DancerKindBtn,
+    DancerSideBtn,
     RandBtn,
     OffsetBox,
     SttProvider(usize),
@@ -89,6 +94,12 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
             }
             if lay.joker_reload_btn.contains(x, y) {
                 return HoverTarget::JokerReloadBtn;
+            }
+            if lay.dancer_kind_btn.contains(x, y) {
+                return HoverTarget::DancerKindBtn;
+            }
+            if lay.dancer_side_btn.contains(x, y) {
+                return HoverTarget::DancerSideBtn;
             }
         }
         1 => {
@@ -181,6 +192,9 @@ struct TabLayout {
     tog_joker: BoxRc,
     joker_pack_btn: BoxRc,
     joker_reload_btn: BoxRc,
+    tog_dancer: BoxRc,
+    dancer_kind_btn: BoxRc,
+    dancer_side_btn: BoxRc,
     // Tab 1: Colors
     grad_preview: BoxRc,
     swatches: [BoxRc; 3],
@@ -297,6 +311,25 @@ impl TabLayout {
             r: mx + m_inner,
             b: tog_joker.b + s(34),
         };
+        let tog_dancer = BoxRc {
+            l: mx,
+            t: joker_pack_btn.b + s(8),
+            r: mx + m_inner,
+            b: joker_pack_btn.b + s(36),
+        };
+        let dkw = (m_inner - gap) * 64 / 100;
+        let dancer_kind_btn = BoxRc {
+            l: mx,
+            t: tog_dancer.b + s(6),
+            r: mx + dkw,
+            b: tog_dancer.b + s(34),
+        };
+        let dancer_side_btn = BoxRc {
+            l: mx + dkw + gap,
+            t: tog_dancer.b + s(6),
+            r: mx + m_inner,
+            b: tog_dancer.b + s(34),
+        };
 
         // Tab 1: Colors
         let grad_preview = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(28) };
@@ -365,6 +398,9 @@ impl TabLayout {
             tog_joker,
             joker_pack_btn,
             joker_reload_btn,
+            tog_dancer,
+            dancer_kind_btn,
+            dancer_side_btn,
             grad_preview,
             swatches,
             sv_rect,
@@ -470,7 +506,7 @@ struct SettingsState {
     sat: f32,
     val: f32,
     hover: HoverTarget,
-    tog_anim: [f32; 9],
+    tog_anim: [f32; 10],
     drag: DragTarget,
 }
 
@@ -497,7 +533,7 @@ impl SettingsState {
             sat: 0.77,
             val: 0.97,
             hover: HoverTarget::None,
-            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             drag: DragTarget::None,
         }
     }
@@ -868,6 +904,11 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.joker_pack_btn, if jp_hov { PILL_HOVER } else { PILL_BG }, if jp_hov { ACCENT } else { BORDER }, sc(8));
                 let jr_hov = cur.hover == HoverTarget::JokerReloadBtn;
                 fill_round(buf, uw, uh, lay.joker_reload_btn, if jr_hov { PILL_HOVER } else { PILL_BG }, if jr_hov { ACCENT } else { BORDER }, sc(8));
+                draw_toggle_anim(buf, uw, uh, lay.tog_dancer, cur.tog_anim[9], cur.dpi);
+                let dk_hov = cur.hover == HoverTarget::DancerKindBtn;
+                fill_round(buf, uw, uh, lay.dancer_kind_btn, if dk_hov { PILL_HOVER } else { PILL_BG }, if dk_hov { ACCENT } else { BORDER }, sc(8));
+                let ds_hov = cur.hover == HoverTarget::DancerSideBtn;
+                fill_round(buf, uw, uh, lay.dancer_side_btn, if ds_hov { PILL_HOVER } else { PILL_BG }, if ds_hov { ACCENT } else { BORDER }, sc(8));
             }
             1 => {
                 // Live 3-stop gradient preview bar
@@ -1036,6 +1077,18 @@ unsafe fn present_settings() {
                     format!("Обновить ({pack_cnt}/5)")
                 };
                 draw_text(surf.dc, cur.font_small, &reload_lbl, lay.joker_reload_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_text(surf.dc, cur.font_reg, "Танцор в углу [G]", RECT { left: lay.tog_dancer.l, top: lay.tog_dancer.t, right: lay.tog_dancer.r - scale(48, cur.dpi), bottom: lay.tog_dancer.b }, TEXT_PRI, DT_LEFT);
+                let dancer_lbl = match settings.dancer_kind {
+                    DancerKind::Combo => "Комбо: Беззубик+Кот",
+                    DancerKind::Toothless => "Персонаж: Беззубик",
+                    DancerKind::Breakdance => "Персонаж: Кот-брейк",
+                };
+                let side_lbl = match settings.dancer_side {
+                    DancerSide::Right => "Угол: справа",
+                    DancerSide::Left => "Угол: слева",
+                };
+                draw_text(surf.dc, cur.font_small, dancer_lbl, lay.dancer_kind_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, side_lbl, lay.dancer_side_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
             }
             1 => {
                 let stops = [
@@ -1170,6 +1223,7 @@ pub fn tick_and_draw(dt: f32) {
         if settings.joker_mode { 1.0 } else { 0.0 },
         if settings.music_ai.silero_vad { 1.0 } else { 0.0 },
         if settings.music_ai.ai_track_profile { 1.0 } else { 0.0 },
+        if settings.dancer_mode { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -1309,6 +1363,21 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     if lay.joker_reload_btn.contains(x, y) {
                         let _ = ui::reload_joker_pack();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_dancer.contains(x, y) {
+                        ui::set_dancer_mode(!settings.dancer_mode);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.dancer_kind_btn.contains(x, y) {
+                        ui::cycle_dancer_kind();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.dancer_side_btn.contains(x, y) {
+                        ui::toggle_dancer_side();
                         sync_settings_ui();
                         return 0;
                     }
@@ -1621,6 +1690,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.joker_mode { 1.0 } else { 0.0 },
             if settings.music_ai.silero_vad { 1.0 } else { 0.0 },
             if settings.music_ai.ai_track_profile { 1.0 } else { 0.0 },
+            if settings.dancer_mode { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
     });
@@ -1717,6 +1787,10 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, w, h, jpx, jpy), HoverTarget::JokerPackBtn);
         let (jrx, jry) = center(lay.joker_reload_btn);
         assert_eq!(hit_hover(&lay, 0, w, h, jrx, jry), HoverTarget::JokerReloadBtn);
+        let (dkx, dky) = center(lay.dancer_kind_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, dkx, dky), HoverTarget::DancerKindBtn);
+        let (dsx, dsy) = center(lay.dancer_side_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, dsx, dsy), HoverTarget::DancerSideBtn);
         let (rx, ry) = center(lay.rand_btn);
         assert_eq!(hit_hover(&lay, 1, w, h, rx, ry), HoverTarget::RandBtn);
         let (ox, oy) = center(lay.offset_box);
@@ -1759,6 +1833,9 @@ mod tests {
                 ("tog_joker", lay.tog_joker),
                 ("joker_pack", lay.joker_pack_btn),
                 ("joker_reload", lay.joker_reload_btn),
+                ("tog_dancer", lay.tog_dancer),
+                ("dancer_kind", lay.dancer_kind_btn),
+                ("dancer_side", lay.dancer_side_btn),
             ];
             for (n, r) in tab0 {
                 assert_in_bounds(r, w, h, n);
