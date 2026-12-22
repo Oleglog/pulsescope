@@ -14,8 +14,8 @@ use crate::render::{
     edge_aura_mode_rect, edge_aura_top_row_y, edge_aura_volume_rect, gear_button_rect,
     media_next_rect, media_play_rect, media_prev_rect, media_repeat_rect, media_volume_rect,
     mini_button_rect, render_frame_pixels_with_crossfade, sd_round_rect, show_edge_aura_mode,
-    show_edge_aura_time, vol_frac_from_y, vol_popup_size, vol_popup_track_y, FrameView, FxState,
-    HoverButton, VizAiFx,
+    show_edge_aura_time, vol_frac_from_y, vol_popup_size, vol_popup_track_y, BtnRect, FrameView,
+    FxState, HoverButton, VizAiFx,
 };
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
@@ -985,7 +985,7 @@ fn compute_vol_popup_pos_and_bridge(
     show_mc: bool,
     hover_anim: f32,
     dpi: i32,
-) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+) -> (BtnRect, BtnRect) {
     let (wx, wy, ww, wh) = win_pos;
     let btn = if is_edge {
         edge_aura_volume_rect(ww, wh, dpi, show_mc)

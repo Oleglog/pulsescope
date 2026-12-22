@@ -1,6 +1,6 @@
 [package]
 name = "pulsescope"
-version = "0.30.1"
+version = "0.30.2"
 edition = "2021"
 description = "Lightweight high-refresh-rate Windows system audio visualizer (WASAPI loopback + FFT + SMTC)"
 
