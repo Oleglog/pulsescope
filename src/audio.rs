@@ -22,7 +22,6 @@ struct RingState {
     proc_side_energy_ema: f32,
     sample_rate: u32,
     last_packet: Option<Instant>,
-    status_label: String,
 }
 
 pub struct AudioCapture {
@@ -51,27 +50,14 @@ impl AudioCapture {
             proc_side_energy_ema: 0.0,
             sample_rate: 48_000,
             last_packet: None,
-            status_label: "Ожидание аудио...".to_string(),
         }));
 
-        let stream = match build_loopback_stream(
+        let stream = build_loopback_stream(
             Arc::clone(&state),
             Arc::clone(&stt_enabled),
             Arc::clone(&mir_enabled),
-        ) {
-            Ok((s, label)) => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.status_label = label;
-                }
-                Some(s)
-            }
-            Err(err) => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.status_label = format!("Демо ({err})");
-                }
-                None
-            }
-        };
+        )
+        .ok();
 
         let proc_state = Arc::clone(&state);
         let proc_mir_enabled = Arc::clone(&mir_enabled);
@@ -175,9 +161,9 @@ impl AudioCapture {
         &self,
         mono_out: &mut [f32; FFT_SIZE],
         stereo_out: &mut [(f32, f32); FFT_SIZE],
-    ) -> (u32, bool, String) {
+    ) -> (u32, bool) {
         let Ok(guard) = self.state.lock() else {
-            return (48_000, false, "Ошибка буфера".to_string());
+            return (48_000, false);
         };
 
         let active = guard
@@ -206,7 +192,7 @@ impl AudioCapture {
             stereo_out.fill((0.0, 0.0));
         }
 
-        (guard.sample_rate, active, guard.status_label.clone())
+        (guard.sample_rate, active)
     }
 }
 
@@ -229,7 +215,10 @@ fn push_interleaved<T: Sample>(
     guard.sample_rate = sample_rate;
     guard.last_packet = Some(Instant::now());
     let record_stt = stt_enabled.load(Ordering::Relaxed);
-    let record_mir = mir_enabled.load(Ordering::Relaxed);
+    let proc_mir_fresh = guard
+        .proc_mir_last_packet
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+    let record_mir = mir_enabled.load(Ordering::Relaxed) && !proc_mir_fresh;
     let max_stt = (sample_rate as usize).saturating_mul(6).max(48_000);
     let max_mir = (sample_rate as usize / 2).max(16_384);
 
@@ -295,13 +284,12 @@ fn build_loopback_stream(
     state: Arc<Mutex<RingState>>,
     stt_enabled: Arc<AtomicBool>,
     mir_enabled: Arc<AtomicBool>,
-) -> Result<(Stream, String), String> {
+) -> Result<Stream, String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
         .ok_or_else(|| "нет устройства вывода".to_string())?;
 
-    let device_name = device.name().unwrap_or_else(|_| "Динамики".to_string());
     let supported = device
         .default_output_config()
         .map_err(|e| e.to_string())?;
@@ -353,7 +341,7 @@ fn build_loopback_stream(
     .map_err(|e| e.to_string())?;
 
     stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, device_name))
+    Ok(stream)
 }
 
 fn process_loopback_thread(
@@ -366,12 +354,12 @@ fn process_loopback_thread(
 
     loop {
         if !mir_enabled.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(180));
+            thread::sleep(Duration::from_millis(500));
             continue;
         }
         let pid = target_pid.load(Ordering::Relaxed);
         if pid == 0 {
-            thread::sleep(Duration::from_millis(180));
+            thread::sleep(Duration::from_millis(500));
             continue;
         }
 

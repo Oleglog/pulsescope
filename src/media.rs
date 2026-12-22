@@ -1,6 +1,7 @@
 use crate::theme::{hsv_to_rgb, rgb_to_hsv, CustomColors, SourceFilter};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -707,6 +708,8 @@ type PendingNativeRepeat = Arc<Mutex<Option<(String, RepeatMode, Instant)>>>;
 pub struct MediaMonitor {
     raw: Arc<Mutex<RawPoll>>,
     local_repeat: Arc<Mutex<Option<String>>>,
+    poll_rev: Arc<AtomicU64>,
+    fast_poll: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<(MediaCommand, Option<String>)>,
 }
 
@@ -714,20 +717,43 @@ impl MediaMonitor {
     pub fn start() -> Self {
         let raw = Arc::new(Mutex::new(RawPoll::default()));
         let local_repeat = Arc::new(Mutex::new(None));
+        let poll_rev = Arc::new(AtomicU64::new(0));
+        let fast_poll = Arc::new(AtomicBool::new(true));
         let pending_native_repeat: PendingNativeRepeat = Arc::new(Mutex::new(None));
         let shared = Arc::clone(&raw);
         let shared_rep = Arc::clone(&local_repeat);
+        let shared_rev = Arc::clone(&poll_rev);
+        let shared_fast = Arc::clone(&fast_poll);
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let _ = thread::Builder::new()
             .name("pulsescope-smtc".to_string())
-            .spawn(move || poll_loop(shared, shared_rep, pending_native_repeat, cmd_rx));
+            .spawn(move || {
+                poll_loop(
+                    shared,
+                    shared_rep,
+                    pending_native_repeat,
+                    shared_rev,
+                    shared_fast,
+                    cmd_rx,
+                )
+            });
 
         Self {
             raw,
             local_repeat,
+            poll_rev,
+            fast_poll,
             cmd_tx,
         }
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.fast_poll.store(active, Ordering::Relaxed);
+    }
+
+    pub fn poll_rev(&self) -> u64 {
+        self.poll_rev.load(Ordering::Acquire)
     }
 
     pub fn send_command(&self, cmd: MediaCommand, target_app: Option<String>) {
@@ -1039,24 +1065,34 @@ fn execute_media_command(
 }
 
 fn poll_once(
+    cached_mgr: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
     anchors: &mut HashMap<String, TimelineAnchor>,
     cover_cache: &mut HashMap<String, (Option<CustomColors>, u8)>,
 ) -> Option<RawPoll> {
     let scan = collect_window_app_info();
 
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .ok()?
-        .get()
-        .ok()?;
+    if cached_mgr.is_none() {
+        *cached_mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()
+            .and_then(|op| op.get().ok());
+    }
+    let manager = cached_mgr.as_ref()?;
 
-    let windows_current_app = manager
-        .GetCurrentSession()
+    let current_res = manager.GetCurrentSession();
+    let sessions_res = manager.GetSessions();
+    if current_res.is_err() && sessions_res.is_err() {
+        *cached_mgr = None;
+        return None;
+    }
+
+    let windows_current_app = current_res
+        .as_ref()
         .ok()
         .and_then(|s| s.SourceAppUserModelId().ok())
         .map(|id| friendly_app_name(&id.to_string_lossy()));
 
     let mut sessions = Vec::new();
-    if let Ok(list) = manager.GetSessions() {
+    if let Ok(list) = sessions_res {
         for session in list {
             let info = read_session(
                 &session,
@@ -1073,7 +1109,7 @@ fn poll_once(
     }
 
     if sessions.is_empty() {
-        if let Ok(session) = manager.GetCurrentSession() {
+        if let Ok(session) = current_res {
             let info = read_session(
                 &session,
                 &scan.visible_ranks,
@@ -1135,21 +1171,30 @@ fn poll_loop(
     shared: Arc<Mutex<RawPoll>>,
     local_repeat: Arc<Mutex<Option<String>>>,
     pending_native: PendingNativeRepeat,
+    poll_rev: Arc<AtomicU64>,
+    fast_poll: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<(MediaCommand, Option<String>)>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
+    let mut cached_mgr: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut anchors: HashMap<String, TimelineAnchor> = HashMap::new();
     let mut cover_cache: HashMap<String, (Option<CustomColors>, u8)> = HashMap::new();
     loop {
-        let next = poll_once(&mut anchors, &mut cover_cache).unwrap_or_default();
+        let next = poll_once(&mut cached_mgr, &mut anchors, &mut cover_cache).unwrap_or_default();
         reconcile_pending_native_repeat(&next.sessions, &local_repeat, &pending_native);
         if let Ok(mut guard) = shared.lock() {
             *guard = next;
         }
-        match cmd_rx.recv_timeout(Duration::from_millis(400)) {
+        poll_rev.fetch_add(1, Ordering::Release);
+        let timeout_ms = if fast_poll.load(Ordering::Relaxed) {
+            750
+        } else {
+            2_000
+        };
+        match cmd_rx.recv_timeout(Duration::from_millis(timeout_ms)) {
             Ok((cmd, target_app)) => {
                 execute_media_command(cmd, target_app.as_deref(), &local_repeat, &pending_native);
                 while let Ok((c2, t2)) = cmd_rx.try_recv() {

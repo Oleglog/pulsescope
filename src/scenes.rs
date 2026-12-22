@@ -664,52 +664,88 @@ pub fn draw_edge_aura_progress_bar(
 
 /// Vibrant Edge Aura ribbon anchored above the taskbar (programmatic Ambilight).
 pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
-    buf.fill(0);
+    if w == 0 || h == 0 || buf.len() < w * h {
+        return;
+    }
     let wf = w as f32;
     let hf = h as f32;
-    let pulse = (0.68 + ctx.bass * 0.48 + ctx.ai.kick_pulse * 0.28 + ctx.ai.drop * 0.35 + ctx.ai.drop_flash * 0.45).clamp(0.0, 1.25);
+    let pulse = (0.68
+        + ctx.bass * 0.48
+        + ctx.ai.kick_pulse * 0.28
+        + ctx.ai.drop * 0.35
+        + ctx.ai.drop_flash * 0.45)
+        .clamp(0.0, 1.25);
     let dur = ctx.ai.track_dur_ms.max(1) as f32;
     let play_u = (ctx.ai.track_pos_ms as f32 / dur).clamp(0.0, 1.0);
     let pal = ctx.palette.colors_with_custom(ctx.custom_colors);
     let feather = 0.085;
     let gain = ctx.edge_intensity.clamp(0.2, 1.6);
 
-    for x in 0..w {
-        let u = x as f32 / wf;
-        let sym = (u - 0.5).abs() * 2.0;
-        let fidx = sym * (NUM_BANDS - 1) as f32;
-        let i0 = fidx.floor() as usize;
-        let i1 = (i0 + 1).min(NUM_BANDS - 1);
-        let frac = fidx - i0 as f32;
-        let amp = ctx.bands[i0] * (1.0 - frac) + ctx.bands[i1] * frac;
-
-        // Cyclic drift gradient (no wrap seam) + gentle shimmer along the bottom ribbon
-        let drift = u + ctx.phase * 0.04;
-        let shimmer = 0.88
-            + 0.12 * (u * 11.0 - ctx.phase * 2.2).sin()
-            + 0.06 * (u * 23.0 + ctx.phase * 2.9).sin();
-        let col = sample_cyclic_palette(pal, drift);
-        let d_play = (u - play_u).abs();
-        let play_glow = (-d_play * d_play * 260.0).exp() * 0.42;
-        let played_k = 1.0 - smoothstep(play_u - feather, play_u + feather, u);
-        let played_floor = 0.08 + 0.16 * played_k;
-        let inten = (((0.34 + amp * 0.90 + played_floor) * pulse * shimmer) + play_glow).clamp(0.0, 1.0);
-        let col_mix = lerp_rgb(col, (255, 245, 228), (play_glow * 0.65 + amp * 0.16).clamp(0.0, 0.78));
-
-        for y in 0..h {
-            let v = (y as f32 + 0.5) / hf;
-            // Smooth vertical falloff with a soft glowing core near the bottom edge
-            let core_boost = smoothstep(0.74, 1.0, v) * 0.34;
-            let cov = ((v.powf(1.32) * inten + core_boost * pulse * 0.42) * gain).clamp(0.0, 1.0);
-            let white_k = smoothstep(0.84, 1.0, v) * 0.38;
-            let px_col = lerp_rgb(col_mix, (255, 255, 255), white_k);
-            let a = (cov * 255.0).round() as u32;
-            let pr = (px_col.0 as f32 * cov).round() as u32;
-            let pg = (px_col.1 as f32 * cov).round() as u32;
-            let pb = (px_col.2 as f32 * cov).round() as u32;
-            buf[y * w + x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
-        }
+    thread_local! {
+        static COL_CACHE: std::cell::RefCell<Vec<(f32, f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ROW_CACHE: std::cell::RefCell<Vec<(f32, f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+
+    COL_CACHE.with(|col_cell| {
+        ROW_CACHE.with(|row_cell| {
+            let mut cols = col_cell.borrow_mut();
+            cols.clear();
+            cols.reserve(w.saturating_sub(cols.capacity()));
+            let phase = ctx.phase;
+            for x in 0..w {
+                let u = x as f32 / wf;
+                let sym = (u - 0.5).abs() * 2.0;
+                let fidx = sym * (NUM_BANDS - 1) as f32;
+                let i0 = fidx.floor() as usize;
+                let i1 = (i0 + 1).min(NUM_BANDS - 1);
+                let frac = fidx - i0 as f32;
+                let amp = ctx.bands[i0] * (1.0 - frac) + ctx.bands[i1] * frac;
+
+                let drift = u + phase * 0.04;
+                let shimmer = 0.88
+                    + 0.12 * (u * 11.0 - phase * 2.2).sin()
+                    + 0.06 * (u * 23.0 + phase * 2.9).sin();
+                let col = sample_cyclic_palette(pal, drift);
+                let d_play = (u - play_u).abs();
+                let play_glow = (-d_play * d_play * 260.0).exp() * 0.42;
+                let played_k = 1.0 - smoothstep(play_u - feather, play_u + feather, u);
+                let played_floor = 0.08 + 0.16 * played_k;
+                let inten = (((0.34 + amp * 0.90 + played_floor) * pulse * shimmer) + play_glow)
+                    .clamp(0.0, 1.0);
+                let col_mix = lerp_rgb(
+                    col,
+                    (255, 245, 228),
+                    (play_glow * 0.65 + amp * 0.16).clamp(0.0, 0.78),
+                );
+                cols.push((inten, col_mix.0 as f32, col_mix.1 as f32, col_mix.2 as f32));
+            }
+
+            let mut rows = row_cell.borrow_mut();
+            rows.clear();
+            rows.reserve(h.saturating_sub(rows.capacity()));
+            let core_scale = 0.34 * 0.42 * pulse;
+            for y in 0..h {
+                let v = (y as f32 + 0.5) / hf;
+                let v_pow = v.powf(1.32);
+                let core_term = smoothstep(0.74, 1.0, v) * core_scale;
+                let white_k = smoothstep(0.84, 1.0, v) * 0.38;
+                rows.push((v_pow, core_term, 1.0 - white_k, 255.0 * white_k));
+            }
+
+            // Row-major sequential writes for cache locality (no redundant buf.fill(0))
+            for (y, &(v_pow, core_term, inv_wk, w_add)) in rows.iter().enumerate() {
+                let dst_row = &mut buf[y * w..(y + 1) * w];
+                for (px, &(inten, cr, cg, cb)) in dst_row.iter_mut().zip(cols.iter()) {
+                    let cov = ((v_pow * inten + core_term) * gain).clamp(0.0, 1.0);
+                    let a = (cov * 255.0).round() as u32;
+                    let pr = ((cr * inv_wk + w_add) * cov).round() as u32;
+                    let pg = ((cg * inv_wk + w_add) * cov).round() as u32;
+                    let pb = ((cb * inv_wk + w_add) * cov).round() as u32;
+                    *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                }
+            }
+        });
+    });
 }
 
 #[inline]

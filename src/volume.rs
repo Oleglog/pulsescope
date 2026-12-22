@@ -1,4 +1,5 @@
 use crate::media::process_friendly_app;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -137,6 +138,7 @@ fn collect_target_sessions(
     mgr: &IAudioSessionManager2,
     target_pid: Option<u32>,
     target_app: &str,
+    name_cache: &mut HashMap<u32, String>,
 ) -> Option<Vec<ISimpleAudioVolume>> {
     if target_pid.is_none() && target_app.is_empty() {
         return Some(Vec::new());
@@ -164,7 +166,10 @@ fn collect_target_sessions(
             let name_match = if exact {
                 true
             } else if !target_app.is_empty() {
-                process_friendly_app(pid).is_some_and(|n| n.eq_ignore_ascii_case(target_app))
+                let cached = name_cache.entry(pid).or_insert_with(|| {
+                    process_friendly_app(pid).unwrap_or_default()
+                });
+                !cached.is_empty() && cached.eq_ignore_ascii_case(target_app)
             } else {
                 false
             };
@@ -203,12 +208,13 @@ fn sync_current(
     handles: &AudioHandles,
     target_pid: Option<u32>,
     target_app: &str,
+    name_cache: &mut HashMap<u32, String>,
     level_bits: &AtomicU32,
     muted: &AtomicBool,
     is_per_app: &AtomicBool,
 ) -> bool {
     if let Some(ref mgr) = handles.sessions {
-        if let Some(list) = collect_target_sessions(mgr, target_pid, target_app) {
+        if let Some(list) = collect_target_sessions(mgr, target_pid, target_app, name_cache) {
             if let Some(first) = list.first() {
                 unsafe {
                     if let (Ok(lvl), Ok(m)) = (first.GetMasterVolume(), first.GetMute()) {
@@ -239,12 +245,13 @@ fn apply_volume_cmd(
     handles: &AudioHandles,
     target_pid: Option<u32>,
     target_app: &str,
+    name_cache: &mut HashMap<u32, String>,
     cmd_set: Option<f32>,
     is_per_app: &AtomicBool,
     muted_out: &AtomicBool,
 ) -> bool {
     if let Some(ref mgr) = handles.sessions {
-        if let Some(list) = collect_target_sessions(mgr, target_pid, target_app) {
+        if let Some(list) = collect_target_sessions(mgr, target_pid, target_app, name_cache) {
             if !list.is_empty() {
                 is_per_app.store(true, Ordering::Release);
                 let mut any_ok = false;
@@ -318,14 +325,28 @@ fn worker_loop(
     let mut handles = open_audio();
     let mut target_pid: Option<u32> = None;
     let mut target_app = String::new();
+    let mut name_cache: HashMap<u32, String> = HashMap::new();
+    let mut last_cache_clear = Instant::now();
     let mut last_cmd_at: Option<Instant> = None;
 
     if let Some(ref h) = handles {
-        sync_current(h, target_pid, &target_app, &level_bits, &muted, &is_per_app);
+        sync_current(
+            h,
+            target_pid,
+            &target_app,
+            &mut name_cache,
+            &level_bits,
+            &muted,
+            &is_per_app,
+        );
     }
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        if last_cache_clear.elapsed() >= Duration::from_secs(30) {
+            name_cache.clear();
+            last_cache_clear = Instant::now();
+        }
+        match rx.recv_timeout(Duration::from_millis(1_500)) {
             Ok(first_cmd) => {
                 let mut latest_vol: Option<Option<f32>> = None; // Some(Some(lvl)) = Set, Some(None) = ToggleMute
                 let mut target_changed = false;
@@ -336,6 +357,8 @@ fn worker_loop(
                         if pid != target_pid || !app_name.eq_ignore_ascii_case(&target_app) {
                             target_pid = pid;
                             target_app = app_name;
+                            name_cache.clear();
+                            last_cache_clear = Instant::now();
                             target_changed = true;
                         }
                     }
@@ -354,6 +377,7 @@ fn worker_loop(
                             h,
                             target_pid,
                             &target_app,
+                            &mut name_cache,
                             cmd_opt,
                             &is_per_app,
                             &muted,
@@ -365,6 +389,7 @@ fn worker_loop(
                             h,
                             target_pid,
                             &target_app,
+                            &mut name_cache,
                             &level_bits,
                             &muted,
                             &is_per_app,
@@ -382,13 +407,29 @@ fn worker_loop(
                     continue;
                 }
                 if let Some(ref h) = handles {
-                    if !sync_current(h, target_pid, &target_app, &level_bits, &muted, &is_per_app) {
+                    if !sync_current(
+                        h,
+                        target_pid,
+                        &target_app,
+                        &mut name_cache,
+                        &level_bits,
+                        &muted,
+                        &is_per_app,
+                    ) {
                         handles = open_audio();
                     }
                 } else {
                     handles = open_audio();
                     if let Some(ref h) = handles {
-                        sync_current(h, target_pid, &target_app, &level_bits, &muted, &is_per_app);
+                        sync_current(
+                            h,
+                            target_pid,
+                            &target_app,
+                            &mut name_cache,
+                            &level_bits,
+                            &muted,
+                            &is_per_app,
+                        );
                     }
                 }
             }

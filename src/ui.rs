@@ -28,7 +28,7 @@ use crate::theme::{
     lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, EdgeLayoutPreset, Palette, PaletteKind,
     SourceFilter, SttProvider, VizMode, WindowForm,
 };
-use crate::track_intel::{normalize_track_key, TrackMemoryStore};
+use crate::track_intel::{normalize_track_key, TrackGuidance, TrackMemoryStore};
 use crate::vad::LiveVadMonitor;
 use crate::volume::VolumeController;
 use std::cell::{Cell, RefCell};
@@ -48,7 +48,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     FW_SEMIBOLD, HBITMAP, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_PEN,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
-use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -209,8 +208,24 @@ struct AppState {
     last_mem_save: Instant,
     cached_lyric_struct: LyricStructure,
     cached_lyric_rev: u64,
+    cached_track_artist: String,
+    cached_track_title: String,
+    cached_track_key: String,
+    last_guidance_at: Instant,
+    cached_guidance: TrackGuidance,
     last_mir_track_key: String,
     last_mir_pos_ms: u64,
+    last_media_rev: u64,
+    last_click_through: Option<bool>,
+    last_present: Instant,
+    force_redraw: bool,
+    idle_settled: bool,
+    prev_win_geom: (i32, i32, i32, i32),
+    prev_cover_snap: [[u8; 3]; 3],
+    prev_media_key: (String, String, bool, u64, RepeatMode),
+    prev_media_pos_sec: u64,
+    prev_vol_key: (u32, bool),
+    prev_hover_key: (bool, HoverButton, Option<i32>),
     fx: FxState,
     joker: JokerState,
     dancer: DancerState,
@@ -367,6 +382,9 @@ impl AppState {
             [def_cov.stop_c.0 as f32, def_cov.stop_c.1 as f32, def_cov.stop_c.2 as f32],
         ];
         let now = Instant::now();
+        let past_now = now
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or(now);
         Self {
             audio,
             media_monitor: MediaMonitor::start(),
@@ -404,8 +422,24 @@ impl AppState {
             last_mem_save: now,
             cached_lyric_struct: LyricStructure::default(),
             cached_lyric_rev: 0,
+            cached_track_artist: String::new(),
+            cached_track_title: String::new(),
+            cached_track_key: String::new(),
+            last_guidance_at: past_now,
+            cached_guidance: TrackGuidance::default(),
             last_mir_track_key: String::new(),
             last_mir_pos_ms: 0,
+            last_media_rev: u64::MAX,
+            last_click_through: None,
+            last_present: past_now,
+            force_redraw: true,
+            idle_settled: false,
+            prev_win_geom: (0, 0, 0, 0),
+            prev_cover_snap: [[0; 3]; 3],
+            prev_media_key: (String::new(), String::new(), false, 0, RepeatMode::Off),
+            prev_media_pos_sec: u64::MAX,
+            prev_vol_key: (0, false),
+            prev_hover_key: (false, HoverButton::None, None),
             fx: FxState::new(),
             joker,
             dancer,
@@ -455,7 +489,9 @@ impl AppState {
         }
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
+        self.force_redraw = true;
+        self.idle_settled = false;
         let _ = self.settings.save_to_path(&self.settings_path);
     }
 
@@ -719,10 +755,14 @@ pub fn set_stt_api_key(key: String) {
 }
 
 fn sync_mir_state(s: &mut AppState) {
-    let vad_active = (s.settings.joker_mode || s.settings.dancer_mode)
+    let vis_active = s.visible && !s.fs_hidden;
+    let vad_active = vis_active
+        && (s.settings.joker_mode || s.settings.dancer_mode)
         && s.settings.music_ai.silero_vad;
-    s.audio.set_mir_enabled(true);
+    s.audio.set_mir_enabled(vis_active);
+    s.audio.set_stt_enabled(vis_active && s.settings.show_stt);
     s.vad.set_enabled(vad_active);
+    s.media_monitor.set_active(vis_active);
 }
 
 pub fn set_silero_vad(enabled: bool) {
@@ -992,6 +1032,11 @@ fn apply_topmost(hwnd: HWND, topmost: bool) {
 fn toggle_visibility(hwnd: HWND) {
     let now_visible = with_state(|s| {
         s.visible = !s.visible;
+        if s.visible {
+            s.force_redraw = true;
+            s.idle_settled = false;
+        }
+        sync_mir_state(s);
         s.visible
     })
     .unwrap_or(true);
@@ -1001,7 +1046,12 @@ fn toggle_visibility(hwnd: HWND) {
 }
 
 fn show_widget(hwnd: HWND) {
-    with_state(|s| s.visible = true);
+    with_state(|s| {
+        s.visible = true;
+        s.force_redraw = true;
+        s.idle_settled = false;
+        sync_mir_state(s);
+    });
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -1691,13 +1741,13 @@ unsafe fn present_widget(hwnd: HWND) {
         let uh = h as usize;
         let pal = state.settings.palette.colors_with_custom(eff_custom);
         if edge_memes_on {
-            pixels.fill(0);
             let min_rib = scale(state.settings.edge_height_px as i32, dpi) as f32;
             let max_rib = scale((state.settings.edge_height_px as i32).max(68), dpi) as f32;
             let rib_h = ((min_rib + (max_rib - min_rib) * state.hover_anim.clamp(0.0, 1.0))
                 .round() as usize)
                 .clamp(12, uh);
             let row_off = (uh - rib_h) * uw;
+            pixels[..row_off].fill(0);
             render_frame_pixels_with_crossfade(&mut pixels[row_off..], uw, rib_h, &view, None);
         } else {
             let xfade = state
@@ -2690,9 +2740,13 @@ fn tick_frame(hwnd: HWND) -> f32 {
             }
             if is_fs && !s.fs_hidden {
                 s.fs_hidden = true;
+                sync_mir_state(s);
                 Some(false)
             } else if !is_fs && s.fs_hidden {
                 s.fs_hidden = false;
+                s.force_redraw = true;
+                s.idle_settled = false;
+                sync_mir_state(s);
                 Some(true)
             } else {
                 None
@@ -2803,7 +2857,14 @@ fn tick_frame(hwnd: HWND) -> f32 {
         // Smooth crossfade decay for mode transitions
         if let Some((pm, mut pa)) = state.adaptive_crossfade {
             pa -= dt / 0.72;
-            state.adaptive_crossfade = if pa <= 0.01 { None } else { Some((pm, pa)) };
+            if pa <= 0.01 {
+                state.adaptive_crossfade = None;
+                if state.crossfade_buf.capacity() > 0 {
+                    state.crossfade_buf = Vec::new();
+                }
+            } else {
+                state.adaptive_crossfade = Some((pm, pa));
+            }
         }
 
         // Smooth minimal progress/seek bar hover & cursor tracking (Card, Island, EdgeAura)
@@ -2843,12 +2904,13 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 }
             }
         }
-        // Per-control click-through on EdgeAura so apps behind empty ribbon space stay clickable
+        // Per-control click-through on EdgeAura (disabled while hovered in fullscreen so wheel works anywhere on the ribbon)
         let want_ct = is_edge_now
             && state.drag == DragAction::None
+            && !(state.fs_active && hovered)
             && hover_btn == HoverButton::None
             && !on_edge_seek;
-        apply_click_through(hwnd, want_ct);
+        apply_click_through(hwnd, want_ct, &mut state.last_click_through);
 
         state.timeline_hover += (tl_hov_target - state.timeline_hover) * (1.0 - (-11.0 * dt).exp());
         if tl_hx.is_some() {
@@ -2857,11 +2919,12 @@ fn tick_frame(hwnd: HWND) -> f32 {
             state.timeline_hover_x = None;
         }
 
-        let (sr, active, _) = state
+        let (sr, active) = state
             .audio
             .snapshot_stereo(&mut state.samples, &mut state.stereo_samples);
         state.active_audio = active;
 
+        let media_rev = state.media_monitor.poll_rev();
         let pref = if state.settings.preferred_source.is_empty() {
             None
         } else {
@@ -2931,6 +2994,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
         if let Some(new_struct) = state.lyrics.structure_if_changed(&mut state.cached_lyric_rev) {
             state.cached_lyric_struct = new_struct;
         }
+        let prev_lyric_line = state.lyric_window.line_id;
         if state.settings.show_lyrics {
             let next_win = state.lyrics.current_window(
                 state.media_info.estimated_position_ms(),
@@ -2954,7 +3018,10 @@ fn tick_frame(hwnd: HWND) -> f32 {
             state.lyric_out_cur.clear();
             state.lyric_trans = 1.0;
         }
+        let lyric_changed = state.lyric_window.line_id != prev_lyric_line;
 
+        let mut stt_changed = false;
+        let mut stt_target = 0.0f32;
         if state.settings.show_stt {
             let (stt_chunk, stt_sr) = state.audio.drain_stt_audio();
             if !stt_chunk.is_empty() {
@@ -2976,79 +3043,109 @@ fn tick_frame(hwnd: HWND) -> f32 {
             if next_stt != state.stt_line {
                 state.stt_line = next_stt;
                 state.stt_fade = 0.0;
+                stt_changed = true;
             }
-            let stt_target = if state.stt_line.trim().is_empty() { 0.0 } else { 1.0 };
+            stt_target = if state.stt_line.trim().is_empty() { 0.0 } else { 1.0 };
             state.stt_fade += (stt_target - state.stt_fade) * (1.0 - (-9.0 * dt).exp());
         } else {
+            if !state.stt_line.is_empty() {
+                stt_changed = true;
+            }
             state.stt_line.clear();
             state.stt_fade = 0.0;
         }
 
-        let mut names: Vec<String> = Vec::new();
-        for sess in &snap.sessions {
-            if !sess.app_name.is_empty()
-                && !names.iter().any(|n| n.eq_ignore_ascii_case(&sess.app_name))
-            {
-                names.push(sess.app_name.clone());
+        if media_rev != state.last_media_rev {
+            state.last_media_rev = media_rev;
+            let mut names: Vec<String> = Vec::new();
+            for sess in &snap.sessions {
+                if !sess.app_name.is_empty()
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case(&sess.app_name))
+                {
+                    names.push(sess.app_name.clone());
+                }
             }
+            state.available_sources = names;
         }
-        state.available_sources = names;
 
         state.analyzer.update(&state.samples, sr, dt, active);
+        let mut inst_target = 0.0f32;
         {
-            let track_key = normalize_track_key(&state.media_info.artist, &state.media_info.title);
             let pos_ms = state.media_info.estimated_position_ms();
-            if !track_key.is_empty() && track_key != state.last_mir_track_key {
+            let mut track_changed = false;
+            if state.media_info.artist != state.cached_track_artist
+                || state.media_info.title != state.cached_track_title
+            {
+                state.cached_track_artist.clone_from(&state.media_info.artist);
+                state.cached_track_title.clone_from(&state.media_info.title);
+                state.cached_track_key =
+                    normalize_track_key(&state.media_info.artist, &state.media_info.title);
+                track_changed = true;
+            }
+            let track_key = &state.cached_track_key;
+            if !track_key.is_empty() && *track_key != state.last_mir_track_key {
                 if state.track_memory_dirty {
                     let _ = state.track_memory.save_default();
                     state.track_memory_dirty = false;
                     state.last_mem_save = now;
                 }
                 state.track_memory.on_track_started(
-                    &track_key,
+                    track_key,
                     &state.media_info.artist,
                     &state.media_info.title,
                     state.media_info.duration_ms,
                 );
-                state.last_mir_track_key = track_key.clone();
+                state.last_mir_track_key.clone_from(track_key);
                 state.last_mir_pos_ms = 0;
                 state.music_ai.reset_track();
                 state.vad.reset();
+                track_changed = true;
             } else if state.last_mir_pos_ms > 0 && pos_ms.abs_diff(state.last_mir_pos_ms) > 4500 {
                 state.music_ai.reset_latches();
             }
             state.last_mir_pos_ms = pos_ms;
-            let target_pid = if state.settings.music_ai.process_loopback && state.media_info.is_playing {
+            let target_pid = if state.settings.music_ai.process_loopback
+                && state.media_info.is_playing
+                && !state.fs_active
+            {
                 state.media_info.process_id
             } else {
                 None
             };
             state.audio.set_mir_target_pid(target_pid);
-            let (mir_chunk, mir_sr, isolated) = state.audio.drain_mir_audio();
-            let side_ratio = state.audio.mir_side_ratio();
-            state.music_ai.set_side_ratio(side_ratio);
-            if !mir_chunk.is_empty() {
-                state.music_ai.push_samples(&mir_chunk, mir_sr);
-                if vad_active {
-                    state.vad.push_samples(&mir_chunk, mir_sr);
+            let isolated = if active {
+                let (mir_chunk, mir_sr, iso) = state.audio.drain_mir_audio();
+                let side_ratio = state.audio.mir_side_ratio();
+                state.music_ai.set_side_ratio(side_ratio);
+                if !mir_chunk.is_empty() {
+                    state.music_ai.push_samples(&mir_chunk, mir_sr);
+                    if vad_active {
+                        state.vad.push_samples(&mir_chunk, mir_sr);
+                    }
                 }
-            }
-            let lyric_opt = if state.settings.music_ai.lrclib_structure
-                && state.cached_lyric_struct.has_synced
-                && state.cached_lyric_struct.track_key == track_key
-            {
-                Some(&state.cached_lyric_struct)
+                iso
             } else {
-                None
+                false
             };
-            let guidance = state.track_memory.build_guidance(
-                &track_key,
-                pos_ms,
-                lyric_opt,
-                if vad_active { state.vad.speech_prob() } else { None },
-                &state.settings.music_ai,
-            );
-            state.music_ai.set_guidance(guidance);
+            if track_changed || now.duration_since(state.last_guidance_at).as_millis() >= 250 {
+                state.last_guidance_at = now;
+                let lyric_opt = if state.settings.music_ai.lrclib_structure
+                    && state.cached_lyric_struct.has_synced
+                    && state.cached_lyric_struct.track_key == *track_key
+                {
+                    Some(&state.cached_lyric_struct)
+                } else {
+                    None
+                };
+                state.cached_guidance = state.track_memory.build_guidance(
+                    track_key,
+                    pos_ms,
+                    lyric_opt,
+                    if vad_active { state.vad.speech_prob() } else { None },
+                    &state.settings.music_ai,
+                );
+            }
+            state.music_ai.set_guidance(state.cached_guidance);
             let telemetry =
                 state
                     .music_ai
@@ -3061,7 +3158,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 state.last_mem_record = now;
                 let sample = state.music_ai.track_sample(telemetry.is_silent);
                 state.track_memory.record_sample(
-                    &track_key,
+                    track_key,
                     &state.media_info.artist,
                     &state.media_info.title,
                     state.media_info.duration_ms,
@@ -3118,7 +3215,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             let gap_closing = telemetry
                 .instrumental_eta_sec
                 .is_some_and(|e| e <= 0.8);
-            let inst_target = if telemetry.in_instrumental && state.settings.living_lyrics && !gap_closing {
+            inst_target = if telemetry.in_instrumental && state.settings.living_lyrics && !gap_closing {
                 1.0
             } else {
                 0.0
@@ -3147,6 +3244,8 @@ fn tick_frame(hwnd: HWND) -> f32 {
             }
         }
 
+        let mut target_edge_h = state.edge_aura_h;
+        let mut target_island_exp = state.island_expand;
         // Spatial window geometry sync (EdgeAura / freely draggable DynamicIsland / Dock-to-Player)
         if state.drag == DragAction::None {
             let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -3167,6 +3266,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                         } else {
                             scale(base_h, dpi) as f32
                         };
+                        target_edge_h = target_h;
                         state.edge_aura_h += (target_h - state.edge_aura_h) * (1.0 - (-12.0 * dt).exp());
                         let aura_h = state.edge_aura_h.round().max(12.0) as i32;
                         state.win_x = edge_bounds.left;
@@ -3176,6 +3276,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                     }
                     WindowForm::DynamicIsland => {
                         let target_exp = if state.hovered { 1.0 } else { 0.0 };
+                        target_island_exp = target_exp;
                         state.island_expand += (target_exp - state.island_expand) * (1.0 - (-9.0 * dt).exp());
                         let coll_w = scale(268, dpi) as f32;
                         let coll_h = scale(42, dpi) as f32;
@@ -3258,7 +3359,86 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
 
         state.fx.update_with_ai(dt, state.analyzer.bass, state.analyzer.energy, state.viz_ai_fx);
-        (dt, true)
+
+        // Adaptive frame pacing: cap desktop to 60 FPS, unhovered fullscreen to 30 FPS, skip DWM uploads when idle & settled
+        let geom_now = (state.win_x, state.win_y, state.win_w, state.win_h);
+        let geom_changed = geom_now != state.prev_win_geom;
+        let hover_key = (state.hovered, state.hover_btn, state.timeline_hover_x);
+        let hover_changed = hover_key != state.prev_hover_key;
+        let cov_c = state.cover_colors_smooth();
+        let cov_snap = [
+            [cov_c.stop_a.0, cov_c.stop_a.1, cov_c.stop_a.2],
+            [cov_c.stop_b.0, cov_c.stop_b.1, cov_c.stop_b.2],
+            [cov_c.stop_c.0, cov_c.stop_c.1, cov_c.stop_c.2],
+        ];
+        let cover_changed = cov_snap != state.prev_cover_snap;
+        let media_changed = state.prev_media_key.0 != state.media_info.app_name
+            || state.prev_media_key.1 != state.media_info.title
+            || state.prev_media_key.2 != state.media_info.is_playing
+            || state.prev_media_key.3 != state.media_info.duration_ms
+            || state.prev_media_key.4 != state.media_info.repeat_mode;
+        let pos_sec = state.media_info.estimated_position_ms() / 1000;
+        let pos_visible = state.media_info.duration_ms > 0
+            && (!is_edge_now || state.hover_anim > 0.18);
+        let pos_sec_changed = pos_visible && pos_sec != state.prev_media_pos_sec;
+        let vol_key = (state.volume_level.to_bits(), state.volume_muted);
+        let vol_changed = vol_key != state.prev_vol_key;
+        let edge_memes_vis = is_edge_now && (state.settings.dancer_mode || state.settings.joker_mode);
+        let memes_vis = !is_coll_now
+            && (state.settings.dancer_mode || state.settings.joker_mode)
+            && (!is_edge_now || edge_memes_vis);
+        let audio_moving = active || state.analyzer.energy > 0.004 || state.analyzer.bass > 0.004;
+        let animating = audio_moving
+            || (target_anim - state.hover_anim).abs() > 0.005
+            || (target_vp - state.vol_popup_anim).abs() > 0.005
+            || state.volume_hud_timer > 0.01
+            || state.adaptive_crossfade.is_some()
+            || (tl_hov_target - state.timeline_hover).abs() > 0.005
+            || state.lyric_trans < 0.995
+            || (stt_target - state.stt_fade).abs() > 0.005
+            || (inst_target - state.instrumental_fade).abs() > 0.005
+            || (is_edge_now && (state.edge_aura_h - target_edge_h).abs() > 0.6)
+            || (state.settings.window_form == WindowForm::DynamicIsland
+                && (state.island_expand - target_island_exp).abs() > 0.005)
+            || memes_vis;
+        let immediate = state.force_redraw
+            || geom_changed
+            || hover_changed
+            || media_changed
+            || cover_changed
+            || vol_changed
+            || pos_sec_changed
+            || lyric_changed
+            || stt_changed;
+        let min_present_ms = if state.fs_active
+            && !state.hovered
+            && state.volume_hud_timer <= 0.01
+            && state.vol_popup_anim <= 0.01
+        {
+            33u128
+        } else {
+            16u128
+        };
+        let draw_now = immediate
+            || (animating && now.duration_since(state.last_present).as_millis() >= min_present_ms);
+        if draw_now {
+            state.last_present = now;
+            state.force_redraw = false;
+            state.prev_win_geom = geom_now;
+            state.prev_hover_key = hover_key;
+            state.prev_cover_snap = cov_snap;
+            if media_changed {
+                state.prev_media_key.0.clone_from(&state.media_info.app_name);
+                state.prev_media_key.1.clone_from(&state.media_info.title);
+                state.prev_media_key.2 = state.media_info.is_playing;
+                state.prev_media_key.3 = state.media_info.duration_ms;
+                state.prev_media_key.4 = state.media_info.repeat_mode;
+            }
+            state.prev_media_pos_sec = pos_sec;
+            state.prev_vol_key = vol_key;
+        }
+        state.idle_settled = !immediate && !animating;
+        (dt, draw_now)
     })
     .unwrap_or((0.016, false));
 
@@ -3364,7 +3544,11 @@ fn run_hotkey_action(hwnd: HWND, action: HotkeyAction) {
     }
 }
 
-fn apply_click_through(hwnd: HWND, enable: bool) {
+fn apply_click_through(hwnd: HWND, enable: bool, cache: &mut Option<bool>) {
+    if *cache == Some(enable) {
+        return;
+    }
+    *cache = Some(enable);
     unsafe {
         let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let has = (cur & (WS_EX_TRANSPARENT as isize)) != 0;
@@ -3896,7 +4080,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEWHEEL => {
             let allow_wheel = with_state(|s| {
                 if s.settings.window_form == WindowForm::EdgeAura {
-                    s.hover_btn == HoverButton::VolumeMute
+                    s.fs_active || s.hover_btn == HoverButton::VolumeMute
                 } else {
                     true
                 }
@@ -4051,8 +4235,6 @@ pub fn run() {
     });
 
     unsafe {
-        timeBeginPeriod(1);
-
         let hinstance: HINSTANCE = GetModuleHandleW(ptr::null());
         let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         let class_name = to_wide(WINDOW_CLASS_NAME);
@@ -4086,7 +4268,6 @@ pub fn run() {
             ptr::null(),
         );
         if hwnd.is_null() {
-            timeEndPeriod(1);
             return;
         }
         MAIN_HWND.with(|c| c.set(hwnd));
@@ -4188,7 +4369,7 @@ pub fn run() {
             let dt = tick_frame(hwnd);
             settings_ui::tick_and_draw(dt);
 
-            let (is_vis, is_fs_hidden, poll_hk_fast) = with_state(|s| {
+            let (is_vis, is_fs_hidden, is_idle, is_fs_active, is_interacting, poll_hk_fast) = with_state(|s| {
                 let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
                     || settings_ui::is_capturing_hotkey();
                 let needs_poll =
@@ -4197,21 +4378,33 @@ pub fn run() {
                 let fs_fast = s.fs_hidden
                     && s.settings.hotkeys.global_enabled
                     && !s.settings.hotkeys.pause_in_fullscreen;
-                (s.visible, s.fs_hidden, needs_poll || fs_fast)
+                let interacting = s.hovered || s.volume_hud_timer > 0.01 || s.vol_popup_anim > 0.01;
+                (
+                    s.visible,
+                    s.fs_hidden,
+                    s.idle_settled,
+                    s.fs_active,
+                    interacting,
+                    needs_poll || fs_fast,
+                )
             })
-            .unwrap_or((false, false, false));
-            if is_vis && !is_fs_hidden {
-                let _ = DwmFlush();
-            } else if poll_hk_fast {
+            .unwrap_or((false, false, true, false, false, false));
+            if !is_vis && !poll_hk_fast {
+                WaitMessage();
+            } else if poll_hk_fast && (is_fs_hidden || !is_vis) {
                 std::thread::sleep(std::time::Duration::from_millis(40));
             } else if is_vis && is_fs_hidden {
                 std::thread::sleep(std::time::Duration::from_millis(250));
+            } else if is_idle {
+                let sleep_ms = if poll_hk_fast { 40 } else { 100 };
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            } else if is_fs_active {
+                let sleep_ms = if is_interacting { 16 } else { 33 };
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             } else {
-                WaitMessage();
+                let _ = DwmFlush();
             }
         }
-
-        timeEndPeriod(1);
     }
 }
 

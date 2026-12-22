@@ -356,7 +356,12 @@ fn vad_worker_loop(
 
     loop {
         if !enabled.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(200));
+            if session.is_some() {
+                session = None;
+                init_attempted = false;
+                available.store(false, Ordering::Relaxed);
+            }
+            thread::sleep(Duration::from_millis(1000));
             continue;
         }
 
