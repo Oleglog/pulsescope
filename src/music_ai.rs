@@ -11,12 +11,12 @@ const LOG_BINS: usize = 72;
 const MIN_FREQ: f32 = 28.0;
 const MAX_FREQ: f32 = 16_000.0;
 const ODF_RING_LEN: usize = 256;
-const STAT_WIN: usize = 16;
+const STAT_WIN: usize = 32;
 const MEM_CAP: usize = 300;
-const MEM_STRIDE: usize = 9;
+const MEM_STRIDE: usize = 18;
 const LUFS_LONG_HOPS: usize = 141;
 const LUFS_MOM_HOPS: usize = 19;
-const HPSS_T: usize = 5;
+const HPSS_T: usize = 9;
 const NOVELTY_CAP: usize = 40;
 const MAX_PENDING_SAMPLES: usize = 24_000;
 
@@ -970,7 +970,7 @@ impl MusicAi {
                     self.track_peak_low_db = pk_low;
                 }
             }
-            if self.odf_count < 80 {
+            if self.odf_count < 160 {
                 if let Some(kb) = guidance.known_bpm {
                     if guidance.known_bpm_conf >= 0.35 {
                         self.bpm = kb.clamp(72.0, 185.0);
@@ -1436,7 +1436,7 @@ impl MusicAi {
             if self.log_hist_count < HPSS_T {
                 self.log_hist_count += 1;
             }
-            if self.log_hist_count >= HPSS_T {
+            if self.log_hist_count >= 5 {
                 let mut harm_e = 0.0f32;
                 let mut perc_e = 0.0f32;
                 let mut t_buf = [0.0f32; HPSS_T];
@@ -1618,7 +1618,7 @@ impl MusicAi {
         if self.odf_count < ODF_RING_LEN {
             self.odf_count += 1;
         }
-        if !self.lightweight && self.hop_count.is_multiple_of(8) && self.odf_count >= 80 {
+        if !self.lightweight && self.hop_count.is_multiple_of(16) && self.odf_count >= 160 {
             self.update_tempo_btrack(sr);
         }
 
@@ -1674,7 +1674,7 @@ impl MusicAi {
         if !self.lightweight {
             self.novelty_accum += 1;
         }
-        if !self.lightweight && self.novelty_accum >= 5 && music_active {
+        if !self.lightweight && self.novelty_accum >= 9 && music_active {
             self.novelty_accum = 0;
             let lufs_n = ((total_db + 50.0) / 42.0).clamp(0.0, 1.0);
             let vec = [
@@ -2181,12 +2181,12 @@ impl MusicAi {
         // BTrack-style cumulative score DP confidence over the recent window (precomputed Gaussian kernel).
         let win = n.min(256);
         let offset = n - win;
-        let period = ((60.0 * hop_rate) / self.bpm).round().clamp(12.0, 60.0) as usize;
+        let period = ((60.0 * hop_rate) / self.bpm).round().clamp(16.0, 90.0) as usize;
         let sigma = (period as f32 * 0.14).max(1.5);
         let alpha = 0.90f32;
         let d_lo = (period / 2).max(4);
         let d_max = (period * 3 / 2).min(win);
-        let mut g_lut = [0.0f32; 128];
+        let mut g_lut = [0.0f32; 160];
         for (d, slot) in g_lut.iter_mut().enumerate().take(d_max + 1).skip(d_lo) {
             let diff = (d as f32 - period as f32) / sigma;
             *slot = (-0.5 * diff * diff).exp();
