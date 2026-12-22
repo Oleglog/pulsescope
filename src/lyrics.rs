@@ -33,6 +33,10 @@ pub struct LyricsWindow {
     pub next: String,
     pub line_id: u64,
     pub progress: f32,
+    pub words_progress: Vec<(String, f32)>,
+    pub active_word_idx: usize,
+    pub word_pulse: f32,
+    pub has_word_timing: bool,
 }
 
 #[derive(Clone, Default)]
@@ -958,15 +962,97 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     Some(mins * 60_000 + whole_s * 1_000 + frac_ms)
 }
 
+fn compute_word_states(
+    text: &str,
+    words: &[(u64, String)],
+    pos_ms: u64,
+    line_end_ms: u64,
+    fallback_progress: f32,
+) -> (Vec<(String, f32)>, usize, f32, bool) {
+    if !words.is_empty() {
+        let target = pos_ms.saturating_add(80);
+        let mut out: Vec<(String, f32)> = Vec::new();
+        let mut active_idx = 0usize;
+        let mut pulse = 0.0f32;
+        for (i, (w_ms, w_raw)) in words.iter().enumerate() {
+            let trimmed = w_raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let next_ms = words
+                .get(i + 1)
+                .map(|(t, _)| *t)
+                .unwrap_or_else(|| line_end_ms.max(w_ms.saturating_add(300)));
+            let span = next_ms.saturating_sub(*w_ms).max(1);
+            let p = if target >= next_ms {
+                1.0
+            } else if target <= *w_ms {
+                0.0
+            } else {
+                let elapsed = target.saturating_sub(*w_ms);
+                active_idx = out.len();
+                let age_sec = elapsed as f32 / 1000.0;
+                pulse = (-age_sec * 8.5).exp().clamp(0.0, 1.0);
+                (elapsed as f32 / span as f32).clamp(0.0, 1.0)
+            };
+            if target >= next_ms {
+                active_idx = out.len();
+            }
+            out.push((trimmed.to_string(), p));
+        }
+        if !out.is_empty() {
+            return (out, active_idx, pulse, true);
+        }
+    }
+
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return (Vec::new(), 0, 0.0, false);
+    }
+    let weights: Vec<f32> = tokens
+        .iter()
+        .map(|w| w.chars().map(char_timing_weight).sum::<f32>().max(0.6))
+        .collect();
+    let total_w: f32 = weights.iter().sum::<f32>().max(1e-4);
+    let mut acc = 0.0f32;
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut active_idx = 0usize;
+    let mut pulse = 0.0f32;
+    let fp = fallback_progress.clamp(0.0, 1.0);
+    for (tok, w) in tokens.into_iter().zip(weights.into_iter()) {
+        let s = acc / total_w;
+        acc += w;
+        let e = acc / total_w;
+        let p = if fp >= e {
+            active_idx = out.len();
+            1.0
+        } else if fp <= s {
+            0.0
+        } else {
+            let local = ((fp - s) / (e - s).max(1e-4)).clamp(0.0, 1.0);
+            active_idx = out.len();
+            pulse = (1.0 - local * 2.6).clamp(0.0, 1.0);
+            local
+        };
+        out.push((tok.to_string(), p));
+    }
+    (out, active_idx, pulse, false)
+}
+
 pub fn active_plain_window(lines: &[String], pos_ms: u64, duration_ms: u64) -> LyricsWindow {
     if lines.is_empty() {
         return LyricsWindow::default();
     }
     if lines.len() == 1 {
+        let words_progress = lines[0]
+            .split_whitespace()
+            .map(|w| (w.to_string(), 1.0))
+            .collect();
         return LyricsWindow {
             current: lines[0].clone(),
             line_id: 1,
             progress: 1.0,
+            words_progress,
             ..Default::default()
         };
     }
@@ -986,6 +1072,10 @@ pub fn active_plain_window(lines: &[String], pos_ms: u64, duration_ms: u64) -> L
         let rel = (pos_ms - start_ms) as f64 / span_ms as f64;
         ((rel * lines.len() as f64).floor() as usize).min(lines.len() - 1)
     };
+    let words_progress = lines[idx]
+        .split_whitespace()
+        .map(|w| (w.to_string(), 1.0))
+        .collect();
     LyricsWindow {
         prev: if idx > 0 {
             lines[idx - 1].clone()
@@ -997,6 +1087,10 @@ pub fn active_plain_window(lines: &[String], pos_ms: u64, duration_ms: u64) -> L
         line_id: (idx + 1) as u64,
         // Plain lyrics have no timestamps, so show the full line cleanly without fake sweep.
         progress: 1.0,
+        words_progress,
+        active_word_idx: 0,
+        word_pulse: 0.0,
+        has_word_timing: false,
     }
 }
 
@@ -1035,6 +1129,7 @@ pub fn active_lrc_window(
                 next: next_text,
                 line_id: (lines.len() + cur_i + 1) as u64,
                 progress: 0.0,
+                ..Default::default()
             };
         }
     }
@@ -1045,13 +1140,16 @@ pub fn active_lrc_window(
         .map(|l| l.start_ms)
         .unwrap_or_else(|| duration_ms.max(start + 4_000));
     let span = end.saturating_sub(start).max(500);
+    let line_end = cur.end_ms.unwrap_or(end);
     let progress = if !cur.words.is_empty() {
-        enhanced_word_progress(&cur.words, pos_ms, cur.end_ms.unwrap_or(end))
+        enhanced_word_progress(&cur.words, pos_ms, line_end)
     } else {
         let sing_dur = adaptive_singing_duration_ms(&cur.text, span, cur.end_ms, start, ms_per_unit);
         let time_t = (target.saturating_sub(start) as f32 / sing_dur as f32).clamp(0.0, 1.0);
         word_weighted_progress(&cur.text, time_t)
     };
+    let (words_progress, active_word_idx, word_pulse, has_word_timing) =
+        compute_word_states(&cur.text, &cur.words, pos_ms, line_end, progress);
     LyricsWindow {
         prev: if cur_i > 0 {
             lines[cur_i - 1].text.clone()
@@ -1062,6 +1160,10 @@ pub fn active_lrc_window(
         next: next_text,
         line_id: (cur_i + 1) as u64,
         progress,
+        words_progress,
+        active_word_idx,
+        word_pulse,
+        has_word_timing,
     }
 }
 

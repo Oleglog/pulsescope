@@ -11,10 +11,15 @@ const PROC_LOOPBACK_SR: u32 = 48_000;
 
 struct RingState {
     samples: VecDeque<f32>,
+    stereo_samples: VecDeque<(f32, f32)>,
     stt_samples: VecDeque<f32>,
     mir_samples: VecDeque<f32>,
     proc_mir_samples: VecDeque<f32>,
     proc_mir_last_packet: Option<Instant>,
+    mid_energy_ema: f32,
+    side_energy_ema: f32,
+    proc_mid_energy_ema: f32,
+    proc_side_energy_ema: f32,
     sample_rate: u32,
     last_packet: Option<Instant>,
     status_label: String,
@@ -35,10 +40,15 @@ impl AudioCapture {
         let mir_target_pid = Arc::new(AtomicU32::new(0));
         let state = Arc::new(Mutex::new(RingState {
             samples: VecDeque::with_capacity(FFT_SIZE * 2),
+            stereo_samples: VecDeque::with_capacity(FFT_SIZE * 2),
             stt_samples: VecDeque::with_capacity(48_000 * 6),
             mir_samples: VecDeque::with_capacity(24_000),
             proc_mir_samples: VecDeque::with_capacity(24_000),
             proc_mir_last_packet: None,
+            mid_energy_ema: 0.0,
+            side_energy_ema: 0.0,
+            proc_mid_energy_ema: 0.0,
+            proc_side_energy_ema: 0.0,
             sample_rate: 48_000,
             last_packet: None,
             status_label: "Ожидание аудио...".to_string(),
@@ -130,6 +140,26 @@ impl AudioCapture {
         (samples, guard.sample_rate, false)
     }
 
+    pub fn mir_side_ratio(&self) -> f32 {
+        let Ok(guard) = self.state.lock() else {
+            return 0.0;
+        };
+        let proc_fresh = guard
+            .proc_mir_last_packet
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+        let (mid_e, side_e) = if proc_fresh {
+            (guard.proc_mid_energy_ema, guard.proc_side_energy_ema)
+        } else {
+            (guard.mid_energy_ema, guard.side_energy_ema)
+        };
+        let total = mid_e + side_e;
+        if total <= 1e-8 {
+            0.0
+        } else {
+            (side_e / total).clamp(0.0, 1.0)
+        }
+    }
+
     pub fn drain_stt_audio(&self) -> (Vec<f32>, u32) {
         let Ok(mut guard) = self.state.lock() else {
             return (Vec::new(), 48_000);
@@ -141,7 +171,11 @@ impl AudioCapture {
         (samples, guard.sample_rate)
     }
 
-    pub fn snapshot(&self, out: &mut [f32; FFT_SIZE]) -> (u32, bool, String) {
+    pub fn snapshot_stereo(
+        &self,
+        mono_out: &mut [f32; FFT_SIZE],
+        stereo_out: &mut [(f32, f32); FFT_SIZE],
+    ) -> (u32, bool, String) {
         let Ok(guard) = self.state.lock() else {
             return (48_000, false, "Ошибка буфера".to_string());
         };
@@ -153,11 +187,23 @@ impl AudioCapture {
 
         if guard.samples.len() >= FFT_SIZE {
             let start = guard.samples.len() - FFT_SIZE;
-            for (dst, src) in out.iter_mut().zip(guard.samples.iter().skip(start)) {
+            for (dst, src) in mono_out.iter_mut().zip(guard.samples.iter().skip(start)) {
                 *dst = *src;
             }
         } else {
-            out.fill(0.0);
+            mono_out.fill(0.0);
+        }
+
+        if guard.stereo_samples.len() >= FFT_SIZE {
+            let start = guard.stereo_samples.len() - FFT_SIZE;
+            for (dst, src) in stereo_out
+                .iter_mut()
+                .zip(guard.stereo_samples.iter().skip(start))
+            {
+                *dst = *src;
+            }
+        } else {
+            stereo_out.fill((0.0, 0.0));
         }
 
         (guard.sample_rate, active, guard.status_label.clone())
@@ -187,16 +233,40 @@ fn push_interleaved<T: Sample>(
     let max_stt = (sample_rate as usize).saturating_mul(6).max(48_000);
     let max_mir = (sample_rate as usize / 2).max(16_384);
 
+    let mut mid_acc = 0.0f32;
+    let mut side_acc = 0.0f32;
+    let mut frame_count = 0usize;
+
     for frame in data.chunks(channels) {
         let mut mono = 0.0f32;
         for &s in frame {
             mono += f32::from_sample(s);
         }
         mono /= frame.len() as f32;
+        let (left, right) = if frame.len() >= 2 {
+            (
+                f32::from_sample(frame[0]).clamp(-1.0, 1.0),
+                f32::from_sample(frame[1]).clamp(-1.0, 1.0),
+            )
+        } else {
+            let m = mono.clamp(-1.0, 1.0);
+            (m, m)
+        };
+        let mid = 0.5 * (left + right);
+        let side = 0.5 * (left - right);
+        mid_acc += mid * mid;
+        side_acc += side * side;
+        frame_count += 1;
+
         if guard.samples.len() >= FFT_SIZE * 2 {
             let _ = guard.samples.pop_front();
         }
         guard.samples.push_back(mono);
+
+        if guard.stereo_samples.len() >= FFT_SIZE * 2 {
+            let _ = guard.stereo_samples.pop_front();
+        }
+        guard.stereo_samples.push_back((left, right));
 
         if record_stt {
             if guard.stt_samples.len() >= max_stt {
@@ -211,6 +281,13 @@ fn push_interleaved<T: Sample>(
             }
             guard.mir_samples.push_back(mono);
         }
+    }
+    if frame_count > 0 {
+        let mid_rms2 = mid_acc / frame_count as f32;
+        let side_rms2 = side_acc / frame_count as f32;
+        let alpha = 0.18f32;
+        guard.mid_energy_ema += (mid_rms2 - guard.mid_energy_ema) * alpha;
+        guard.side_energy_ema += (side_rms2 - guard.side_energy_ema) * alpha;
     }
 }
 
@@ -361,15 +438,23 @@ fn run_process_loopback_session(
                 let consumed = frames.len() * 8;
                 if let Ok(mut guard) = state.lock() {
                     let max_proc = (PROC_LOOPBACK_SR as usize / 2).max(16_384);
+                    let mut mid_acc = 0.0f32;
+                    let mut side_acc = 0.0f32;
                     for f in frames {
-                        let l = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
-                        let r = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
-                        let mono = ((l + r) * 0.5).clamp(-1.0, 1.0);
+                        let l = f32::from_le_bytes([f[0], f[1], f[2], f[3]]).clamp(-1.0, 1.0);
+                        let r = f32::from_le_bytes([f[4], f[5], f[6], f[7]]).clamp(-1.0, 1.0);
+                        let mono = (l + r) * 0.5;
+                        let side = (l - r) * 0.5;
+                        mid_acc += mono * mono;
+                        side_acc += side * side;
                         if guard.proc_mir_samples.len() >= max_proc {
                             let _ = guard.proc_mir_samples.pop_front();
                         }
                         guard.proc_mir_samples.push_back(mono);
                     }
+                    let inv = 1.0 / frames.len() as f32;
+                    guard.proc_mid_energy_ema += (mid_acc * inv - guard.proc_mid_energy_ema) * 0.18;
+                    guard.proc_side_energy_ema += (side_acc * inv - guard.proc_side_energy_ema) * 0.18;
                     guard.proc_mir_last_packet = Some(Instant::now());
                 }
                 byte_queue.drain(..consumed);

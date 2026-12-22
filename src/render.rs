@@ -1,9 +1,19 @@
 use crate::dsp::NUM_BANDS;
-use crate::theme::{lerp_rgb, shade_color, CustomColors, Palette, PaletteKind, VizMode};
+use crate::scene_pack::SceneReactivity;
+use crate::scenes::{
+    draw_anticipation_timeline, draw_atmosphere, draw_chladni, draw_edge_aura, draw_ferrofluid,
+    draw_horizon, draw_island_pill_bars, draw_skin_overlay, draw_speech_capsule, SceneDrawCtx,
+};
+use crate::theme::{
+    lerp_rgb, shade_color, CustomColors, DesignSkin, Palette, PaletteKind, VizMode, WindowForm,
+};
+use crate::track_intel::TimelineSnapshot;
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 
 const MAX_PARTICLES: usize = 52;
 const MAX_RINGS: usize = 4;
+const HORIZON_LAYERS: usize = 12;
 
 #[derive(Clone, Copy)]
 struct Particle {
@@ -27,6 +37,14 @@ pub struct FxState {
     rings: [ShockRing; MAX_RINGS],
     prev_bass: f32,
     ring_cooldown: f32,
+    pub horizon_rows: VecDeque<[f32; NUM_BANDS]>,
+    horizon_accum: f32,
+    pub chladni_n: f32,
+    pub chladni_m: f32,
+    chladni_target_n: f32,
+    chladni_target_m: f32,
+    chladni_mode_idx: usize,
+    pub rain: [(f32, f32, f32); 28],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,6 +54,14 @@ pub struct VizAiFx {
     pub kick_pulse: f32,
     pub drop_flash: f32,
     pub chord_shift: f32,
+    pub snare_ripple: f32,
+    pub hihat_roll: f32,
+    pub melody_pitch: f32,
+    pub lufs_db: f32,
+    pub drop_eta_sec: Option<f32>,
+    pub silero_prob: f32,
+    pub track_pos_ms: u64,
+    pub track_dur_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,6 +98,17 @@ impl FxState {
             p.alpha = 0.25 + ((i * 37) % 100) as f32 / 100.0 * 0.55;
         }
 
+        let mut horizon_rows = VecDeque::with_capacity(HORIZON_LAYERS);
+        for _ in 0..HORIZON_LAYERS {
+            horizon_rows.push_back([0.04; NUM_BANDS]);
+        }
+        let mut rain = [(0.0f32, 0.0f32, 0.3f32); 28];
+        for (i, d) in rain.iter_mut().enumerate() {
+            d.0 = ((i * 67 + 13) % 1000) as f32 / 1000.0;
+            d.1 = ((i * 113 + 29) % 1000) as f32 / 1000.0;
+            d.2 = 0.22 + ((i * 37) % 100) as f32 / 100.0 * 0.45;
+        }
+
         Self {
             particles,
             rings: [ShockRing {
@@ -80,7 +117,61 @@ impl FxState {
             }; MAX_RINGS],
             prev_bass: 0.0,
             ring_cooldown: 0.0,
+            horizon_rows,
+            horizon_accum: 0.0,
+            chladni_n: 2.0,
+            chladni_m: 3.0,
+            chladni_target_n: 2.0,
+            chladni_target_m: 3.0,
+            chladni_mode_idx: 0,
+            rain,
         }
+    }
+
+    pub fn push_horizon_snapshot(&mut self, bands: &[f32; NUM_BANDS]) {
+        if self.horizon_rows.len() >= HORIZON_LAYERS {
+            let _ = self.horizon_rows.pop_back();
+        }
+        self.horizon_rows.push_front(*bands);
+    }
+
+    pub fn step_scene_state(
+        &mut self,
+        dt: f32,
+        bands: &[f32; NUM_BANDS],
+        ai: VizAiFx,
+        chord_changed: bool,
+    ) {
+        let speed = 1.0 + ai.drop * 1.4 + ai.buildup * 0.8;
+        self.horizon_accum += dt * speed;
+        if self.horizon_accum >= 0.045 {
+            self.horizon_accum = 0.0;
+            self.push_horizon_snapshot(bands);
+        }
+        for d in &mut self.rain {
+            d.1 += d.2 * dt * (0.45 + ai.buildup * 1.45);
+            if d.1 > 1.05 {
+                d.1 = -0.05;
+                d.0 = (d.0 + 0.31).rem_euclid(1.0);
+            }
+        }
+        if chord_changed {
+            const MODES: [(f32, f32); 6] = [
+                (2.0, 3.0),
+                (3.0, 5.0),
+                (1.0, 4.0),
+                (4.0, 7.0),
+                (2.0, 5.0),
+                (3.0, 4.0),
+            ];
+            self.chladni_mode_idx = (self.chladni_mode_idx + 1) % MODES.len();
+            let (n, m) = MODES[self.chladni_mode_idx];
+            self.chladni_target_n = n;
+            self.chladni_target_m = m;
+        }
+        let mk = 1.0 - (-2.8 * dt).exp();
+        self.chladni_n += (self.chladni_target_n - self.chladni_n) * mk;
+        self.chladni_m += (self.chladni_target_m - self.chladni_m) * mk;
     }
 
     pub fn update_with_ai(&mut self, dt: f32, bass: f32, energy: f32, ai: VizAiFx) {
@@ -127,8 +218,11 @@ impl FxState {
 pub struct FrameView<'a> {
     pub bands: &'a [f32; NUM_BANDS],
     pub peaks: &'a [f32; NUM_BANDS],
+    pub stereo: &'a [(f32, f32)],
     pub bass: f32,
     pub mode: VizMode,
+    pub skin: DesignSkin,
+    pub window_form: WindowForm,
     pub palette: PaletteKind,
     pub custom_colors: CustomColors,
     pub phase: f32,
@@ -138,6 +232,12 @@ pub struct FrameView<'a> {
     pub show_media_controls: bool,
     pub is_playing: bool,
     pub mini_mode: bool,
+    pub atmosphere_fx: bool,
+    pub anticipation_timeline: bool,
+    pub timeline: &'a TimelineSnapshot,
+    pub reactivity: SceneReactivity,
+    pub speech_morph: f32,
+    pub island_expand: f32,
     pub ai_fx: VizAiFx,
     pub fx: &'a FxState,
     pub joker: Option<&'a crate::joker::JokerState>,
@@ -219,7 +319,7 @@ pub fn blend_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8,
 }
 
 #[inline]
-fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
+pub fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
     if x < 0 || y < 0 || alpha <= 0.002 {
         return;
     }
@@ -1289,21 +1389,136 @@ pub fn composite_karaoke_mask(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn composite_text_mask_ghost(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    mask: &[u32],
+    mw: usize,
+    mh: usize,
+    dst_y0: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+    scan_x0: usize,
+    scan_x1: usize,
+    color: (u8, u8, u8),
+    alpha: f32,
+) {
+    if alpha <= 0.005 || w == 0 || h == 0 || mw == 0 || mh == 0 {
+        return;
+    }
+    let sx0 = scan_x0.min(mw);
+    let sx1 = scan_x1.min(mw).min(w);
+    let c0 = clip_y0.max(0);
+    let c1 = clip_y1.min(h as i32);
+    if sx0 >= sx1 || c0 >= c1 {
+        return;
+    }
+    for my in 0..mh {
+        let dy = dst_y0 + my as i32;
+        if dy < c0 || dy >= c1 {
+            continue;
+        }
+        let mrow = my * mw;
+        for mx in sx0..sx1 {
+            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+            if cov <= 0.01 {
+                continue;
+            }
+            let src_a = (cov * alpha).clamp(0.0, 1.0);
+            let idx = dy as usize * w + mx;
+            let dst = buf[idx];
+            let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
+            let dr = ((dst >> 16) & 0xFF) as f32;
+            let dg = ((dst >> 8) & 0xFF) as f32;
+            let db = (dst & 0xFF) as f32;
+            let out_a = (src_a + da * (1.0 - src_a)).clamp(0.0, 1.0);
+            let pr = (color.0 as f32 * src_a + dr * (1.0 - src_a)).min(255.0) as u32;
+            let pg = (color.1 as f32 * src_a + dg * (1.0 - src_a)).min(255.0) as u32;
+            let pb = (color.2 as f32 * src_a + db * (1.0 - src_a)).min(255.0) as u32;
+            let pa = (out_a * 255.0).round() as u32;
+            buf[idx] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
+        }
+    }
+}
+
 pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
     if w == 0 || h == 0 || buf.len() < w * h {
         return;
     }
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
-    let pal = view.palette.colors_with_custom(view.custom_colors);
-    let radius = (18.0 * scale_f).min((w.min(h) as f32) * 0.45);
+    let mut pal = view.palette.colors_with_custom(view.custom_colors);
+    match view.skin {
+        DesignSkin::Default => {}
+        DesignSkin::FieldInstrument => {
+            pal.bg = (22, 24, 28);
+            pal.border = (86, 92, 106);
+        }
+        DesignSkin::RetroCrt => {
+            pal.bg = (9, 14, 11);
+            pal.accent = lerp_rgb(pal.accent, (124, 255, 164), 0.45);
+        }
+        DesignSkin::EditorialGlass => {
+            pal.bg = lerp_rgb(pal.bg, (28, 32, 46), 0.35);
+            pal.border = lerp_rgb(pal.border, (210, 220, 240), 0.28);
+        }
+    }
+    let scene_ctx = SceneDrawCtx {
+        bands: view.bands,
+        stereo: view.stereo,
+        bass: view.bass,
+        phase: view.phase,
+        palette: view.palette,
+        custom_colors: view.custom_colors,
+        pal,
+        scale_f,
+        ai: view.ai_fx,
+        reactivity: view.reactivity,
+        fx: view.fx,
+    };
 
-    draw_ambient_glow(buf, w, h, pal, view.bass, view.phase, view.ai_fx);
+    if view.window_form == WindowForm::EdgeAura {
+        draw_edge_aura(buf, w, h, &scene_ctx);
+        return;
+    }
+
+    let radius = if view.window_form == WindowForm::DynamicIsland {
+        (h as f32 * 0.48).min(24.0 * scale_f)
+    } else {
+        (18.0 * scale_f).min((w.min(h) as f32) * 0.45)
+    };
+
+    if view.window_form == WindowForm::Ghost {
+        buf[..w * h].fill(0);
+    } else {
+        draw_ambient_glow(buf, w, h, pal, view.bass, view.phase, view.ai_fx);
+    }
+
+    let island_collapsed =
+        view.window_form == WindowForm::DynamicIsland && view.island_expand < 0.35;
+    if island_collapsed {
+        draw_island_pill_bars(buf, w, h, &scene_ctx);
+        draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
+        return;
+    }
 
     match view.mode {
         VizMode::Bars => draw_bars(buf, w, h, view, scale_f),
         VizMode::Mirror => draw_mirror(buf, w, h, view, scale_f),
         VizMode::Radial => draw_radial(buf, w, h, view, scale_f),
         VizMode::Particles => draw_particles(buf, w, h, view, scale_f),
+        VizMode::Ferrofluid => draw_ferrofluid(buf, w, h, &scene_ctx),
+        VizMode::Horizon => draw_horizon(buf, w, h, &scene_ctx),
+        VizMode::Chladni => draw_chladni(buf, w, h, &scene_ctx),
+    }
+
+    if view.atmosphere_fx {
+        draw_atmosphere(buf, w, h, &scene_ctx);
+    }
+
+    if view.speech_morph > 0.01 {
+        draw_speech_capsule(buf, w, h, &scene_ctx, view.speech_morph);
     }
 
     if let Some(joker) = view.joker {
@@ -1314,8 +1529,20 @@ pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView
         dancer.draw(buf, w, h, scale_f, pal);
     }
 
-    draw_hover_controls(buf, w, h, view, scale_f);
-    draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
+    if view.anticipation_timeline {
+        draw_anticipation_timeline(buf, w, h, view.dpi, view.timeline, view.ai_fx, pal);
+    }
+
+    if view.window_form != WindowForm::Ghost {
+        draw_skin_overlay(buf, w, h, view.skin, &scene_ctx);
+        draw_hover_controls(buf, w, h, view, scale_f);
+        draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
+    } else {
+        crate::scenes::apply_ghost_luminance_alpha(buf, w, h);
+        if view.hover_anim > 0.02 {
+            draw_hover_controls(buf, w, h, view, scale_f);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1341,6 +1568,9 @@ mod tests {
             VizMode::Mirror,
             VizMode::Radial,
             VizMode::Particles,
+            VizMode::Ferrofluid,
+            VizMode::Horizon,
+            VizMode::Chladni,
         ];
         let pals = [
             PaletteKind::Aurora,
@@ -1348,17 +1578,22 @@ mod tests {
             PaletteKind::Solar,
             PaletteKind::Ocean,
             PaletteKind::Prism,
+            PaletteKind::Cover,
             PaletteKind::Custom,
         ];
         let custom = CustomColors::default();
+        let empty_tl = TimelineSnapshot::default();
 
         for mode in modes {
             for pal in pals {
                 let view = FrameView {
                     bands: &bands,
                     peaks: &peaks,
+                    stereo: &[],
                     bass: 0.5,
                     mode,
+                    skin: DesignSkin::Default,
+                    window_form: WindowForm::Card,
                     palette: pal,
                     custom_colors: custom,
                     phase: 1.2,
@@ -1368,6 +1603,12 @@ mod tests {
                     show_media_controls: true,
                     is_playing: true,
                     mini_mode: false,
+                    atmosphere_fx: false,
+                    anticipation_timeline: false,
+                    timeline: &empty_tl,
+                    reactivity: SceneReactivity::default(),
+                    speech_morph: 0.0,
+                    island_expand: 1.0,
                     ai_fx: VizAiFx::default(),
                     fx: &fx,
                     joker: None,
@@ -1397,17 +1638,24 @@ mod tests {
         let mut fx = FxState::new();
         fx.update_with_ai(0.016, 0.7, 0.6, VizAiFx::default());
 
+        let empty_tl = TimelineSnapshot::default();
         for mode in [
             VizMode::Bars,
             VizMode::Mirror,
             VizMode::Radial,
             VizMode::Particles,
+            VizMode::Ferrofluid,
+            VizMode::Horizon,
+            VizMode::Chladni,
         ] {
             let view = FrameView {
                 bands: &bands,
                 peaks: &peaks,
+                stereo: &[],
                 bass: 0.7,
                 mode,
+                skin: DesignSkin::EditorialGlass,
+                window_form: WindowForm::Card,
                 palette: PaletteKind::Aurora,
                 custom_colors: CustomColors::default(),
                 phase: 0.8,
@@ -1417,6 +1665,12 @@ mod tests {
                 show_media_controls: true,
                 is_playing: false,
                 mini_mode: false,
+                atmosphere_fx: true,
+                anticipation_timeline: true,
+                timeline: &empty_tl,
+                reactivity: SceneReactivity::default(),
+                speech_morph: 0.0,
+                island_expand: 1.0,
                 ai_fx: VizAiFx::default(),
                 fx: &fx,
                 joker: None,
@@ -1454,11 +1708,15 @@ mod tests {
         let bands = [0.65f32; NUM_BANDS];
         let peaks = [0.75f32; NUM_BANDS];
         let fx = FxState::new();
+        let empty_tl = TimelineSnapshot::default();
         let view = FrameView {
             bands: &bands,
             peaks: &peaks,
+            stereo: &[],
             bass: 0.6,
             mode: VizMode::Bars,
+            skin: DesignSkin::Default,
+            window_form: WindowForm::Card,
             palette: PaletteKind::Solar,
             custom_colors: CustomColors::default(),
             phase: 0.2,
@@ -1468,6 +1726,12 @@ mod tests {
             show_media_controls: false,
             is_playing: false,
             mini_mode: false,
+            atmosphere_fx: false,
+            anticipation_timeline: false,
+            timeline: &empty_tl,
+            reactivity: SceneReactivity::default(),
+            speech_morph: 0.0,
+            island_expand: 1.0,
             ai_fx: VizAiFx::default(),
             fx: &fx,
             joker: None,

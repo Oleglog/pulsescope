@@ -7,16 +7,26 @@ use crate::joker::JokerState;
 use crate::lyrics::{LyricStructure, LyricsMonitor, LyricsWindow};
 use crate::media::{MediaCommand, MediaInfo, MediaMonitor};
 use crate::music_ai::{MusicAi, MusicMood};
+use crate::poster::{generate_and_export_poster, PosterSpec};
 use crate::render::{
     apply_rounded_alpha_premul_with_text_rows, composite_karaoke_mask, composite_text_mask,
-    draw_bottom_scrim, gear_button_rect, media_next_rect, media_play_rect, media_prev_rect,
-    mini_button_rect, render_frame_pixels, FrameView, FxState, HoverButton, VizAiFx,
+    composite_text_mask_ghost, draw_bottom_scrim, gear_button_rect, media_next_rect,
+    media_play_rect, media_prev_rect, mini_button_rect, render_frame_pixels, FrameView, FxState,
+    HoverButton, VizAiFx,
 };
+use crate::scene_pack::{
+    ensure_themes_dir_with_readme, load_theme_packs, select_adaptive_mode, ScenePack,
+    SceneReactivity,
+};
+use crate::scenes::{draw_instrumental_bloom, timeline_seek_ms};
 use crate::settings_ui;
 use crate::theme::{
-    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, PaletteKind, SttProvider, VizMode,
+    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, DesignSkin, PaletteKind, SttProvider,
+    VizMode, WindowForm,
 };
-use crate::track_intel::{normalize_track_key, AiTrackProfiler, TrackMemoryStore};
+use crate::track_intel::{
+    normalize_track_key, AiTrackProfiler, TimelineSnapshot, TrackMemoryStore,
+};
 use crate::vad::LiveVadMonitor;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -44,18 +54,19 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
-    GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
-    LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, UpdateLayeredWindow, WaitMessage, GWL_EXSTYLE, HICON, HMENU, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetDesktopWindow,
+    GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    IsIconic, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, WaitMessage, GWL_EXSTYLE, HICON, HMENU,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_VISIBLE,
 };
 
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
@@ -72,6 +83,9 @@ const MIN_HEIGHT: i32 = 104;
 const ID_TRAY_TOGGLE: usize = 1001;
 const ID_TRAY_MINI: usize = 1002;
 const ID_TRAY_SETTINGS: usize = 1003;
+const ID_TRAY_POSTER: usize = 1004;
+const ID_TRAY_SKIN: usize = 1005;
+const ID_TRAY_FORM: usize = 1006;
 const ID_TRAY_EXIT: usize = 1099;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,6 +190,8 @@ struct AppState {
     ai_profiler: AiTrackProfiler,
     cached_lyric_struct: LyricStructure,
     cached_lyric_rev: u64,
+    timeline_snap: TimelineSnapshot,
+    last_timeline_refresh: Instant,
     last_mir_track_key: String,
     last_mir_pos_ms: u64,
     fx: FxState,
@@ -183,10 +199,21 @@ struct AppState {
     dancer: DancerState,
     joker_pack_count: usize,
     dancer_pack_count: usize,
+    theme_packs: Vec<ScenePack>,
+    active_reactivity: SceneReactivity,
     cover_f32: [[f32; 3]; 3],
     viz_ai_fx: VizAiFx,
+    speech_morph: f32,
+    island_expand: f32,
+    island_upcoming: bool,
+    instrumental_fade: f32,
+    adaptive_mode_override: Option<VizMode>,
+    last_adaptive_switch: Instant,
+    saved_card_geom: Option<(i32, i32, i32, i32)>,
+    last_poster_status: String,
     collision_cd: f32,
     samples: [f32; FFT_SIZE],
+    stereo_samples: [(f32, f32); FFT_SIZE],
     settings: AppSettings,
     settings_path: PathBuf,
     win_x: i32,
@@ -217,9 +244,15 @@ impl AppState {
     fn new() -> Self {
         let settings_path = AppSettings::default_path();
         let settings = AppSettings::load_from_path(&settings_path);
-        let mir_active = settings.joker_mode || settings.dancer_mode || settings.viz_music_ai;
-        let vad_active =
-            (settings.joker_mode || settings.dancer_mode) && settings.music_ai.silero_vad;
+        let mir_active = settings.joker_mode
+            || settings.dancer_mode
+            || settings.viz_music_ai
+            || settings.speech_capsule
+            || settings.adaptive_mood
+            || settings.anticipation_timeline
+            || settings.living_lyrics;
+        let vad_active = (settings.joker_mode || settings.dancer_mode || settings.speech_capsule)
+            && settings.music_ai.silero_vad;
         let audio = AudioCapture::start_loopback();
         audio.set_stt_enabled(settings.show_stt);
         audio.set_mir_enabled(mir_active);
@@ -250,6 +283,12 @@ impl AppState {
         dancer.set_kind(settings.dancer_kind);
         dancer.set_anchor_t(settings.dancer_pos_x);
         let dancer_pack_count = dancer.reload_custom_pack();
+        let theme_packs = load_theme_packs();
+        let active_reactivity = theme_packs
+            .iter()
+            .find(|p| p.name == settings.active_theme_pack)
+            .map(|p| p.reactivity)
+            .unwrap_or_default();
         let def_cov = CustomColors::default();
         let cover_f32 = [
             [def_cov.stop_a.0 as f32, def_cov.stop_a.1 as f32, def_cov.stop_a.2 as f32],
@@ -278,6 +317,8 @@ impl AppState {
             ai_profiler,
             cached_lyric_struct: LyricStructure::default(),
             cached_lyric_rev: 0,
+            timeline_snap: TimelineSnapshot::default(),
+            last_timeline_refresh: now,
             last_mir_track_key: String::new(),
             last_mir_pos_ms: 0,
             fx: FxState::new(),
@@ -285,10 +326,21 @@ impl AppState {
             dancer,
             joker_pack_count,
             dancer_pack_count,
+            theme_packs,
+            active_reactivity,
             cover_f32,
             viz_ai_fx: VizAiFx::default(),
+            speech_morph: 0.0,
+            island_expand: 0.0,
+            island_upcoming: false,
+            instrumental_fade: 0.0,
+            adaptive_mode_override: None,
+            last_adaptive_switch: now,
+            saved_card_geom: None,
+            last_poster_status: String::new(),
             collision_cd: 0.0,
             samples: [0.0; FFT_SIZE],
+            stereo_samples: [(0.0, 0.0); FFT_SIZE],
             settings,
             settings_path,
             win_x: 200,
@@ -369,8 +421,240 @@ pub fn save_settings() {
 pub fn set_mode(mode: VizMode) {
     with_state(|s| {
         s.settings.mode = mode;
+        s.adaptive_mode_override = None;
         s.save();
     });
+}
+
+pub fn set_skin(skin: DesignSkin) {
+    with_state(|s| {
+        s.settings.skin = skin;
+        s.save();
+    });
+}
+
+pub fn set_window_form(form: WindowForm) {
+    with_state(|s| {
+        if matches!(s.settings.window_form, WindowForm::Card | WindowForm::Ghost)
+            && matches!(form, WindowForm::EdgeAura | WindowForm::DynamicIsland)
+        {
+            s.saved_card_geom = Some((s.win_x, s.win_y, s.win_w, s.win_h));
+        } else if matches!(s.settings.window_form, WindowForm::EdgeAura | WindowForm::DynamicIsland)
+            && matches!(form, WindowForm::Card | WindowForm::Ghost)
+        {
+            if let Some((gx, gy, gw, gh)) = s.saved_card_geom.take() {
+                s.win_x = gx;
+                s.win_y = gy;
+                s.win_w = gw;
+                s.win_h = gh;
+            }
+        }
+        s.settings.window_form = form;
+        s.save();
+    });
+}
+
+pub fn set_dock_to_player(enabled: bool) {
+    with_state(|s| {
+        s.settings.dock_to_player = enabled;
+        s.save();
+    });
+}
+
+pub fn set_anticipation_timeline(enabled: bool) {
+    with_state(|s| {
+        s.settings.anticipation_timeline = enabled;
+        sync_mir_state(s);
+        s.save();
+    });
+}
+
+pub fn set_living_lyrics(enabled: bool) {
+    with_state(|s| {
+        s.settings.living_lyrics = enabled;
+        sync_mir_state(s);
+        s.save();
+    });
+}
+
+pub fn set_atmosphere_fx(enabled: bool) {
+    with_state(|s| {
+        s.settings.atmosphere_fx = enabled;
+        s.save();
+    });
+}
+
+pub fn set_speech_capsule(enabled: bool) {
+    with_state(|s| {
+        s.settings.speech_capsule = enabled;
+        if !enabled {
+            s.speech_morph = 0.0;
+        }
+        sync_mir_state(s);
+        s.save();
+    });
+}
+
+pub fn set_adaptive_mood(enabled: bool) {
+    with_state(|s| {
+        s.settings.adaptive_mood = enabled;
+        if !enabled {
+            s.adaptive_mode_override = None;
+        }
+        sync_mir_state(s);
+        s.save();
+    });
+}
+
+pub fn open_theme_packs_folder() {
+    if let Ok(dir) = ensure_themes_dir_with_readme() {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+}
+
+pub fn reload_theme_packs() -> usize {
+    with_state(|s| {
+        let packs = load_theme_packs();
+        let count = packs.len();
+        s.theme_packs = packs;
+        if let Some(pack) = s
+            .theme_packs
+            .iter()
+            .find(|p| p.name == s.settings.active_theme_pack)
+            .cloned()
+        {
+            apply_theme_pack_inner(s, &pack);
+        }
+        count
+    })
+    .unwrap_or(0)
+}
+
+fn apply_theme_pack_inner(s: &mut AppState, pack: &ScenePack) {
+    s.settings.active_theme_pack = pack.name.clone();
+    s.active_reactivity = pack.reactivity;
+    if let Some(sk) = pack.skin {
+        s.settings.skin = sk;
+    }
+    if let Some(md) = pack.mode {
+        s.settings.mode = md;
+        s.adaptive_mode_override = None;
+    }
+    if let Some(pl) = pack.palette {
+        s.settings.palette = pl;
+    }
+    if let Some(cc) = pack.custom_colors {
+        s.settings.custom_colors = cc;
+    }
+    if let Some(at) = pack.atmosphere_fx {
+        s.settings.atmosphere_fx = at;
+    }
+}
+
+pub fn cycle_theme_pack() -> String {
+    with_state(|s| {
+        if s.theme_packs.is_empty() {
+            s.theme_packs = load_theme_packs();
+        }
+        if s.theme_packs.is_empty() {
+            s.settings.active_theme_pack.clear();
+            s.active_reactivity = SceneReactivity::default();
+            return "Нет пресетов".to_string();
+        }
+        let next_idx = s
+            .theme_packs
+            .iter()
+            .position(|p| p.name == s.settings.active_theme_pack)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if next_idx >= s.theme_packs.len() {
+            s.settings.active_theme_pack.clear();
+            s.active_reactivity = SceneReactivity::default();
+            s.save();
+            "Стандарт".to_string()
+        } else {
+            let pack = s.theme_packs[next_idx].clone();
+            apply_theme_pack_inner(s, &pack);
+            s.save();
+            pack.name
+        }
+    })
+    .unwrap_or_else(|| "Стандарт".to_string())
+}
+
+pub fn theme_pack_status() -> String {
+    with_state(|s| {
+        if !s.settings.active_theme_pack.is_empty() {
+            s.settings.active_theme_pack.clone()
+        } else {
+            format!("Пресеты ({})", s.theme_packs.len())
+        }
+    })
+    .unwrap_or_else(|| "Пресеты (0)".to_string())
+}
+
+pub fn generate_track_poster_now() -> String {
+    let spec_opt = with_state(|s| {
+        let tk = normalize_track_key(&s.media_info.artist, &s.media_info.title);
+        let entry = if tk.is_empty() {
+            None
+        } else {
+            s.track_memory.get_entry(&tk)
+        };
+        let eff_custom = if s.settings.palette == PaletteKind::Cover {
+            s.cover_colors_smooth()
+        } else {
+            s.settings.custom_colors
+        };
+        let pal = s.settings.palette.colors_with_custom(eff_custom);
+        let genre = entry
+            .and_then(|e| e.ai_profile.as_ref())
+            .map(|a| a.genre.clone())
+            .unwrap_or_default();
+        let bpm = entry.and_then(|e| e.learned_bpm);
+        let peak_db = entry
+            .map(|e| e.peak_db)
+            .filter(|d| *d > -55.0);
+        let duration_ms = s.media_info.duration_ms.max(s.timeline_snap.duration_ms);
+        let timeline = TimelineSnapshot::from_sources(
+            &tk,
+            entry,
+            Some(&s.cached_lyric_struct),
+            duration_ms,
+        );
+        PosterSpec {
+            artist: s.media_info.artist.clone(),
+            title: s.media_info.title.clone(),
+            genre,
+            bpm,
+            peak_db,
+            duration_ms,
+            cover: eff_custom,
+            palette: pal,
+            timeline,
+        }
+    });
+    let status = match spec_opt {
+        Some(spec) => match generate_and_export_poster(&spec) {
+            Ok((_path, true)) => "Постер сохранён и скопирован".to_string(),
+            Ok((_path, false)) => "Постер сохранён в posters/".to_string(),
+            Err(_) => "Ошибка сохранения постера".to_string(),
+        },
+        None => "Нет данных трека".to_string(),
+    };
+    with_state(|s| s.last_poster_status = status.clone());
+    status
+}
+
+pub fn poster_status_label() -> String {
+    with_state(|s| {
+        if s.last_poster_status.is_empty() {
+            "Постер трека (PNG + буфер)".to_string()
+        } else {
+            s.last_poster_status.clone()
+        }
+    })
+    .unwrap_or_else(|| "Постер трека (PNG + буфер)".to_string())
 }
 
 pub fn set_palette(palette: PaletteKind) {
@@ -520,8 +804,15 @@ pub fn set_stt_api_key(key: String) {
 }
 
 fn sync_mir_state(s: &mut AppState) {
-    let mir_active = s.settings.joker_mode || s.settings.dancer_mode || s.settings.viz_music_ai;
-    let vad_active = (s.settings.joker_mode || s.settings.dancer_mode) && s.settings.music_ai.silero_vad;
+    let mir_active = s.settings.joker_mode
+        || s.settings.dancer_mode
+        || s.settings.viz_music_ai
+        || s.settings.speech_capsule
+        || s.settings.adaptive_mood
+        || s.settings.anticipation_timeline
+        || s.settings.living_lyrics;
+    let vad_active = (s.settings.joker_mode || s.settings.dancer_mode || s.settings.speech_capsule)
+        && s.settings.music_ai.silero_vad;
     s.audio.set_mir_enabled(mir_active);
     s.vad.set_enabled(vad_active);
     if !mir_active {
@@ -738,8 +1029,15 @@ pub fn joker_pack_count() -> usize {
 }
 
 pub fn request_exit() {
-    unsafe {
-        PostQuitMessage(0);
+    let hwnd = main_hwnd();
+    if !hwnd.is_null() {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    } else {
+        unsafe {
+            PostQuitMessage(0);
+        }
     }
 }
 
@@ -1031,17 +1329,29 @@ unsafe fn present_widget(hwnd: HWND) {
             return;
         };
 
+        let eff_mode = if state.settings.adaptive_mood {
+            state.adaptive_mode_override.unwrap_or(state.settings.mode)
+        } else {
+            state.settings.mode
+        };
         let eff_custom = if state.settings.palette == PaletteKind::Cover {
             state.cover_colors_smooth()
         } else {
             state.settings.custom_colors
         };
+        let is_ghost = state.settings.window_form == WindowForm::Ghost;
+        let is_edge = state.settings.window_form == WindowForm::EdgeAura;
+        let is_collapsed_island =
+            state.settings.window_form == WindowForm::DynamicIsland && state.island_expand < 0.35;
         let pixels = std::slice::from_raw_parts_mut(surf.bits, (w as usize) * (h as usize));
         let view = FrameView {
             bands: &state.analyzer.bands,
             peaks: &state.analyzer.peaks,
+            stereo: &state.stereo_samples,
             bass: state.analyzer.bass,
-            mode: state.settings.mode,
+            mode: eff_mode,
+            skin: state.settings.skin,
+            window_form: state.settings.window_form,
             palette: state.settings.palette,
             custom_colors: eff_custom,
             phase: state.analyzer.phase(),
@@ -1051,14 +1361,24 @@ unsafe fn present_widget(hwnd: HWND) {
             show_media_controls: state.settings.show_media_controls,
             is_playing: state.media_info.is_playing,
             mini_mode: state.settings.mini_mode,
+            atmosphere_fx: state.settings.atmosphere_fx,
+            anticipation_timeline: state.settings.anticipation_timeline,
+            timeline: &state.timeline_snap,
+            reactivity: state.active_reactivity,
+            speech_morph: if state.settings.speech_capsule {
+                state.speech_morph
+            } else {
+                0.0
+            },
+            island_expand: state.island_expand,
             ai_fx: state.viz_ai_fx,
             fx: &state.fx,
-            joker: if state.settings.joker_mode {
+            joker: if state.settings.joker_mode && !is_edge && !is_collapsed_island {
                 Some(&state.joker)
             } else {
                 None
             },
-            dancer: if state.settings.dancer_mode {
+            dancer: if state.settings.dancer_mode && !is_edge && !is_collapsed_island {
                 Some(&state.dancer)
             } else {
                 None
@@ -1070,26 +1390,62 @@ unsafe fn present_widget(hwnd: HWND) {
         let uw = w as usize;
         let uh = h as usize;
 
-        // Liner-style upper dynamic karaoke lyrics via CPU mask compositing
-        if state.settings.show_lyrics && h >= scale(100, dpi) {
+        if is_edge {
+            let pt_dst = POINT { x: state.win_x, y: state.win_y };
+            let size = SIZE { cx: w, cy: h };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: state.settings.alpha_byte(),
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                &pt_dst,
+                &size,
+                surf.dc,
+                &pt_src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+            return;
+        }
+
+        // Liner-style upper dynamic karaoke lyrics (with Living Typography & instrumental bloom)
+        if state.settings.show_lyrics && !is_collapsed_island && h >= scale(100, dpi) {
             if let Some(scratch) = state.text_scratch.as_ref() {
                 let lw = state.lyric_window.prev.trim();
                 let cur = state.lyric_window.current.trim();
                 let nxt = state.lyric_window.next.trim();
-                if !cur.is_empty() || !nxt.is_empty() {
-                    let pad_x = scale(22, dpi);
-                    let max_w = (w - pad_x * 2).max(20);
-                    let stage_top = scale(38, dpi);
-                    let compact = h < scale(165, dpi);
-                    let stage_h = if compact {
-                        scale(34, dpi)
-                    } else {
-                        ((h as f32 * 0.44).round() as i32).clamp(scale(84, dpi), scale(134, dpi))
-                    };
-                    let clip_y1 = (stage_top + stage_h).min(h - scale(10, dpi));
-                    let mw = scratch.w as usize;
-                    let mh = scratch.h as usize;
+                let pad_x = scale(22, dpi);
+                let max_w = (w - pad_x * 2).max(20);
+                let stage_top = scale(38, dpi);
+                let compact = h < scale(165, dpi);
+                let stage_h = if compact {
+                    scale(34, dpi)
+                } else {
+                    ((h as f32 * 0.44).round() as i32).clamp(scale(84, dpi), scale(134, dpi))
+                };
+                let clip_y1 = (stage_top + stage_h).min(h - scale(10, dpi));
+                let mw = scratch.w as usize;
+                let mh = scratch.h as usize;
 
+                if cur.is_empty() && state.instrumental_fade > 0.05 && !compact {
+                    draw_instrumental_bloom(
+                        pixels,
+                        (uw, uh),
+                        (w as f32 * 0.5, stage_top as f32 + stage_h as f32 * 0.48),
+                        scale_f,
+                        state.analyzer.phase(),
+                        pal,
+                        state.instrumental_fade,
+                    );
+                }
+
+                if !cur.is_empty() || !nxt.is_empty() {
                     if compact {
                         let cy = (stage_top + clip_y1) / 2;
                         let dst_y0 = cy - scratch.h / 2;
@@ -1102,23 +1458,41 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            composite_karaoke_mask(
-                                pixels,
-                                uw,
-                                uh,
-                                mask,
-                                mw,
-                                mh,
-                                dst_y0,
-                                stage_top,
-                                clip_y1,
-                                tl as f32,
-                                tw as f32,
-                                state.lyric_window.progress,
-                                1.0,
-                                scale_f,
-                                pal,
-                            );
+                            if is_ghost {
+                                composite_text_mask_ghost(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    dst_y0,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    0.95,
+                                );
+                            } else {
+                                composite_karaoke_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    dst_y0,
+                                    stage_top,
+                                    clip_y1,
+                                    tl as f32,
+                                    tw as f32,
+                                    state.lyric_window.progress,
+                                    1.0,
+                                    scale_f,
+                                    pal,
+                                );
+                            }
                         } else {
                             let (tl, tw) = rasterize_centered_mask(
                                 scratch,
@@ -1128,22 +1502,40 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            composite_text_mask(
-                                pixels,
-                                uw,
-                                uh,
-                                mask,
-                                mw,
-                                mh,
-                                dst_y0,
-                                stage_top,
-                                clip_y1,
-                                (tl - 2).max(0) as usize,
-                                (tl + tw + 2).max(0) as usize,
-                                pal.text,
-                                0.36,
-                                Some(pal.bg),
-                            );
+                            if is_ghost {
+                                composite_text_mask_ghost(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    dst_y0,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    0.45,
+                                );
+                            } else {
+                                composite_text_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    dst_y0,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    0.36,
+                                    Some(pal.bg),
+                                );
+                            }
                         }
                     } else {
                         let sc = state.lyric_scroll.clamp(0.0, 1.0);
@@ -1162,26 +1554,58 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            composite_text_mask(
-                                pixels,
-                                uw,
-                                uh,
-                                mask,
-                                mw,
-                                mh,
-                                py - scratch.h / 2,
-                                stage_top,
-                                clip_y1,
-                                (tl - 2).max(0) as usize,
-                                (tl + tw + 2).max(0) as usize,
-                                pal.text,
-                                (0.28 * (1.0 - sc * 0.45)).clamp(0.0, 1.0),
-                                None,
-                            );
+                            let alpha = (0.28 * (1.0 - sc * 0.45)).clamp(0.0, 1.0);
+                            if is_ghost {
+                                composite_text_mask_ghost(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    py - scratch.h / 2,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    alpha,
+                                );
+                            } else {
+                                composite_text_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    py - scratch.h / 2,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    alpha,
+                                    None,
+                                );
+                            }
                         }
 
                         if !cur.is_empty() {
-                            let cy = (center_y + shift - 1.5 * scale_f * enter).round() as i32;
+                            let pitch_lift = if state.settings.living_lyrics {
+                                (state.viz_ai_fx.melody_pitch - 0.5) * 6.0 * scale_f
+                            } else {
+                                0.0
+                            };
+                            let drop_pop = if state.settings.living_lyrics {
+                                (state.lyric_window.word_pulse * 4.5
+                                    + state.viz_ai_fx.drop * 2.0
+                                    + state.viz_ai_fx.kick_pulse * 2.0)
+                                    * scale_f
+                            } else {
+                                0.0
+                            };
+                            let cy = (center_y + shift - 1.5 * scale_f * enter - pitch_lift - drop_pop * 0.45).round() as i32;
                             let (tl, tw) = rasterize_centered_mask(
                                 scratch,
                                 state.font_lyric_active,
@@ -1190,23 +1614,109 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            composite_karaoke_mask(
-                                pixels,
-                                uw,
-                                uh,
-                                mask,
-                                mw,
-                                mh,
-                                cy - scratch.h / 2,
-                                stage_top,
-                                clip_y1,
-                                tl as f32,
-                                tw as f32,
-                                state.lyric_window.progress,
-                                enter,
-                                scale_f,
-                                pal,
-                            );
+                            if is_ghost {
+                                composite_text_mask_ghost(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    cy - scratch.h / 2,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    lerp_rgb(pal.text, pal.accent, state.lyric_window.word_pulse * 0.45),
+                                    0.96,
+                                );
+                            } else if state.settings.living_lyrics
+                                && !state.lyric_window.words_progress.is_empty()
+                                && state.lyric_window.words_progress.len() <= 14
+                            {
+                                let chord_shift = state.viz_ai_fx.chord_shift.sin() * 0.5 + 0.5;
+                                let active_tint = lerp_rgb(pal.accent, pal.stop_c, chord_shift * 0.45);
+                                let total_chars: usize = state
+                                    .lyric_window
+                                    .words_progress
+                                    .iter()
+                                    .map(|(wd, _)| wd.chars().count().max(1) + 1)
+                                    .sum();
+                                let mut char_off = 0usize;
+                                let total_f = total_chars.max(1) as f32;
+                                for (wi, (wd, wp)) in
+                                    state.lyric_window.words_progress.iter().enumerate()
+                                {
+                                    let w_chars = wd.chars().count().max(1) + 1;
+                                    let x0 = (tl as f32 + (char_off as f32 / total_f) * tw as f32)
+                                        .floor() as i32;
+                                    let x1 = (tl as f32
+                                        + ((char_off + w_chars) as f32 / total_f) * tw as f32)
+                                        .ceil() as i32;
+                                    char_off += w_chars;
+                                    let is_active = wi == state.lyric_window.active_word_idx
+                                        && *wp > 0.0
+                                        && *wp < 1.0;
+                                    let bounce_scale = if state.lyric_window.has_word_timing {
+                                        4.8
+                                    } else {
+                                        3.2
+                                    };
+                                    let wy_off = if is_active {
+                                        -(state.lyric_window.word_pulse * bounce_scale * scale_f).round() as i32
+                                    } else {
+                                        0
+                                    };
+                                    let col = if is_active {
+                                        lerp_rgb(active_tint, (255, 255, 255), 0.35 + state.lyric_window.word_pulse * 0.35)
+                                    } else if *wp >= 0.99 {
+                                        lerp_rgb(pal.text, (255, 255, 255), 0.22)
+                                    } else {
+                                        pal.text
+                                    };
+                                    let a = if is_active {
+                                        1.0
+                                    } else if *wp >= 0.99 {
+                                        (0.76 + 0.24 * enter).clamp(0.0, 1.0)
+                                    } else {
+                                        (0.32 * enter.max(0.5)).clamp(0.0, 1.0)
+                                    };
+                                    composite_text_mask(
+                                        pixels,
+                                        uw,
+                                        uh,
+                                        mask,
+                                        mw,
+                                        mh,
+                                        cy - scratch.h / 2 + wy_off,
+                                        stage_top,
+                                        clip_y1,
+                                        x0.max(0) as usize,
+                                        x1.max(0) as usize,
+                                        col,
+                                        a,
+                                        Some(pal.bg),
+                                    );
+                                }
+                            } else {
+                                composite_karaoke_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    cy - scratch.h / 2,
+                                    stage_top,
+                                    clip_y1,
+                                    tl as f32,
+                                    tw as f32,
+                                    state.lyric_window.progress,
+                                    enter,
+                                    scale_f,
+                                    pal,
+                                );
+                            }
                         }
 
                         if !nxt.is_empty() {
@@ -1219,31 +1729,56 @@ unsafe fn present_widget(hwnd: HWND) {
                                 max_w,
                             );
                             let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                            composite_text_mask(
-                                pixels,
-                                uw,
-                                uh,
-                                mask,
-                                mw,
-                                mh,
-                                ny - scratch.h / 2,
-                                stage_top,
-                                clip_y1,
-                                (tl - 2).max(0) as usize,
-                                (tl + tw + 2).max(0) as usize,
-                                pal.text,
-                                (0.30 * enter).clamp(0.0, 1.0),
-                                None,
-                            );
+                            let alpha = (0.30 * enter).clamp(0.0, 1.0);
+                            if is_ghost {
+                                composite_text_mask_ghost(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    ny - scratch.h / 2,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    alpha,
+                                );
+                            } else {
+                                composite_text_mask(
+                                    pixels,
+                                    uw,
+                                    uh,
+                                    mask,
+                                    mw,
+                                    mh,
+                                    ny - scratch.h / 2,
+                                    stage_top,
+                                    clip_y1,
+                                    (tl - 2).max(0) as usize,
+                                    (tl + tw + 2).max(0) as usize,
+                                    pal.text,
+                                    alpha,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Bottom live speech-only STT overlay
-        if state.settings.show_stt && !state.stt_line.trim().is_empty() && h >= scale(120, dpi) {
-            draw_bottom_scrim(pixels, uw, uh, pal, scale_f);
+        // Bottom live speech-only STT overlay (or clean Speech Capsule captions)
+        let show_bottom_stt = (state.settings.show_stt || (state.settings.speech_capsule && state.speech_morph > 0.35))
+            && !state.stt_line.trim().is_empty()
+            && !is_collapsed_island
+            && h >= scale(120, dpi);
+        if show_bottom_stt {
+            if !is_ghost {
+                draw_bottom_scrim(pixels, uw, uh, pal, scale_f);
+            }
             if let Some(scratch) = state.text_scratch.as_ref() {
                 let pad_x = scale(18, dpi);
                 let max_w = (w - pad_x * 2).max(20);
@@ -1257,34 +1792,54 @@ unsafe fn present_widget(hwnd: HWND) {
                 let mw = scratch.w as usize;
                 let mh = scratch.h as usize;
                 let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                let cy = h - scale(19, dpi);
+                let cy = h - scale(if state.settings.anticipation_timeline { 32 } else { 19 }, dpi);
                 let col = lerp_rgb(pal.text, pal.accent, 0.35);
-                composite_text_mask(
-                    pixels,
-                    uw,
-                    uh,
-                    mask,
-                    mw,
-                    mh,
-                    cy - scratch.h / 2,
-                    h - scale(36, dpi),
-                    h,
-                    (tl - 2).max(0) as usize,
-                    (tl + tw + 2).max(0) as usize,
-                    col,
-                    0.96,
-                    Some(pal.bg),
-                );
+                if is_ghost {
+                    composite_text_mask_ghost(
+                        pixels,
+                        uw,
+                        uh,
+                        mask,
+                        mw,
+                        mh,
+                        cy - scratch.h / 2,
+                        h - scale(54, dpi),
+                        h,
+                        (tl - 2).max(0) as usize,
+                        (tl + tw + 2).max(0) as usize,
+                        col,
+                        0.96,
+                    );
+                } else {
+                    composite_text_mask(
+                        pixels,
+                        uw,
+                        uh,
+                        mask,
+                        mw,
+                        mh,
+                        cy - scratch.h / 2,
+                        h - scale(54, dpi),
+                        h,
+                        (tl - 2).max(0) as usize,
+                        (tl + tw + 2).max(0) as usize,
+                        col,
+                        0.96,
+                        Some(pal.bg),
+                    );
+                }
             }
         }
 
-        // Clean Now Playing track ONLY (no FPS / mode / LIVE / PulseScope clutter)
+        // Clean Now Playing track ONLY
         let media_text = state.media_info.format_display();
         let drew_media = state.settings.show_media && !media_text.is_empty();
-        if drew_media {
+        if drew_media && !is_ghost {
             SetBkMode(surf.dc, TRANSPARENT as i32);
 
-            let left_anchor = if state.settings.show_media_controls && w >= scale(250, dpi) {
+            let left_anchor = if is_collapsed_island {
+                w - scale(92, dpi)
+            } else if state.settings.show_media_controls && w >= scale(250, dpi) {
                 media_prev_rect(w, dpi, state.hover_anim).0
             } else {
                 mini_button_rect(w, dpi, state.hover_anim).0
@@ -1293,7 +1848,7 @@ unsafe fn present_widget(hwnd: HWND) {
 
             let dot_r = scale(4, dpi).max(3);
             let dot_x = scale(18, dpi);
-            let dot_y = scale(21, dpi);
+            let dot_y = if is_collapsed_island { h / 2 } else { scale(21, dpi) };
             let dot_color = if state.media_info.is_playing {
                 pal.accent
             } else {
@@ -1312,9 +1867,9 @@ unsafe fn present_widget(hwnd: HWND) {
             SetTextColor(surf.dc, rgb(pal.text));
             let mut left_rc = RECT {
                 left: scale(28, dpi),
-                top: scale(9, dpi),
+                top: if is_collapsed_island { 0 } else { scale(9, dpi) },
                 right: right_edge.max(scale(60, dpi)),
-                bottom: scale(33, dpi),
+                bottom: if is_collapsed_island { h } else { scale(33, dpi) },
             };
             let wide = to_wide(&media_text);
             DrawTextW(
@@ -1327,10 +1882,24 @@ unsafe fn present_widget(hwnd: HWND) {
             SelectObject(surf.dc, old_f);
         }
 
-        // Smooth sub-pixel premultiplied rounded corners AFTER GDI text drawing
-        let radius = (18.0 * scale_f).min((w.min(h) as f32) * 0.45);
-        let text_rows = if drew_media { scale(38, dpi) as usize } else { 0 };
-        apply_rounded_alpha_premul_with_text_rows(pixels, uw, uh, radius, text_rows);
+        // Smooth sub-pixel premultiplied rounded corners AFTER GDI text drawing (skipped in Ghost mode)
+        if !is_ghost {
+            let radius = if state.settings.window_form == WindowForm::DynamicIsland {
+                (h as f32 * 0.48).min(24.0 * scale_f)
+            } else {
+                (18.0 * scale_f).min((w.min(h) as f32) * 0.45)
+            };
+            let text_rows = if drew_media {
+                if is_collapsed_island {
+                    h as usize
+                } else {
+                    scale(38, dpi) as usize
+                }
+            } else {
+                0
+            };
+            apply_rounded_alpha_premul_with_text_rows(pixels, uw, uh, radius, text_rows);
+        }
 
         let pt_dst = POINT { x: state.win_x, y: state.win_y };
         let size = SIZE { cx: w, cy: h };
@@ -1421,7 +1990,9 @@ fn tick_frame(hwnd: HWND) -> f32 {
         let k = 1.0 - (-16.0 * dt).exp();
         state.hover_anim += (target_anim - state.hover_anim) * k;
 
-        let (sr, active, _) = state.audio.snapshot(&mut state.samples);
+        let (sr, active, _) = state
+            .audio
+            .snapshot_stereo(&mut state.samples, &mut state.stereo_samples);
         state.active_audio = active;
 
         let pref = if state.settings.preferred_source.is_empty() {
@@ -1448,8 +2019,14 @@ fn tick_frame(hwnd: HWND) -> f32 {
 
         let mir_active = state.settings.joker_mode
             || state.settings.dancer_mode
-            || state.settings.viz_music_ai;
-        let vad_active = (state.settings.joker_mode || state.settings.dancer_mode)
+            || state.settings.viz_music_ai
+            || state.settings.speech_capsule
+            || state.settings.adaptive_mood
+            || state.settings.anticipation_timeline
+            || state.settings.living_lyrics;
+        let vad_active = (state.settings.joker_mode
+            || state.settings.dancer_mode
+            || state.settings.speech_capsule)
             && state.settings.music_ai.silero_vad;
         let fetch_lyrics = state.settings.show_lyrics
             || (mir_active
@@ -1586,6 +2163,8 @@ fn tick_frame(hwnd: HWND) -> f32 {
             };
             state.audio.set_mir_target_pid(target_pid);
             let (mir_chunk, mir_sr, isolated) = state.audio.drain_mir_audio();
+            let side_ratio = state.audio.mir_side_ratio();
+            state.music_ai.set_side_ratio(side_ratio);
             if !mir_chunk.is_empty() {
                 state.music_ai.push_samples(&mir_chunk, mir_sr);
                 if vad_active {
@@ -1639,7 +2218,12 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 state.last_mem_save = now;
             }
 
-            if state.settings.viz_music_ai {
+            if state.settings.viz_music_ai
+                || state.settings.anticipation_timeline
+                || state.settings.living_lyrics
+                || state.settings.atmosphere_fx
+                || state.settings.skin == DesignSkin::FieldInstrument
+            {
                 let target_build = if telemetry.mood == MusicMood::Buildup || telemetry.pre_drop_armed {
                     telemetry.buildup_charge.clamp(0.0, 1.0)
                 } else {
@@ -1647,25 +2231,111 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 };
                 let target_drop = if telemetry.mood == MusicMood::Drop {
                     telemetry.drop_intensity.clamp(0.0, 1.0)
+                } else if telemetry.in_chorus {
+                    (telemetry.drop_intensity * 0.65).max(0.22)
                 } else {
                     0.0
                 };
                 state.viz_ai_fx.buildup += (target_build - state.viz_ai_fx.buildup) * (1.0 - (-8.0 * dt).exp());
                 state.viz_ai_fx.drop += (target_drop - state.viz_ai_fx.drop) * (1.0 - (-10.0 * dt).exp());
                 state.viz_ai_fx.kick_pulse *= (-11.0 * dt).exp();
+                state.viz_ai_fx.snare_ripple *= (-7.5 * dt).exp();
                 state.viz_ai_fx.drop_flash *= (-4.5 * dt).exp();
                 if telemetry.kick_hit {
-                    state.viz_ai_fx.kick_pulse = state.viz_ai_fx.kick_pulse.max(telemetry.kick_strength.clamp(0.3, 1.0));
+                    state.viz_ai_fx.kick_pulse = state.viz_ai_fx.kick_pulse.max(
+                        (telemetry.kick_strength * state.active_reactivity.kick_scale).clamp(0.3, 1.4),
+                    );
+                }
+                if telemetry.snare_hit {
+                    state.viz_ai_fx.snare_ripple = state.viz_ai_fx.snare_ripple.max(
+                        (telemetry.snare_strength * state.active_reactivity.snare_ripple).clamp(0.25, 1.4),
+                    );
                 }
                 if telemetry.drop_erupted {
-                    state.viz_ai_fx.drop_flash = 1.0;
+                    state.viz_ai_fx.drop_flash = (state.active_reactivity.drop_flash).clamp(0.0, 1.5);
                 }
                 if telemetry.chord_change > 0.15 {
-                    state.viz_ai_fx.chord_shift += telemetry.chord_change * 1.4;
+                    state.viz_ai_fx.chord_shift +=
+                        telemetry.chord_change * 1.4 * state.active_reactivity.chord_hue_shift;
                 }
             } else {
                 state.viz_ai_fx = VizAiFx::default();
             }
+            state.viz_ai_fx.hihat_roll = (telemetry.hihat_roll + telemetry.side_ratio * 0.25).clamp(0.0, 1.0);
+            state.viz_ai_fx.melody_pitch = telemetry.melody_pitch;
+            state.viz_ai_fx.lufs_db = telemetry.lufs_db;
+            state.viz_ai_fx.drop_eta_sec = telemetry.drop_eta_sec;
+            state.viz_ai_fx.silero_prob = telemetry.silero_speech_prob;
+            state.viz_ai_fx.track_pos_ms = pos_ms;
+            state.viz_ai_fx.track_dur_ms = state.media_info.duration_ms.max(state.timeline_snap.duration_ms);
+            state.island_upcoming = (telemetry.drop_eta_confident
+                && telemetry
+                    .drop_eta_sec
+                    .is_some_and(|e| (0.0..=3.2).contains(&e)))
+                || telemetry
+                    .chorus_eta_sec
+                    .is_some_and(|e| (0.0..=2.0).contains(&e));
+
+            // Smooth Speech Capsule morph when voice/podcast replaces music
+            let speech_target = if state.settings.speech_capsule
+                && (telemetry.is_speech_gated || telemetry.silero_speech_prob >= 0.62)
+                && !telemetry.is_silent
+                && telemetry.drop_intensity < 0.25
+            {
+                1.0
+            } else {
+                0.0
+            };
+            let sk = 1.0 - (-3.5 * dt).exp();
+            state.speech_morph += (speech_target - state.speech_morph) * sk;
+
+            // Smooth Instrumental Bloom fade during LRCLIB instrumental gaps (parts early before vocal return)
+            let gap_closing = telemetry
+                .instrumental_eta_sec
+                .is_some_and(|e| e <= 0.8);
+            let inst_target = if telemetry.in_instrumental && state.settings.living_lyrics && !gap_closing {
+                1.0
+            } else {
+                0.0
+            };
+            state.instrumental_fade += (inst_target - state.instrumental_fade) * (1.0 - (-4.0 * dt).exp());
+
+            // Adaptive Mood Director (gentle 12-second hysteresis so modes never flicker)
+            if state.settings.adaptive_mood
+                && !telemetry.is_silent
+                && now.duration_since(state.last_adaptive_switch).as_secs_f32() >= 12.0
+            {
+                let cur_m = state.adaptive_mode_override.unwrap_or(state.settings.mode);
+                let next_m = select_adaptive_mode(
+                    telemetry.energy_class_hint,
+                    telemetry.mood,
+                    cur_m,
+                    telemetry.energy,
+                );
+                if next_m != cur_m {
+                    state.adaptive_mode_override = Some(next_m);
+                    state.last_adaptive_switch = now;
+                }
+            }
+
+            // Refresh Anticipation Timeline snapshot at most twice per second
+            if state.settings.anticipation_timeline
+                && (state.timeline_snap.track_key != track_key
+                    || now.duration_since(state.last_timeline_refresh).as_millis() >= 600)
+            {
+                state.last_timeline_refresh = now;
+                state.timeline_snap = TimelineSnapshot::from_sources(
+                    &track_key,
+                    state.track_memory.get_entry(&track_key),
+                    lyric_opt,
+                    state.media_info.duration_ms,
+                );
+            }
+
+            let chord_changed = telemetry.chord_change > 0.35;
+            state
+                .fx
+                .step_scene_state(dt, &state.analyzer.bands, state.viz_ai_fx, chord_changed);
 
             if state.settings.joker_mode {
                 state.joker.update(dt, &telemetry, active);
@@ -1675,6 +2345,69 @@ fn tick_frame(hwnd: HWND) -> f32 {
             }
         } else {
             state.viz_ai_fx = VizAiFx::default();
+            state.island_upcoming = false;
+            state.speech_morph *= (-4.0 * dt).exp();
+            state.instrumental_fade *= (-4.0 * dt).exp();
+            state
+                .fx
+                .step_scene_state(dt, &state.analyzer.bands, state.viz_ai_fx, false);
+        }
+
+        // Spatial window geometry sync (EdgeAura / DynamicIsland / Dock-to-Player)
+        if state.drag == DragAction::None {
+            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let has_mi = !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut mi) != 0 };
+            if has_mi {
+                let work = mi.rcWork;
+                match state.settings.window_form {
+                    WindowForm::EdgeAura => {
+                        let aura_h = if state.hovered {
+                            scale(44, dpi)
+                        } else {
+                            scale(18, dpi)
+                        };
+                        state.win_x = work.left;
+                        state.win_w = (work.right - work.left).max(200);
+                        state.win_h = aura_h;
+                        state.win_y = work.bottom - aura_h;
+                    }
+                    WindowForm::DynamicIsland => {
+                        let target_exp = if state.hovered || state.island_upcoming { 1.0 } else { 0.0 };
+                        state.island_expand += (target_exp - state.island_expand) * (1.0 - (-9.0 * dt).exp());
+                        let ew = scale(268, dpi) as f32
+                            + (scale(492, dpi) - scale(268, dpi)) as f32 * state.island_expand;
+                        let eh = scale(42, dpi) as f32
+                            + (scale(174, dpi) - scale(42, dpi)) as f32 * state.island_expand;
+                        state.win_w = ew.round() as i32;
+                        state.win_h = eh.round() as i32;
+                        state.win_x = work.left + ((work.right - work.left) - state.win_w) / 2;
+                        state.win_y = work.top + scale(10, dpi);
+                    }
+                    WindowForm::Card | WindowForm::Ghost => {
+                        state.island_expand = 1.0;
+                        if state.settings.dock_to_player {
+                            if let Some((pl, pt, pr, pb)) = state.media_info.window_rect {
+                                let gap = scale(8, dpi);
+                                let target_x = ((pl + pr - state.win_w) / 2)
+                                    .clamp(work.left + 8, (work.right - state.win_w - 8).max(work.left + 8));
+                                let above_y = pt - state.win_h - gap;
+                                let below_y = pb + gap;
+                                let target_y = if above_y >= work.top + 8 {
+                                    above_y
+                                } else if below_y + state.win_h <= work.bottom - 8 {
+                                    below_y
+                                } else {
+                                    state.win_y
+                                };
+                                state.win_x += ((target_x - state.win_x) as f32 * (1.0 - (-8.0 * dt).exp())).round() as i32;
+                                state.win_y += ((target_y - state.win_y) as f32 * (1.0 - (-8.0 * dt).exp())).round() as i32;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Elastic bowling collision between Joker and Dancer
@@ -1720,7 +2453,15 @@ fn tick_frame(hwnd: HWND) -> f32 {
 }
 
 fn show_tray_menu(hwnd: HWND) {
-    let (visible, mini) = with_state(|s| (s.visible, s.settings.mini_mode)).unwrap_or((true, false));
+    let (visible, mini, skin, form) = with_state(|s| {
+        (
+            s.visible,
+            s.settings.mini_mode,
+            s.settings.skin,
+            s.settings.window_form,
+        )
+    })
+    .unwrap_or((true, false, DesignSkin::Default, WindowForm::Card));
     unsafe {
         let menu: HMENU = CreatePopupMenu();
         if menu.is_null() {
@@ -1728,11 +2469,17 @@ fn show_tray_menu(hwnd: HWND) {
         }
         let t_toggle = to_wide(if visible { "Скрыть виджет" } else { "Показать виджет" });
         let t_mini = to_wide("Мини-режим (F)");
+        let t_skin = to_wide(&format!("Скин: {} (S)", skin.label()));
+        let t_form = to_wide(&format!("Форма: {} (W)", form.label()));
+        let t_poster = to_wide("Создать постер (P)");
         let t_settings = to_wide("Настройки...");
         let t_exit = to_wide("Выход");
 
         AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, t_toggle.as_ptr());
         AppendMenuW(menu, MF_STRING | if mini { MF_CHECKED } else { MF_UNCHECKED }, ID_TRAY_MINI, t_mini.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TRAY_SKIN, t_skin.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TRAY_FORM, t_form.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_TRAY_POSTER, t_poster.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, t_settings.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, t_exit.as_ptr());
@@ -1810,7 +2557,7 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
-            let (ct, mini, anim, w, h, wx, wy, show_mc) = with_state(|s| {
+            let (ct, mini, anim, w, h, wx, wy, show_mc, is_edge) = with_state(|s| {
                 (
                     s.settings.click_through,
                     s.settings.mini_mode,
@@ -1820,9 +2567,10 @@ unsafe extern "system" fn wnd_proc(
                     s.win_x,
                     s.win_y,
                     s.settings.show_media_controls,
+                    s.settings.window_form == WindowForm::EdgeAura,
                 )
             })
-            .unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true));
+            .unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true, false));
             if ct {
                 return 0;
             }
@@ -1833,7 +2581,7 @@ unsafe extern "system" fn wnd_proc(
             let dpi = DPI_CELL.with(Cell::get);
             let scale_f = dpi.max(72) as f32 / 96.0;
 
-            if anim > 0.25 {
+            if anim > 0.25 && !is_edge {
                 if rect_hit(gear_button_rect(w, dpi, anim), cpt.x, cpt.y) {
                     settings_ui::open_settings(hwnd);
                     return 0;
@@ -1865,6 +2613,29 @@ unsafe extern "system" fn wnd_proc(
                         return 0;
                     }
                 }
+            }
+
+            let seek_target = with_state(|s| {
+                if !s.settings.anticipation_timeline
+                    || s.settings.window_form == WindowForm::EdgeAura
+                    || (s.settings.window_form == WindowForm::DynamicIsland
+                        && s.island_expand < 0.5)
+                {
+                    return None;
+                }
+                let dur = s.media_info.duration_ms.max(s.timeline_snap.duration_ms);
+                let ms = timeline_seek_ms(cpt.x, cpt.y, w, h, dpi, dur)?;
+                let app = if s.media_info.app_name.is_empty() {
+                    None
+                } else {
+                    Some(s.media_info.app_name.clone())
+                };
+                Some((ms, app))
+            })
+            .flatten();
+            if let Some((ms, app)) = seek_target {
+                with_state(|s| s.media_monitor.send_command(MediaCommand::Seek(ms), app));
+                return 0;
             }
 
             let edge = hit_test_resize_edge(cpt.x, cpt.y, w, h, dpi, mini);
@@ -2072,6 +2843,9 @@ unsafe extern "system" fn wnd_proc(
                 0x32 => { set_mode(VizMode::Mirror); settings_ui::sync_settings_ui(); }
                 0x33 => { set_mode(VizMode::Radial); settings_ui::sync_settings_ui(); }
                 0x34 => { set_mode(VizMode::Particles); settings_ui::sync_settings_ui(); }
+                0x35 => { set_mode(VizMode::Ferrofluid); settings_ui::sync_settings_ui(); }
+                0x36 => { set_mode(VizMode::Horizon); settings_ui::sync_settings_ui(); }
+                0x37 => { set_mode(VizMode::Chladni); settings_ui::sync_settings_ui(); }
                 0x20 | 0x09 => {
                     let m = with_state(|s| s.settings.mode.next()).unwrap_or(VizMode::Bars);
                     set_mode(m);
@@ -2102,12 +2876,28 @@ unsafe extern "system" fn wnd_proc(
                     set_show_media(next);
                     settings_ui::sync_settings_ui();
                 }
+                0x50 => {
+                    let _ = generate_track_poster_now();
+                    settings_ui::sync_settings_ui();
+                }
+                0x53 => {
+                    let next = with_state(|s| s.settings.skin.next()).unwrap_or(DesignSkin::Default);
+                    set_skin(next);
+                    settings_ui::sync_settings_ui();
+                }
                 0x54 => {
                     let next = with_state(|s| !s.settings.topmost).unwrap_or(true);
                     set_topmost(next);
                     settings_ui::sync_settings_ui();
                 }
-                0x1B => PostQuitMessage(0),
+                0x57 => {
+                    let next = with_state(|s| s.settings.window_form.next()).unwrap_or(WindowForm::Card);
+                    set_window_form(next);
+                    settings_ui::sync_settings_ui();
+                }
+                0x1B => {
+                    DestroyWindow(hwnd);
+                }
                 _ => {}
             }
             0
@@ -2133,14 +2923,30 @@ unsafe extern "system" fn wnd_proc(
                     set_mini_mode(next);
                     settings_ui::sync_settings_ui();
                 }
+                ID_TRAY_SKIN => {
+                    let next = with_state(|s| s.settings.skin.next()).unwrap_or(DesignSkin::Default);
+                    set_skin(next);
+                    settings_ui::sync_settings_ui();
+                }
+                ID_TRAY_FORM => {
+                    let next = with_state(|s| s.settings.window_form.next()).unwrap_or(WindowForm::Card);
+                    set_window_form(next);
+                    settings_ui::sync_settings_ui();
+                }
+                ID_TRAY_POSTER => {
+                    let _ = generate_track_poster_now();
+                    settings_ui::sync_settings_ui();
+                }
                 ID_TRAY_SETTINGS => settings_ui::open_settings(hwnd),
-                ID_TRAY_EXIT => PostQuitMessage(0),
+                ID_TRAY_EXIT => {
+                    DestroyWindow(hwnd);
+                }
                 _ => {}
             }
             0
         }
         WM_CLOSE => {
-            PostQuitMessage(0);
+            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {

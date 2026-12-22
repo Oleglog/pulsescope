@@ -11,12 +11,13 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::{DataReader, IInputStream};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub enum MediaCommand {
     Prev,
     PlayPause,
     Next,
+    Seek(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +40,7 @@ pub struct MediaInfo {
     pub duration_ms: u64,
     pub timeline_ts_ms: u64,
     pub process_id: Option<u32>,
+    pub window_rect: Option<(i32, i32, i32, i32)>,
     pub cover_colors: Option<CustomColors>,
 }
 
@@ -143,6 +146,7 @@ impl Default for MediaInfo {
             duration_ms: 0,
             timeline_ts_ms: 0,
             process_id: None,
+            window_rect: None,
             cover_colors: None,
         }
     }
@@ -253,6 +257,7 @@ pub fn friendly_app_name(aumid: &str) -> String {
 struct WindowScan {
     visible_ranks: Vec<String>,
     app_pids: HashMap<String, u32>,
+    app_rects: HashMap<String, (i32, i32, i32, i32)>,
 }
 
 unsafe extern "system" fn enum_visible_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -283,20 +288,34 @@ unsafe extern "system" fn enum_visible_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !app.is_empty() && !app.eq_ignore_ascii_case("pulsescope") {
             let scan = &mut *(lparam as *mut WindowScan);
             let key = app.to_lowercase();
-            scan.app_pids.entry(key).or_insert(pid);
-            if !minimized && !scan.visible_ranks.iter().any(|n| n.eq_ignore_ascii_case(&app)) {
-                scan.visible_ranks.push(app);
+            scan.app_pids.entry(key.clone()).or_insert(pid);
+            if !minimized {
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(hwnd, &mut rc) != 0 && rc.right - rc.left >= 200 && rc.bottom - rc.top >= 120 {
+                    scan.app_rects
+                        .entry(key)
+                        .or_insert((rc.left, rc.top, rc.right, rc.bottom));
+                }
+                if !scan.visible_ranks.iter().any(|n| n.eq_ignore_ascii_case(&app)) {
+                    scan.visible_ranks.push(app);
+                }
             }
         }
     }
     1
 }
 
-/// Returns friendly app names of visible top-level windows in Z-order plus app_name->PID map.
+/// Returns friendly app names of visible top-level windows in Z-order plus app_name->PID/RECT maps.
 fn collect_window_app_info() -> WindowScan {
     let mut scan = WindowScan {
         visible_ranks: Vec::new(),
         app_pids: HashMap::new(),
+        app_rects: HashMap::new(),
     };
     unsafe {
         let _ = EnumWindows(
@@ -548,6 +567,7 @@ fn read_session(
     session: &GlobalSystemMediaTransportControlsSession,
     visible_ranks: &[String],
     app_pids: &HashMap<String, u32>,
+    app_rects: &HashMap<String, (i32, i32, i32, i32)>,
     anchors: &mut HashMap<String, TimelineAnchor>,
     cover_cache: &mut HashMap<String, Option<CustomColors>>,
 ) -> MediaInfo {
@@ -630,6 +650,7 @@ fn read_session(
         now_filetime_100ns(),
     );
     let process_id = app_pids.get(&anchor_key).copied();
+    let window_rect = app_rects.get(&anchor_key).copied();
     anchors.insert(anchor_key, next_anchor);
 
     MediaInfo {
@@ -643,6 +664,7 @@ fn read_session(
         duration_ms,
         timeline_ts_ms,
         process_id,
+        window_rect,
         cover_colors,
     }
 }
@@ -676,6 +698,12 @@ fn execute_media_command(cmd: MediaCommand, target_app: Option<&str>) {
         MediaCommand::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.get()),
         MediaCommand::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
+        MediaCommand::Seek(pos_ms) => {
+            let ticks = pos_ms.saturating_mul(10_000).min(i64::MAX as u64) as i64;
+            session
+                .TryChangePlaybackPositionAsync(ticks)
+                .and_then(|o| o.get())
+        }
     };
 }
 
@@ -703,6 +731,7 @@ fn poll_once(
                 &session,
                 &scan.visible_ranks,
                 &scan.app_pids,
+                &scan.app_rects,
                 anchors,
                 cover_cache,
             );
@@ -718,6 +747,7 @@ fn poll_once(
                 &session,
                 &scan.visible_ranks,
                 &scan.app_pids,
+                &scan.app_rects,
                 anchors,
                 cover_cache,
             );

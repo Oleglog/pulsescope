@@ -1,7 +1,7 @@
 use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
 use crate::theme::{
-    hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, DancerKind, DancerSide, PaletteKind, SttProvider,
-    VizMode,
+    hsv_to_rgb, lerp_rgb, rgb, rgb_to_hsv, DancerKind, DancerSide, DesignSkin, PaletteKind,
+    SttProvider, VizMode, WindowForm,
 };
 use crate::ui;
 use std::cell::Cell;
@@ -31,8 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
-const BASE_W: i32 = 408;
-const BASE_H: i32 = 610;
+const BASE_W: i32 = 428;
+const BASE_H: i32 = 668;
 
 const BG_TOP: (u8, u8, u8) = (20, 22, 30);
 const BG_BOT: (u8, u8, u8) = (15, 16, 23);
@@ -52,6 +52,7 @@ enum HoverTarget {
     None,
     Close,
     Mode(usize),
+    Skin(usize),
     Palette(usize),
     Slider,
     JokerPackBtn,
@@ -60,11 +61,16 @@ enum HoverTarget {
     DancerSideBtn,
     DancerPackBtn,
     DancerReloadBtn,
+    ThemeCycleBtn,
+    ThemePackBtn,
+    ThemeReloadBtn,
+    PosterBtn,
     RandBtn,
     OffsetBox,
     SttProvider(usize),
     PasteKeyBtn,
     ClearKeyBtn,
+    Form(usize),
     SourceBox,
     ExitBtn,
 }
@@ -83,9 +89,9 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
                     return HoverTarget::Mode(i);
                 }
             }
-            for (i, r) in lay.pals.iter().enumerate() {
+            for (i, r) in lay.skins.iter().enumerate() {
                 if r.contains(x, y) {
-                    return HoverTarget::Palette(i);
+                    return HoverTarget::Skin(i);
                 }
             }
             if lay.slider_rect.contains(x, y) {
@@ -109,8 +115,25 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
             if lay.dancer_reload_btn.contains(x, y) {
                 return HoverTarget::DancerReloadBtn;
             }
+            if lay.theme_cycle_btn.contains(x, y) {
+                return HoverTarget::ThemeCycleBtn;
+            }
+            if lay.theme_pack_btn.contains(x, y) {
+                return HoverTarget::ThemePackBtn;
+            }
+            if lay.theme_reload_btn.contains(x, y) {
+                return HoverTarget::ThemeReloadBtn;
+            }
+            if lay.poster_btn.contains(x, y) {
+                return HoverTarget::PosterBtn;
+            }
         }
         1 => {
+            for (i, r) in lay.pals.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::Palette(i);
+                }
+            }
             if lay.rand_btn.contains(x, y) {
                 return HoverTarget::RandBtn;
             }
@@ -132,6 +155,11 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
             }
         }
         _ => {
+            for (i, r) in lay.forms.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::Form(i);
+                }
+            }
             if lay.source_box.contains(x, y) {
                 return HoverTarget::SourceBox;
             }
@@ -192,10 +220,12 @@ struct TabLayout {
     tabs: [BoxRc; 4],
     // Tab 0: Effect
     mode_card: BoxRc,
-    modes: [BoxRc; 4],
+    modes: [BoxRc; 7],
     tog_viz_ai: BoxRc,
-    pal_card: BoxRc,
-    pals: [BoxRc; 7],
+    tog_atmosphere: BoxRc,
+    tog_adaptive: BoxRc,
+    skin_card: BoxRc,
+    skins: [BoxRc; 4],
     alpha_card: BoxRc,
     slider_rect: BoxRc,
     tog_joker: BoxRc,
@@ -206,19 +236,27 @@ struct TabLayout {
     dancer_side_btn: BoxRc,
     dancer_pack_btn: BoxRc,
     dancer_reload_btn: BoxRc,
+    theme_cycle_btn: BoxRc,
+    theme_pack_btn: BoxRc,
+    theme_reload_btn: BoxRc,
+    poster_btn: BoxRc,
     // Tab 1: Colors
+    pal_card: BoxRc,
+    pals: [BoxRc; 7],
     grad_preview: BoxRc,
     swatches: [BoxRc; 3],
     sv_rect: BoxRc,
     hue_rect: BoxRc,
     rand_btn: BoxRc,
-    // Tab 2: Text (LRCLIB + STT: Groq Whisper / Gemini API)
+    // Tab 2: Text (LRCLIB + Living Typography + Speech Capsule + STT)
     lyrics_card: BoxRc,
     tog_lyrics: BoxRc,
+    tog_living_lyrics: BoxRc,
     offset_box: BoxRc,
     offset_minus: BoxRc,
     offset_plus: BoxRc,
     stt_card: BoxRc,
+    tog_speech_capsule: BoxRc,
     tog_stt: BoxRc,
     stt_providers: [BoxRc; 2],
     key_status_rc: BoxRc,
@@ -226,12 +264,16 @@ struct TabLayout {
     clear_key_btn: BoxRc,
     tog_silero_vad: BoxRc,
     tog_ai_profile: BoxRc,
-    // Tab 3: Window
+    // Tab 3: Window & Spatial
     source_card: BoxRc,
     source_box: BoxRc,
     source_prev: BoxRc,
     source_next: BoxRc,
     tog_media: BoxRc,
+    spatial_card: BoxRc,
+    forms: [BoxRc; 4],
+    tog_timeline: BoxRc,
+    tog_dock: BoxRc,
     win_card: BoxRc,
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
@@ -272,46 +314,49 @@ impl TabLayout {
         ];
 
         let top = tab_bar.b + s(12);
+        let m_inner = inner - s(24);
+        let mx = pad + s(12);
 
         // Tab 0: Effect
-        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(138) };
-        let m_inner = inner - s(24);
-        let mw = (m_inner - gap) / 2;
-        let mx = pad + s(12);
-        let my = mode_card.t + s(28);
+        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(186) };
+        let m4w = (m_inner - gap * 3) / 4;
+        let m3w = (m_inner - gap * 2) / 3;
+        let my1 = mode_card.t + s(28);
+        let my2 = my1 + s(34);
         let modes = [
-            BoxRc { l: mx, t: my, r: mx + mw, b: my + s(30) },
-            BoxRc { l: mx + mw + gap, t: my, r: mx + m_inner, b: my + s(30) },
-            BoxRc { l: mx, t: my + s(36), r: mx + mw, b: my + s(66) },
-            BoxRc { l: mx + mw + gap, t: my + s(36), r: mx + m_inner, b: my + s(66) },
+            BoxRc { l: mx, t: my1, r: mx + m4w, b: my1 + s(28) },
+            BoxRc { l: mx + m4w + gap, t: my1, r: mx + m4w * 2 + gap, b: my1 + s(28) },
+            BoxRc { l: mx + (m4w + gap) * 2, t: my1, r: mx + m4w * 3 + gap * 2, b: my1 + s(28) },
+            BoxRc { l: mx + (m4w + gap) * 3, t: my1, r: mx + m_inner, b: my1 + s(28) },
+            BoxRc { l: mx, t: my2, r: mx + m3w, b: my2 + s(28) },
+            BoxRc { l: mx + m3w + gap, t: my2, r: mx + m3w * 2 + gap, b: my2 + s(28) },
+            BoxRc { l: mx + (m3w + gap) * 2, t: my2, r: mx + m_inner, b: my2 + s(28) },
         ];
-        let tog_viz_ai = BoxRc { l: mx, t: my + s(74), r: mx + m_inner, b: my + s(102) };
+        let tog_viz_ai = BoxRc { l: mx, t: my2 + s(36), r: mx + m_inner, b: my2 + s(60) };
+        let tog_atmosphere = BoxRc { l: mx, t: tog_viz_ai.b + s(4), r: mx + m_inner, b: tog_viz_ai.b + s(28) };
+        let tog_adaptive = BoxRc { l: mx, t: tog_atmosphere.b + s(4), r: mx + m_inner, b: tog_atmosphere.b + s(28) };
 
-        let pal_card = BoxRc { l: pad, t: mode_card.b + s(8), r: pad + inner, b: mode_card.b + s(154) };
-        let pw = (m_inner - gap * 2) / 3;
-        let py = pal_card.t + s(28);
-        let pals = [
-            BoxRc { l: mx, t: py, r: mx + pw, b: py + s(30) },
-            BoxRc { l: mx + pw + gap, t: py, r: mx + pw * 2 + gap, b: py + s(30) },
-            BoxRc { l: mx + (pw + gap) * 2, t: py, r: mx + m_inner, b: py + s(30) },
-            BoxRc { l: mx, t: py + s(36), r: mx + pw, b: py + s(66) },
-            BoxRc { l: mx + pw + gap, t: py + s(36), r: mx + pw * 2 + gap, b: py + s(66) },
-            BoxRc { l: mx + (pw + gap) * 2, t: py + s(36), r: mx + m_inner, b: py + s(66) },
-            BoxRc { l: mx, t: py + s(72), r: mx + m_inner, b: py + s(106) },
+        let skin_card = BoxRc { l: pad, t: mode_card.b + s(8), r: pad + inner, b: mode_card.b + s(72) };
+        let sky = skin_card.t + s(28);
+        let skins = [
+            BoxRc { l: mx, t: sky, r: mx + m4w, b: sky + s(28) },
+            BoxRc { l: mx + m4w + gap, t: sky, r: mx + m4w * 2 + gap, b: sky + s(28) },
+            BoxRc { l: mx + (m4w + gap) * 2, t: sky, r: mx + m4w * 3 + gap * 2, b: sky + s(28) },
+            BoxRc { l: mx + (m4w + gap) * 3, t: sky, r: mx + m_inner, b: sky + s(28) },
         ];
 
-        let alpha_card = BoxRc { l: pad, t: pal_card.b + s(8), r: pad + inner, b: h - pad };
+        let alpha_card = BoxRc { l: pad, t: skin_card.b + s(8), r: pad + inner, b: h - pad };
         let slider_rect = BoxRc {
             l: mx,
-            t: alpha_card.t + s(28),
+            t: alpha_card.t + s(26),
             r: mx + m_inner,
-            b: alpha_card.t + s(48),
+            b: alpha_card.t + s(46),
         };
         let tog_joker = BoxRc {
             l: mx,
             t: slider_rect.b + s(6),
             r: mx + m_inner,
-            b: slider_rect.b + s(32),
+            b: slider_rect.b + s(30),
         };
         let hw = (m_inner - gap) / 2;
         let joker_pack_btn = BoxRc {
@@ -330,7 +375,7 @@ impl TabLayout {
             l: mx,
             t: joker_pack_btn.b + s(6),
             r: mx + m_inner,
-            b: joker_pack_btn.b + s(32),
+            b: joker_pack_btn.b + s(30),
         };
         let dkw = (m_inner - gap) * 64 / 100;
         let dancer_kind_btn = BoxRc {
@@ -357,30 +402,56 @@ impl TabLayout {
             r: mx + m_inner,
             b: dancer_kind_btn.b + s(28),
         };
+        let tcw = (m_inner - gap * 2) * 46 / 100;
+        let tpw = (m_inner - gap * 2) * 27 / 100;
+        let ty = dancer_pack_btn.b + s(8);
+        let theme_cycle_btn = BoxRc { l: mx, t: ty, r: mx + tcw, b: ty + s(26) };
+        let theme_pack_btn = BoxRc { l: mx + tcw + gap, t: ty, r: mx + tcw + gap + tpw, b: ty + s(26) };
+        let theme_reload_btn = BoxRc { l: mx + tcw + gap * 2 + tpw, t: ty, r: mx + m_inner, b: ty + s(26) };
+        let poster_btn = BoxRc {
+            l: mx,
+            t: theme_cycle_btn.b + s(10),
+            r: mx + m_inner,
+            b: theme_cycle_btn.b + s(42),
+        };
 
-        // Tab 1: Colors
-        let grad_preview = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(28) };
+        // Tab 1: Colors (Palettes moved here cleanly)
+        let pal_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(138) };
+        let pw = (m_inner - gap * 2) / 3;
+        let py = pal_card.t + s(28);
+        let pals = [
+            BoxRc { l: mx, t: py, r: mx + pw, b: py + s(28) },
+            BoxRc { l: mx + pw + gap, t: py, r: mx + pw * 2 + gap, b: py + s(28) },
+            BoxRc { l: mx + (pw + gap) * 2, t: py, r: mx + m_inner, b: py + s(28) },
+            BoxRc { l: mx, t: py + s(34), r: mx + pw, b: py + s(62) },
+            BoxRc { l: mx + pw + gap, t: py + s(34), r: mx + pw * 2 + gap, b: py + s(62) },
+            BoxRc { l: mx + (pw + gap) * 2, t: py + s(34), r: mx + m_inner, b: py + s(62) },
+            BoxRc { l: mx, t: py + s(68), r: mx + m_inner, b: py + s(100) },
+        ];
+        let grad_preview = BoxRc { l: pad, t: pal_card.b + s(10), r: pad + inner, b: pal_card.b + s(36) };
         let sw_w = (inner - gap * 2) / 3;
         let sw_y = grad_preview.b + s(10);
         let swatches = [
-            BoxRc { l: pad, t: sw_y, r: pad + sw_w, b: sw_y + s(38) },
-            BoxRc { l: pad + sw_w + gap, t: sw_y, r: pad + sw_w * 2 + gap, b: sw_y + s(38) },
-            BoxRc { l: pad + (sw_w + gap) * 2, t: sw_y, r: pad + inner, b: sw_y + s(38) },
+            BoxRc { l: pad, t: sw_y, r: pad + sw_w, b: sw_y + s(36) },
+            BoxRc { l: pad + sw_w + gap, t: sw_y, r: pad + sw_w * 2 + gap, b: sw_y + s(36) },
+            BoxRc { l: pad + (sw_w + gap) * 2, t: sw_y, r: pad + inner, b: sw_y + s(36) },
         ];
-        let sv_rect = BoxRc { l: pad, t: sw_y + s(48), r: pad + inner, b: sw_y + s(200) };
-        let hue_rect = BoxRc { l: pad, t: sv_rect.b + s(10), r: pad + inner, b: sv_rect.b + s(28) };
+        let sv_rect = BoxRc { l: pad, t: swatches[0].b + s(10), r: pad + inner, b: h - pad - s(80) };
+        let hue_rect = BoxRc { l: pad, t: sv_rect.b + s(10), r: pad + inner, b: sv_rect.b + s(30) };
         let rand_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
-        // Tab 2: Text (LRCLIB + STT: Groq Whisper / Gemini API)
-        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(104) };
-        let tog_lyrics = BoxRc { l: mx, t: lyrics_card.t + s(28), r: mx + m_inner, b: lyrics_card.t + s(56) };
-        let offset_box = BoxRc { l: mx, t: tog_lyrics.b + s(8), r: mx + m_inner, b: tog_lyrics.b + s(38) };
+        // Tab 2: Text
+        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(136) };
+        let tog_lyrics = BoxRc { l: mx, t: lyrics_card.t + s(28), r: mx + m_inner, b: lyrics_card.t + s(54) };
+        let tog_living_lyrics = BoxRc { l: mx, t: tog_lyrics.b + s(4), r: mx + m_inner, b: tog_lyrics.b + s(30) };
+        let offset_box = BoxRc { l: mx, t: tog_living_lyrics.b + s(8), r: mx + m_inner, b: tog_living_lyrics.b + s(38) };
         let oaw = s(34);
         let offset_minus = BoxRc { l: offset_box.l, t: offset_box.t, r: offset_box.l + oaw, b: offset_box.b };
         let offset_plus = BoxRc { l: offset_box.r - oaw, t: offset_box.t, r: offset_box.r, b: offset_box.b };
 
         let stt_card = BoxRc { l: pad, t: lyrics_card.b + s(10), r: pad + inner, b: h - pad };
-        let tog_stt = BoxRc { l: mx, t: stt_card.t + s(28), r: mx + m_inner, b: stt_card.t + s(56) };
+        let tog_speech_capsule = BoxRc { l: mx, t: stt_card.t + s(30), r: mx + m_inner, b: stt_card.t + s(56) };
+        let tog_stt = BoxRc { l: mx, t: tog_speech_capsule.b + s(4), r: mx + m_inner, b: tog_speech_capsule.b + s(30) };
         let spw = (m_inner - gap) / 2;
         let spy = tog_stt.b + s(8);
         let stt_providers = [
@@ -391,10 +462,10 @@ impl TabLayout {
         let kw = (m_inner - gap) * 2 / 3;
         let paste_key_btn = BoxRc { l: mx, t: key_status_rc.b + s(10), r: mx + kw, b: key_status_rc.b + s(42) };
         let clear_key_btn = BoxRc { l: mx + kw + gap, t: key_status_rc.b + s(10), r: mx + m_inner, b: key_status_rc.b + s(42) };
-        let tog_silero_vad = BoxRc { l: mx, t: paste_key_btn.b + s(8), r: mx + m_inner, b: paste_key_btn.b + s(34) };
-        let tog_ai_profile = BoxRc { l: mx, t: tog_silero_vad.b + s(4), r: mx + m_inner, b: tog_silero_vad.b + s(30) };
+        let tog_silero_vad = BoxRc { l: mx, t: paste_key_btn.b + s(12), r: mx + m_inner, b: paste_key_btn.b + s(38) };
+        let tog_ai_profile = BoxRc { l: mx, t: tog_silero_vad.b + s(6), r: mx + m_inner, b: tog_silero_vad.b + s(32) };
 
-        // Tab 3: Window
+        // Tab 3: Window & Spatial
         let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(112) };
         let source_box = BoxRc { l: mx, t: source_card.t + s(32), r: mx + m_inner, b: source_card.t + s(64) };
         let aw = s(32);
@@ -402,7 +473,18 @@ impl TabLayout {
         let source_next = BoxRc { l: source_box.r - aw, t: source_box.t, r: source_box.r, b: source_box.b };
         let tog_media = BoxRc { l: mx, t: source_box.b + s(10), r: mx + m_inner, b: source_box.b + s(38) };
 
-        let win_card = BoxRc { l: pad, t: source_card.b + s(10), r: pad + inner, b: source_card.b + s(212) };
+        let spatial_card = BoxRc { l: pad, t: source_card.b + s(10), r: pad + inner, b: source_card.b + s(156) };
+        let fy = spatial_card.t + s(30);
+        let forms = [
+            BoxRc { l: mx, t: fy, r: mx + m4w, b: fy + s(30) },
+            BoxRc { l: mx + m4w + gap, t: fy, r: mx + m4w * 2 + gap, b: fy + s(30) },
+            BoxRc { l: mx + (m4w + gap) * 2, t: fy, r: mx + m4w * 3 + gap * 2, b: fy + s(30) },
+            BoxRc { l: mx + (m4w + gap) * 3, t: fy, r: mx + m_inner, b: fy + s(30) },
+        ];
+        let tog_timeline = BoxRc { l: mx, t: forms[0].b + s(10), r: mx + m_inner, b: forms[0].b + s(38) };
+        let tog_dock = BoxRc { l: mx, t: tog_timeline.b + s(6), r: mx + m_inner, b: tog_timeline.b + s(34) };
+
+        let win_card = BoxRc { l: pad, t: spatial_card.b + s(10), r: pad + inner, b: spatial_card.b + s(224) };
         let wy = win_card.t + s(32);
         let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(30) };
         let tog_topmost = BoxRc { l: mx, t: wy + s(34), r: mx + m_inner, b: wy + s(64) };
@@ -421,8 +503,10 @@ impl TabLayout {
             mode_card,
             modes,
             tog_viz_ai,
-            pal_card,
-            pals,
+            tog_atmosphere,
+            tog_adaptive,
+            skin_card,
+            skins,
             alpha_card,
             slider_rect,
             tog_joker,
@@ -433,6 +517,12 @@ impl TabLayout {
             dancer_side_btn,
             dancer_pack_btn,
             dancer_reload_btn,
+            theme_cycle_btn,
+            theme_pack_btn,
+            theme_reload_btn,
+            poster_btn,
+            pal_card,
+            pals,
             grad_preview,
             swatches,
             sv_rect,
@@ -440,10 +530,12 @@ impl TabLayout {
             rand_btn,
             lyrics_card,
             tog_lyrics,
+            tog_living_lyrics,
             offset_box,
             offset_minus,
             offset_plus,
             stt_card,
+            tog_speech_capsule,
             tog_stt,
             stt_providers,
             key_status_rc,
@@ -456,6 +548,10 @@ impl TabLayout {
             source_prev,
             source_next,
             tog_media,
+            spatial_card,
+            forms,
+            tog_timeline,
+            tog_dock,
             win_card,
             tog_mini,
             tog_topmost,
@@ -540,7 +636,7 @@ struct SettingsState {
     sat: f32,
     val: f32,
     hover: HoverTarget,
-    tog_anim: [f32; 13],
+    tog_anim: [f32; 19],
     drag: DragTarget,
 }
 
@@ -567,7 +663,10 @@ impl SettingsState {
             sat: 0.77,
             val: 0.97,
             hover: HoverTarget::None,
-            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            tog_anim: [
+                1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+                1.0, 0.0, 1.0, 1.0, 1.0, 0.0,
+            ],
             drag: DragTarget::None,
         }
     }
@@ -885,7 +984,27 @@ unsafe fn present_settings() {
             PaletteKind::Custom,
             PaletteKind::Cover,
         ];
-        let mode_vals = [VizMode::Bars, VizMode::Mirror, VizMode::Radial, VizMode::Particles];
+        let mode_vals = [
+            VizMode::Bars,
+            VizMode::Mirror,
+            VizMode::Radial,
+            VizMode::Particles,
+            VizMode::Ferrofluid,
+            VizMode::Horizon,
+            VizMode::Chladni,
+        ];
+        let skin_vals = [
+            DesignSkin::Default,
+            DesignSkin::FieldInstrument,
+            DesignSkin::RetroCrt,
+            DesignSkin::EditorialGlass,
+        ];
+        let form_vals = [
+            WindowForm::Card,
+            WindowForm::Ghost,
+            WindowForm::EdgeAura,
+            WindowForm::DynamicIsland,
+        ];
 
         match cur.active_tab {
             0 => {
@@ -899,31 +1018,20 @@ unsafe fn present_settings() {
                     fill_round(buf, uw, uh, lay.modes[i], fill, bcol, sc(8));
                 }
                 draw_toggle_anim(buf, uw, uh, lay.tog_viz_ai, cur.tog_anim[10], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_atmosphere, cur.tog_anim[13], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_adaptive, cur.tog_anim[14], cur.dpi);
 
-                // Palette card with live mini gradient strips inside each pill
-                fill_round(buf, uw, uh, lay.pal_card, CARD_BG, BORDER, sc(12));
-                let cov_cols = ui::current_cover_colors();
-                for (i, &p) in pal_vals.iter().enumerate() {
-                    let on = settings.palette == p;
-                    let hov = cur.hover == HoverTarget::Palette(i);
-                    let fill = if on { (52, 62, 86) } else if hov { PILL_HOVER } else { PILL_BG };
+                // Design Skin card
+                fill_round(buf, uw, uh, lay.skin_card, CARD_BG, BORDER, sc(12));
+                for (i, &sk) in skin_vals.iter().enumerate() {
+                    let on = settings.skin == sk;
+                    let hov = cur.hover == HoverTarget::Skin(i);
+                    let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
                     let bcol = if on { ACCENT } else { BORDER };
-                    fill_round(buf, uw, uh, lay.pals[i], fill, bcol, sc(8));
-                    let strip = BoxRc {
-                        l: lay.pals[i].l + scale(8, cur.dpi),
-                        t: lay.pals[i].b - scale(7, cur.dpi),
-                        r: lay.pals[i].r - scale(8, cur.dpi),
-                        b: lay.pals[i].b - scale(3, cur.dpi),
-                    };
-                    let grad_cols = if p == PaletteKind::Cover {
-                        cov_cols
-                    } else {
-                        settings.custom_colors
-                    };
-                    fill_gradient_bar(buf, uw, uh, strip, p, grad_cols, sc(2));
+                    fill_round(buf, uw, uh, lay.skins[i], fill, bcol, sc(8));
                 }
 
-                // Opacity card
+                // Opacity, characters, theme packs & poster card
                 fill_round(buf, uw, uh, lay.alpha_card, CARD_BG, BORDER, sc(12));
                 let th = scale(6, cur.dpi);
                 let cy = (lay.slider_rect.t + lay.slider_rect.b) / 2;
@@ -955,8 +1063,39 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.dancer_pack_btn, if dp_hov { PILL_HOVER } else { PILL_BG }, if dp_hov { ACCENT } else { BORDER }, sc(8));
                 let dr_hov = cur.hover == HoverTarget::DancerReloadBtn;
                 fill_round(buf, uw, uh, lay.dancer_reload_btn, if dr_hov { PILL_HOVER } else { PILL_BG }, if dr_hov { ACCENT } else { BORDER }, sc(8));
+                let tc_hov = cur.hover == HoverTarget::ThemeCycleBtn;
+                fill_round(buf, uw, uh, lay.theme_cycle_btn, if tc_hov { PILL_HOVER } else { PILL_BG }, if tc_hov { ACCENT } else { BORDER }, sc(8));
+                let tp_hov = cur.hover == HoverTarget::ThemePackBtn;
+                fill_round(buf, uw, uh, lay.theme_pack_btn, if tp_hov { PILL_HOVER } else { PILL_BG }, if tp_hov { ACCENT } else { BORDER }, sc(8));
+                let tr_hov = cur.hover == HoverTarget::ThemeReloadBtn;
+                fill_round(buf, uw, uh, lay.theme_reload_btn, if tr_hov { PILL_HOVER } else { PILL_BG }, if tr_hov { ACCENT } else { BORDER }, sc(8));
+                let pst_hov = cur.hover == HoverTarget::PosterBtn;
+                fill_round(buf, uw, uh, lay.poster_btn, if pst_hov { (44, 72, 98) } else { (32, 48, 68) }, ACCENT, sc(9));
             }
             1 => {
+                // Palette card moved cleanly into Colors tab
+                fill_round(buf, uw, uh, lay.pal_card, CARD_BG, BORDER, sc(12));
+                let cov_cols = ui::current_cover_colors();
+                for (i, &p) in pal_vals.iter().enumerate() {
+                    let on = settings.palette == p;
+                    let hov = cur.hover == HoverTarget::Palette(i);
+                    let fill = if on { (52, 62, 86) } else if hov { PILL_HOVER } else { PILL_BG };
+                    let bcol = if on { ACCENT } else { BORDER };
+                    fill_round(buf, uw, uh, lay.pals[i], fill, bcol, sc(8));
+                    let strip = BoxRc {
+                        l: lay.pals[i].l + scale(8, cur.dpi),
+                        t: lay.pals[i].b - scale(7, cur.dpi),
+                        r: lay.pals[i].r - scale(8, cur.dpi),
+                        b: lay.pals[i].b - scale(3, cur.dpi),
+                    };
+                    let grad_cols = if p == PaletteKind::Cover {
+                        cov_cols
+                    } else {
+                        settings.custom_colors
+                    };
+                    fill_gradient_bar(buf, uw, uh, strip, p, grad_cols, sc(2));
+                }
+
                 // Live 3-stop gradient preview bar
                 fill_gradient_bar(buf, uw, uh, lay.grad_preview, PaletteKind::Custom, settings.custom_colors, sc(9));
 
@@ -1008,14 +1147,16 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.rand_btn, if rhov { PILL_HOVER } else { CARD_BG }, if rhov { ACCENT } else { BORDER }, sc(10));
             }
             2 => {
-                // Lyrics card (LRCLIB)
+                // Lyrics card (LRCLIB + Living Typography)
                 fill_round(buf, uw, uh, lay.lyrics_card, CARD_BG, BORDER, sc(12));
                 draw_toggle_anim(buf, uw, uh, lay.tog_lyrics, cur.tog_anim[4], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_living_lyrics, cur.tog_anim[15], cur.dpi);
                 let ohov = cur.hover == HoverTarget::OffsetBox;
                 fill_round(buf, uw, uh, lay.offset_box, if ohov { PILL_HOVER } else { PILL_BG }, if ohov { ACCENT } else { BORDER }, sc(8));
 
-                // STT card (Groq Whisper / Gemini API)
+                // STT & Speech Capsule card
                 fill_round(buf, uw, uh, lay.stt_card, CARD_BG, BORDER, sc(12));
+                draw_toggle_anim(buf, uw, uh, lay.tog_speech_capsule, cur.tog_anim[16], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_stt, cur.tog_anim[5], cur.dpi);
                 let provs = [SttProvider::Groq, SttProvider::Gemini];
                 for (i, &p) in provs.iter().enumerate() {
@@ -1040,6 +1181,18 @@ unsafe fn present_settings() {
                 let sh = cur.hover == HoverTarget::SourceBox;
                 fill_round(buf, uw, uh, lay.source_box, if sh { PILL_HOVER } else { PILL_BG }, BORDER, sc(8));
                 draw_toggle_anim(buf, uw, uh, lay.tog_media, cur.tog_anim[0], cur.dpi);
+
+                // Spatial card
+                fill_round(buf, uw, uh, lay.spatial_card, CARD_BG, BORDER, sc(12));
+                for (i, &fm) in form_vals.iter().enumerate() {
+                    let on = settings.window_form == fm;
+                    let hov = cur.hover == HoverTarget::Form(i);
+                    let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
+                    let bcol = if on { ACCENT } else { BORDER };
+                    fill_round(buf, uw, uh, lay.forms[i], fill, bcol, sc(8));
+                }
+                draw_toggle_anim(buf, uw, uh, lay.tog_timeline, cur.tog_anim[17], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_dock, cur.tog_anim[18], cur.dpi);
 
                 // Window card
                 fill_round(buf, uw, uh, lay.win_card, CARD_BG, BORDER, sc(12));
@@ -1099,23 +1252,22 @@ unsafe fn present_settings() {
         match cur.active_tab {
             0 => {
                 draw_text(surf.dc, cur.font_small, "РЕЖИМ ВИЗУАЛИЗАЦИИ", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(6, cur.dpi), right: lay.mode_card.r - scale(12, cur.dpi), bottom: lay.mode_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                let mnames = ["Спектр", "Волна", "Пульс", "Искры"];
+                let mnames = ["Спектр", "Волна", "Пульс", "Искры", "Ферро", "Рельеф", "Хладни"];
                 for (i, name) in mnames.iter().enumerate() {
                     let on = settings.mode == mode_vals[i];
                     draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, lay.modes[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
                 }
-                draw_text(surf.dc, cur.font_small, "Реакция графиков на дроп/бит", RECT { left: lay.tog_viz_ai.l, top: lay.tog_viz_ai.t, right: lay.tog_viz_ai.r - scale(48, cur.dpi), bottom: lay.tog_viz_ai.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "AI-реакция графиков на дроп/бит", RECT { left: lay.tog_viz_ai.l, top: lay.tog_viz_ai.t, right: lay.tog_viz_ai.r - scale(48, cur.dpi), bottom: lay.tog_viz_ai.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Атмосфера и микропогода", RECT { left: lay.tog_atmosphere.l, top: lay.tog_atmosphere.t, right: lay.tog_atmosphere.r - scale(48, cur.dpi), bottom: lay.tog_atmosphere.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Авто-режим сцен по жанру/энергии", RECT { left: lay.tog_adaptive.l, top: lay.tog_adaptive.t, right: lay.tog_adaptive.r - scale(48, cur.dpi), bottom: lay.tog_adaptive.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "ЦВЕТОВАЯ ПАЛИТРА", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(6, cur.dpi), right: lay.pal_card.r - scale(12, cur.dpi), bottom: lay.pal_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                let pnames = ["Аврора", "Киберпанк", "Солнце", "Океан", "Радуга", "Своя", "Обложка трека"];
-                for (i, name) in pnames.iter().enumerate() {
-                    let on = settings.palette == pal_vals[i];
-                    let mut r = lay.pals[i].to_rect();
-                    r.bottom -= scale(5, cur.dpi);
-                    draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, r, if on { ACCENT } else { TEXT_PRI }, DT_CENTER);
+                draw_text(surf.dc, cur.font_small, "ДИЗАЙН-ЯЗЫК (СКИН) [S]", RECT { left: lay.skin_card.l + scale(12, cur.dpi), top: lay.skin_card.t + scale(6, cur.dpi), right: lay.skin_card.r - scale(12, cur.dpi), bottom: lay.skin_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                for (i, &sk) in skin_vals.iter().enumerate() {
+                    let on = settings.skin == sk;
+                    draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, sk.label(), lay.skins[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
                 }
 
-                draw_text(surf.dc, cur.font_small, "ПРОЗРАЧНОСТЬ", RECT { left: lay.alpha_card.l + scale(12, cur.dpi), top: lay.alpha_card.t + scale(6, cur.dpi), right: lay.alpha_card.r - scale(64, cur.dpi), bottom: lay.alpha_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "ПРОЗРАЧНОСТЬ · ПЕРСОНАЖИ · СЦЕНЫ", RECT { left: lay.alpha_card.l + scale(12, cur.dpi), top: lay.alpha_card.t + scale(6, cur.dpi), right: lay.alpha_card.r - scale(64, cur.dpi), bottom: lay.alpha_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_semi, &format!("{}%", settings.opacity_pct), RECT { left: lay.alpha_card.r - scale(64, cur.dpi), top: lay.alpha_card.t + scale(6, cur.dpi), right: lay.alpha_card.r - scale(12, cur.dpi), bottom: lay.alpha_card.t + scale(24, cur.dpi) }, ACCENT, DT_RIGHT);
                 draw_text(surf.dc, cur.font_reg, "Джокер (реакция на бит) [J]", RECT { left: lay.tog_joker.l, top: lay.tog_joker.t, right: lay.tog_joker.r - scale(48, cur.dpi), bottom: lay.tog_joker.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Папка мем-пака", lay.joker_pack_btn.to_rect(), TEXT_PRI, DT_CENTER);
@@ -1146,8 +1298,22 @@ unsafe fn present_settings() {
                     format!("Обновить ({d_cnt}/3)")
                 };
                 draw_text(surf.dc, cur.font_small, &d_reload_lbl, lay.dancer_reload_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                let theme_lbl = ui::theme_pack_status();
+                draw_text(surf.dc, cur.font_small, &theme_lbl, lay.theme_cycle_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Сцены", lay.theme_pack_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_text(surf.dc, cur.font_small, "Обновить", lay.theme_reload_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                let poster_lbl = ui::poster_status_label();
+                draw_text(surf.dc, cur.font_semi, &poster_lbl, lay.poster_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
             }
             1 => {
+                draw_text(surf.dc, cur.font_small, "ЦВЕТОВАЯ ПАЛИТРА [C]", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(6, cur.dpi), right: lay.pal_card.r - scale(12, cur.dpi), bottom: lay.pal_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                let pnames = ["Аврора", "Киберпанк", "Солнце", "Океан", "Радуга", "Своя", "Обложка трека"];
+                for (i, name) in pnames.iter().enumerate() {
+                    let on = settings.palette == pal_vals[i];
+                    let mut r = lay.pals[i].to_rect();
+                    r.bottom -= scale(5, cur.dpi);
+                    draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, r, if on { ACCENT } else { TEXT_PRI }, DT_CENTER);
+                }
                 let stops = [
                     ("Старт", settings.custom_colors.stop_a),
                     ("Центр", settings.custom_colors.stop_b),
@@ -1164,6 +1330,7 @@ unsafe fn present_settings() {
             2 => {
                 draw_text(surf.dc, cur.font_small, "СУБТИТРЫ (LRCLIB · БЕЗ КЛЮЧА)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Текст треков (синхронно)", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.t, right: lay.tog_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_lyrics.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Живая типографика и проигрыш", RECT { left: lay.tog_living_lyrics.l, top: lay.tog_living_lyrics.t, right: lay.tog_living_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_living_lyrics.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_semi, "‹", lay.offset_minus.to_rect(), TEXT_MUTED, DT_CENTER);
                 draw_text(surf.dc, cur.font_semi, "›", lay.offset_plus.to_rect(), TEXT_MUTED, DT_CENTER);
                 let off_label = if settings.lyrics_offset_ms == 0 {
@@ -1173,8 +1340,9 @@ unsafe fn present_settings() {
                 };
                 draw_text(surf.dc, cur.font_small, &off_label, RECT { left: lay.offset_minus.r, top: lay.offset_box.t, right: lay.offset_plus.l, bottom: lay.offset_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "РАСПОЗНАВАНИЕ РЕЧИ", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(7, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                draw_text(surf.dc, cur.font_reg, "Только речь и разговоры", RECT { left: lay.tog_stt.l, top: lay.tog_stt.t, right: lay.tog_stt.r - scale(48, cur.dpi), bottom: lay.tog_stt.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "РЕЧЬ И РАСПОЗНАВАНИЕ", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(7, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Капсула речи (авто-морф)", RECT { left: lay.tog_speech_capsule.l, top: lay.tog_speech_capsule.t, right: lay.tog_speech_capsule.r - scale(48, cur.dpi), bottom: lay.tog_speech_capsule.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_reg, "Субтитры речи (STT)", RECT { left: lay.tog_stt.l, top: lay.tog_stt.t, right: lay.tog_stt.r - scale(48, cur.dpi), bottom: lay.tog_stt.b }, TEXT_PRI, DT_LEFT);
 
                 let prov_vals = [SttProvider::Groq, SttProvider::Gemini];
                 let prov_names = ["Groq Whisper", "Gemini API"];
@@ -1214,6 +1382,14 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_semi, "›", lay.source_next.to_rect(), TEXT_MUTED, DT_CENTER);
                 draw_text(surf.dc, cur.font_reg, src_text, RECT { left: lay.source_prev.r, top: lay.source_box.t, right: lay.source_next.l, bottom: lay.source_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_reg, "Показывать трек", RECT { left: lay.tog_media.l, top: lay.tog_media.t, right: lay.tog_media.r - scale(48, cur.dpi), bottom: lay.tog_media.b }, TEXT_PRI, DT_LEFT);
+
+                draw_text(surf.dc, cur.font_small, "ПРОСТРАНСТВО И ТАЙМЛАЙН [W]", RECT { left: lay.spatial_card.l + scale(12, cur.dpi), top: lay.spatial_card.t + scale(7, cur.dpi), right: lay.spatial_card.r - scale(12, cur.dpi), bottom: lay.spatial_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                for (i, &fm) in form_vals.iter().enumerate() {
+                    let on = settings.window_form == fm;
+                    draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, fm.label(), lay.forms[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
+                }
+                draw_text(surf.dc, cur.font_small, "Карта трека и отсчёт до дропа", RECT { left: lay.tog_timeline.l, top: lay.tog_timeline.t, right: lay.tog_timeline.r - scale(48, cur.dpi), bottom: lay.tog_timeline.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Магнит к окну активного плеера", RECT { left: lay.tog_dock.l, top: lay.tog_dock.t, right: lay.tog_dock.r - scale(48, cur.dpi), bottom: lay.tog_dock.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
                 draw_text(surf.dc, cur.font_small, "УПРАВЛЕНИЕ ОКНОМ", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(8, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Мини-режим (фикс. размер) [F]", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
@@ -1286,6 +1462,12 @@ pub fn tick_and_draw(dt: f32) {
         if settings.viz_music_ai { 1.0 } else { 0.0 },
         if settings.fullscreen_autohide { 1.0 } else { 0.0 },
         if settings.show_media_controls { 1.0 } else { 0.0 },
+        if settings.atmosphere_fx { 1.0 } else { 0.0 },
+        if settings.adaptive_mood { 1.0 } else { 0.0 },
+        if settings.living_lyrics { 1.0 } else { 0.0 },
+        if settings.speech_capsule { 1.0 } else { 0.0 },
+        if settings.anticipation_timeline { 1.0 } else { 0.0 },
+        if settings.dock_to_player { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -1382,7 +1564,15 @@ unsafe extern "system" fn settings_wnd_proc(
 
             match cur.active_tab {
                 0 => {
-                    let mode_vals = [VizMode::Bars, VizMode::Mirror, VizMode::Radial, VizMode::Particles];
+                    let mode_vals = [
+                        VizMode::Bars,
+                        VizMode::Mirror,
+                        VizMode::Radial,
+                        VizMode::Particles,
+                        VizMode::Ferrofluid,
+                        VizMode::Horizon,
+                        VizMode::Chladni,
+                    ];
                     for (i, &m) in mode_vals.iter().enumerate() {
                         if lay.modes[i].contains(x, y) {
                             ui::set_mode(m);
@@ -1390,18 +1580,15 @@ unsafe extern "system" fn settings_wnd_proc(
                             return 0;
                         }
                     }
-                    let pal_vals = [
-                        PaletteKind::Aurora,
-                        PaletteKind::Cyberpunk,
-                        PaletteKind::Solar,
-                        PaletteKind::Ocean,
-                        PaletteKind::Prism,
-                        PaletteKind::Custom,
-                        PaletteKind::Cover,
+                    let skin_vals = [
+                        DesignSkin::Default,
+                        DesignSkin::FieldInstrument,
+                        DesignSkin::RetroCrt,
+                        DesignSkin::EditorialGlass,
                     ];
-                    for (i, &p) in pal_vals.iter().enumerate() {
-                        if lay.pals[i].contains(x, y) {
-                            ui::set_palette(p);
+                    for (i, &sk) in skin_vals.iter().enumerate() {
+                        if lay.skins[i].contains(x, y) {
+                            ui::set_skin(sk);
                             sync_settings_ui();
                             return 0;
                         }
@@ -1409,6 +1596,16 @@ unsafe extern "system" fn settings_wnd_proc(
                     let (settings, _) = ui::current_settings_and_sources();
                     if lay.tog_viz_ai.contains(x, y) {
                         ui::set_viz_music_ai(!settings.viz_music_ai);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_atmosphere.contains(x, y) {
+                        ui::set_atmosphere_fx(!settings.atmosphere_fx);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_adaptive.contains(x, y) {
+                        ui::set_adaptive_mood(!settings.adaptive_mood);
                         sync_settings_ui();
                         return 0;
                     }
@@ -1458,8 +1655,43 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
+                    if lay.theme_cycle_btn.contains(x, y) {
+                        let _ = ui::cycle_theme_pack();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.theme_pack_btn.contains(x, y) {
+                        ui::open_theme_packs_folder();
+                        return 0;
+                    }
+                    if lay.theme_reload_btn.contains(x, y) {
+                        let _ = ui::reload_theme_packs();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.poster_btn.contains(x, y) {
+                        let _ = ui::generate_track_poster_now();
+                        sync_settings_ui();
+                        return 0;
+                    }
                 }
                 1 => {
+                    let pal_vals = [
+                        PaletteKind::Aurora,
+                        PaletteKind::Cyberpunk,
+                        PaletteKind::Solar,
+                        PaletteKind::Ocean,
+                        PaletteKind::Prism,
+                        PaletteKind::Custom,
+                        PaletteKind::Cover,
+                    ];
+                    for (i, &p) in pal_vals.iter().enumerate() {
+                        if lay.pals[i].contains(x, y) {
+                            ui::set_palette(p);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
                     for (i, sw) in lay.swatches.iter().enumerate() {
                         if sw.contains(x, y) {
                             load_hsv_from_swatch(i);
@@ -1500,6 +1732,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
+                    if lay.tog_living_lyrics.contains(x, y) {
+                        ui::set_living_lyrics(!settings.living_lyrics);
+                        sync_settings_ui();
+                        return 0;
+                    }
                     if lay.offset_minus.contains(x, y) {
                         ui::adjust_lyrics_offset(-100);
                         sync_settings_ui();
@@ -1512,6 +1749,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     if lay.offset_box.contains(x, y) {
                         ui::reset_lyrics_offset();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_speech_capsule.contains(x, y) {
+                        ui::set_speech_capsule(!settings.speech_capsule);
                         sync_settings_ui();
                         return 0;
                     }
@@ -1566,6 +1808,29 @@ unsafe extern "system" fn settings_wnd_proc(
                         return 0;
                     }
                     let (settings, _) = ui::current_settings_and_sources();
+                    let form_vals = [
+                        WindowForm::Card,
+                        WindowForm::Ghost,
+                        WindowForm::EdgeAura,
+                        WindowForm::DynamicIsland,
+                    ];
+                    for (i, &fm) in form_vals.iter().enumerate() {
+                        if lay.forms[i].contains(x, y) {
+                            ui::set_window_form(fm);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
+                    if lay.tog_timeline.contains(x, y) {
+                        ui::set_anticipation_timeline(!settings.anticipation_timeline);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_dock.contains(x, y) {
+                        ui::set_dock_to_player(!settings.dock_to_player);
+                        sync_settings_ui();
+                        return 0;
+                    }
                     if lay.tog_media.contains(x, y) {
                         ui::set_show_media(!settings.show_media);
                         sync_settings_ui();
@@ -1781,6 +2046,12 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.viz_music_ai { 1.0 } else { 0.0 },
             if settings.fullscreen_autohide { 1.0 } else { 0.0 },
             if settings.show_media_controls { 1.0 } else { 0.0 },
+            if settings.atmosphere_fx { 1.0 } else { 0.0 },
+            if settings.adaptive_mood { 1.0 } else { 0.0 },
+            if settings.living_lyrics { 1.0 } else { 0.0 },
+            if settings.speech_capsule { 1.0 } else { 0.0 },
+            if settings.anticipation_timeline { 1.0 } else { 0.0 },
+            if settings.dock_to_player { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
     });
@@ -1873,8 +2144,12 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, w, h, cx, cy), HoverTarget::Close);
         let (mx, my) = center(lay.modes[2]);
         assert_eq!(hit_hover(&lay, 0, w, h, mx, my), HoverTarget::Mode(2));
+        let (m6x, m6y) = center(lay.modes[6]);
+        assert_eq!(hit_hover(&lay, 0, w, h, m6x, m6y), HoverTarget::Mode(6));
+        let (skx, sky) = center(lay.skins[1]);
+        assert_eq!(hit_hover(&lay, 0, w, h, skx, sky), HoverTarget::Skin(1));
         let (px, py) = center(lay.pals[4]);
-        assert_eq!(hit_hover(&lay, 0, w, h, px, py), HoverTarget::Palette(4));
+        assert_eq!(hit_hover(&lay, 1, w, h, px, py), HoverTarget::Palette(4));
         let (sx, sy) = center(lay.slider_rect);
         assert_eq!(hit_hover(&lay, 0, w, h, sx, sy), HoverTarget::Slider);
         let (jpx, jpy) = center(lay.joker_pack_btn);
@@ -1889,8 +2164,16 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, w, h, dpx, dpy), HoverTarget::DancerPackBtn);
         let (drx, dry) = center(lay.dancer_reload_btn);
         assert_eq!(hit_hover(&lay, 0, w, h, drx, dry), HoverTarget::DancerReloadBtn);
+        let (tcx, tcy) = center(lay.theme_cycle_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, tcx, tcy), HoverTarget::ThemeCycleBtn);
+        let (tpx, tpy) = center(lay.theme_pack_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, tpx, tpy), HoverTarget::ThemePackBtn);
+        let (trx, try_) = center(lay.theme_reload_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, trx, try_), HoverTarget::ThemeReloadBtn);
+        let (psx, psy) = center(lay.poster_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, psx, psy), HoverTarget::PosterBtn);
         let (p6x, p6y) = center(lay.pals[6]);
-        assert_eq!(hit_hover(&lay, 0, w, h, p6x, p6y), HoverTarget::Palette(6));
+        assert_eq!(hit_hover(&lay, 1, w, h, p6x, p6y), HoverTarget::Palette(6));
         let (rx, ry) = center(lay.rand_btn);
         assert_eq!(hit_hover(&lay, 1, w, h, rx, ry), HoverTarget::RandBtn);
         let (ox, oy) = center(lay.offset_box);
@@ -1903,6 +2186,8 @@ mod tests {
         assert_eq!(hit_hover(&lay, 2, w, h, pkx, pky), HoverTarget::PasteKeyBtn);
         let (ckx, cky) = center(lay.clear_key_btn);
         assert_eq!(hit_hover(&lay, 2, w, h, ckx, cky), HoverTarget::ClearKeyBtn);
+        let (fmx, fmy) = center(lay.forms[2]);
+        assert_eq!(hit_hover(&lay, 3, w, h, fmx, fmy), HoverTarget::Form(2));
         let (bx, by) = center(lay.source_box);
         assert_eq!(hit_hover(&lay, 3, w, h, bx, by), HoverTarget::SourceBox);
         let (ex, ey) = center(lay.exit_btn);
@@ -1923,14 +2208,16 @@ mod tests {
                 ("mode1", lay.modes[1]),
                 ("mode2", lay.modes[2]),
                 ("mode3", lay.modes[3]),
+                ("mode4", lay.modes[4]),
+                ("mode5", lay.modes[5]),
+                ("mode6", lay.modes[6]),
                 ("tog_viz_ai", lay.tog_viz_ai),
-                ("pal0", lay.pals[0]),
-                ("pal1", lay.pals[1]),
-                ("pal2", lay.pals[2]),
-                ("pal3", lay.pals[3]),
-                ("pal4", lay.pals[4]),
-                ("pal5", lay.pals[5]),
-                ("pal6", lay.pals[6]),
+                ("tog_atmosphere", lay.tog_atmosphere),
+                ("tog_adaptive", lay.tog_adaptive),
+                ("skin0", lay.skins[0]),
+                ("skin1", lay.skins[1]),
+                ("skin2", lay.skins[2]),
+                ("skin3", lay.skins[3]),
                 ("slider", lay.slider_rect),
                 ("tog_joker", lay.tog_joker),
                 ("joker_pack", lay.joker_pack_btn),
@@ -1940,6 +2227,10 @@ mod tests {
                 ("dancer_side", lay.dancer_side_btn),
                 ("dancer_pack", lay.dancer_pack_btn),
                 ("dancer_reload", lay.dancer_reload_btn),
+                ("theme_cycle", lay.theme_cycle_btn),
+                ("theme_pack", lay.theme_pack_btn),
+                ("theme_reload", lay.theme_reload_btn),
+                ("poster", lay.poster_btn),
             ];
             for (n, r) in tab0 {
                 assert_in_bounds(r, w, h, n);
@@ -1949,6 +2240,13 @@ mod tests {
             let tab1 = [
                 ("close", lay.close_btn),
                 ("tab_bar", lay.tab_bar),
+                ("pal0", lay.pals[0]),
+                ("pal1", lay.pals[1]),
+                ("pal2", lay.pals[2]),
+                ("pal3", lay.pals[3]),
+                ("pal4", lay.pals[4]),
+                ("pal5", lay.pals[5]),
+                ("pal6", lay.pals[6]),
                 ("grad", lay.grad_preview),
                 ("sw0", lay.swatches[0]),
                 ("sw1", lay.swatches[1]),
@@ -1966,7 +2264,9 @@ mod tests {
                 ("close", lay.close_btn),
                 ("tab_bar", lay.tab_bar),
                 ("tog_lyrics", lay.tog_lyrics),
+                ("tog_living_lyrics", lay.tog_living_lyrics),
                 ("offset_box", lay.offset_box),
+                ("tog_speech_capsule", lay.tog_speech_capsule),
                 ("tog_stt", lay.tog_stt),
                 ("stt_prov0", lay.stt_providers[0]),
                 ("stt_prov1", lay.stt_providers[1]),
@@ -1986,6 +2286,12 @@ mod tests {
                 ("tab_bar", lay.tab_bar),
                 ("src", lay.source_box),
                 ("tog_media", lay.tog_media),
+                ("form0", lay.forms[0]),
+                ("form1", lay.forms[1]),
+                ("form2", lay.forms[2]),
+                ("form3", lay.forms[3]),
+                ("tog_timeline", lay.tog_timeline),
+                ("tog_dock", lay.tog_dock),
                 ("tog_mini", lay.tog_mini),
                 ("tog_top", lay.tog_topmost),
                 ("tog_ct", lay.tog_ct),

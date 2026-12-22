@@ -62,6 +62,17 @@ pub struct MusicTelemetry {
     pub melody_delta: f32,
     pub chord_change: f32,
     pub motion_scale: f32,
+    pub lufs_db: f32,
+    pub side_ratio: f32,
+    pub is_speech_gated: bool,
+    pub silero_speech_prob: f32,
+    pub drop_eta_sec: Option<f32>,
+    pub drop_eta_confident: bool,
+    pub in_chorus: bool,
+    pub chorus_eta_sec: Option<f32>,
+    pub in_instrumental: bool,
+    pub instrumental_eta_sec: Option<f32>,
+    pub energy_class_hint: u8,
 }
 
 impl Default for MusicTelemetry {
@@ -98,6 +109,17 @@ impl Default for MusicTelemetry {
             melody_delta: 0.0,
             chord_change: 0.0,
             motion_scale: 1.0,
+            lufs_db: -60.0,
+            side_ratio: 0.0,
+            is_speech_gated: false,
+            silero_speech_prob: 0.0,
+            drop_eta_sec: None,
+            drop_eta_confident: false,
+            in_chorus: false,
+            chorus_eta_sec: None,
+            in_instrumental: false,
+            instrumental_eta_sec: None,
+            energy_class_hint: 1,
         }
     }
 }
@@ -462,6 +484,8 @@ pub struct MusicAi {
     lufs_ring: [f32; LUFS_LONG_HOPS],
     lufs_head: usize,
     lufs_count: usize,
+    last_lufs_db: f32,
+    side_ratio: f32,
 
     // SuperFlux + HPSS state
     prev_log_1: [f32; LOG_BINS],
@@ -619,6 +643,8 @@ impl MusicAi {
             lufs_ring: [0.0; LUFS_LONG_HOPS],
             lufs_head: 0,
             lufs_count: 0,
+            last_lufs_db: -60.0,
+            side_ratio: 0.0,
             prev_log_1: [0.0; LOG_BINS],
             prev_log_2: [0.0; LOG_BINS],
             has_prev_log: false,
@@ -734,6 +760,8 @@ impl MusicAi {
         self.lufs_ring = [0.0; LUFS_LONG_HOPS];
         self.lufs_head = 0;
         self.lufs_count = 0;
+        self.last_lufs_db = -60.0;
+        self.side_ratio = 0.0;
         self.prev_mag_1.fill(0.0);
         self.prev_phase_1.fill(0.0);
         self.prev_phase_2.fill(0.0);
@@ -824,6 +852,11 @@ impl MusicAi {
         self.breakdown_timer = 0.0;
         self.guidance = TrackGuidance::default();
         self.clear_pending();
+    }
+
+    pub fn set_side_ratio(&mut self, ratio: f32) {
+        let clamped = ratio.clamp(0.0, 1.0);
+        self.side_ratio += (clamped - self.side_ratio) * 0.25;
     }
 
     pub fn set_guidance(&mut self, guidance: TrackGuidance) {
@@ -984,6 +1017,16 @@ impl MusicAi {
 
         let bar_slot = (self.bar_beat + 4 - self.downbeat_slot) % 4;
         let bar_phase = (bar_slot as f32 + self.pred_beat_phase) * 0.25;
+        let silero_prob = self.guidance.silero_speech_prob.unwrap_or(0.0).clamp(0.0, 1.0);
+        let energy_class_hint = self.guidance.ai_energy_class.unwrap_or_else(|| {
+            if self.energy < 0.34 {
+                0
+            } else if self.energy > 0.68 || self.mood == MusicMood::Drop {
+                2
+            } else {
+                1
+            }
+        });
 
         let out = if speech_gated {
             MusicTelemetry {
@@ -1003,6 +1046,17 @@ impl MusicAi {
                 melody_pitch: self.melody_pitch.clamp(0.0, 1.0),
                 chord_change: (self.chord_change * 0.2).clamp(0.0, 1.0),
                 motion_scale: self.guidance.speed_bias.clamp(0.70, 1.30),
+                lufs_db: self.last_lufs_db,
+                side_ratio: self.side_ratio,
+                is_speech_gated: true,
+                silero_speech_prob: silero_prob,
+                drop_eta_sec: self.guidance.drop_eta_sec,
+                drop_eta_confident: self.guidance.drop_eta_confident,
+                in_chorus: self.guidance.in_chorus,
+                chorus_eta_sec: self.guidance.chorus_eta_sec,
+                in_instrumental: self.guidance.in_instrumental,
+                instrumental_eta_sec: self.guidance.instrumental_eta_sec,
+                energy_class_hint,
                 ..Default::default()
             }
         } else {
@@ -1038,6 +1092,17 @@ impl MusicAi {
                 melody_delta: self.pending_melody_delta.clamp(-1.0, 1.0),
                 chord_change: self.chord_change.clamp(0.0, 1.0),
                 motion_scale: self.guidance.speed_bias.clamp(0.70, 1.30),
+                lufs_db: self.last_lufs_db,
+                side_ratio: self.side_ratio,
+                is_speech_gated: false,
+                silero_speech_prob: silero_prob,
+                drop_eta_sec: self.guidance.drop_eta_sec,
+                drop_eta_confident: self.guidance.drop_eta_confident,
+                in_chorus: self.guidance.in_chorus,
+                chorus_eta_sec: self.guidance.chorus_eta_sec,
+                in_instrumental: self.guidance.in_instrumental,
+                instrumental_eta_sec: self.guidance.instrumental_eta_sec,
+                energy_class_hint,
             }
         };
         self.clear_pending();
@@ -1093,6 +1158,7 @@ impl MusicAi {
         }
         let lufs_mom = self.lufs_window_db(LUFS_MOM_HOPS);
         let lufs_short = self.lufs_window_db(LUFS_LONG_HOPS);
+        self.last_lufs_db = lufs_mom;
 
         // Apply Hann window, compute RMS and zero-crossing rate.
         let mut rms_acc = 0.0f32;
@@ -1618,7 +1684,8 @@ impl MusicAi {
         let mut looks_like_speech = self.sub_ratio_smooth < 0.04
             && rhythm_cue < 0.28
             && self.vocal_mod_index > 0.20
-            && self.chroma_conc_smooth < 0.48;
+            && self.chroma_conc_smooth < 0.48
+            && self.side_ratio < 0.28;
         let silero = self.guidance.silero_speech_prob;
         let mut raw_music_conf = if !music_active {
             0.0
@@ -1628,6 +1695,7 @@ impl MusicAi {
                     && self.sub_ratio_smooth < 0.06
                     && rhythm_cue < 0.34
                     && self.perc_ratio_smooth < 0.42
+                    && self.side_ratio < 0.30
                 {
                     looks_like_speech = true;
                 }

@@ -12,6 +12,9 @@ pub enum VizMode {
     Mirror,
     Radial,
     Particles,
+    Ferrofluid,
+    Horizon,
+    Chladni,
 }
 
 impl VizMode {
@@ -20,7 +23,70 @@ impl VizMode {
             Self::Bars => Self::Mirror,
             Self::Mirror => Self::Radial,
             Self::Radial => Self::Particles,
-            Self::Particles => Self::Bars,
+            Self::Particles => Self::Ferrofluid,
+            Self::Ferrofluid => Self::Horizon,
+            Self::Horizon => Self::Chladni,
+            Self::Chladni => Self::Bars,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesignSkin {
+    #[default]
+    Default,
+    FieldInstrument,
+    RetroCrt,
+    EditorialGlass,
+}
+
+impl DesignSkin {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::FieldInstrument,
+            Self::FieldInstrument => Self::RetroCrt,
+            Self::RetroCrt => Self::EditorialGlass,
+            Self::EditorialGlass => Self::Default,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Стекло",
+            Self::FieldInstrument => "Прибор",
+            Self::RetroCrt => "CRT",
+            Self::EditorialGlass => "Эдитор",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowForm {
+    #[default]
+    Card,
+    Ghost,
+    EdgeAura,
+    DynamicIsland,
+}
+
+impl WindowForm {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Card => Self::Ghost,
+            Self::Ghost => Self::EdgeAura,
+            Self::EdgeAura => Self::DynamicIsland,
+            Self::DynamicIsland => Self::Card,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Card => "Карточка",
+            Self::Ghost => "Призрак",
+            Self::EdgeAura => "Кромка",
+            Self::DynamicIsland => "Остров",
         }
     }
 }
@@ -203,6 +269,24 @@ pub struct AppSettings {
     #[serde(default)]
     pub mode: VizMode,
     #[serde(default)]
+    pub skin: DesignSkin,
+    #[serde(default)]
+    pub window_form: WindowForm,
+    #[serde(default)]
+    pub dock_to_player: bool,
+    #[serde(default = "default_true")]
+    pub anticipation_timeline: bool,
+    #[serde(default = "default_true")]
+    pub living_lyrics: bool,
+    #[serde(default = "default_true")]
+    pub atmosphere_fx: bool,
+    #[serde(default = "default_true")]
+    pub speech_capsule: bool,
+    #[serde(default)]
+    pub adaptive_mood: bool,
+    #[serde(default)]
+    pub active_theme_pack: String,
+    #[serde(default)]
     pub palette: PaletteKind,
     #[serde(default)]
     pub custom_colors: CustomColors,
@@ -268,6 +352,15 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             mode: VizMode::Bars,
+            skin: DesignSkin::Default,
+            window_form: WindowForm::Card,
+            dock_to_player: false,
+            anticipation_timeline: true,
+            living_lyrics: true,
+            atmosphere_fx: true,
+            speech_capsule: true,
+            adaptive_mood: false,
+            active_theme_pack: String::new(),
             palette: PaletteKind::Aurora,
             custom_colors: CustomColors::default(),
             opacity_pct: default_opacity_pct(),
@@ -562,7 +655,20 @@ mod tests {
         assert_eq!(VizMode::Bars.next(), VizMode::Mirror);
         assert_eq!(VizMode::Mirror.next(), VizMode::Radial);
         assert_eq!(VizMode::Radial.next(), VizMode::Particles);
-        assert_eq!(VizMode::Particles.next(), VizMode::Bars);
+        assert_eq!(VizMode::Particles.next(), VizMode::Ferrofluid);
+        assert_eq!(VizMode::Ferrofluid.next(), VizMode::Horizon);
+        assert_eq!(VizMode::Horizon.next(), VizMode::Chladni);
+        assert_eq!(VizMode::Chladni.next(), VizMode::Bars);
+
+        assert_eq!(DesignSkin::Default.next(), DesignSkin::FieldInstrument);
+        assert_eq!(DesignSkin::FieldInstrument.next(), DesignSkin::RetroCrt);
+        assert_eq!(DesignSkin::RetroCrt.next(), DesignSkin::EditorialGlass);
+        assert_eq!(DesignSkin::EditorialGlass.next(), DesignSkin::Default);
+
+        assert_eq!(WindowForm::Card.next(), WindowForm::Ghost);
+        assert_eq!(WindowForm::Ghost.next(), WindowForm::EdgeAura);
+        assert_eq!(WindowForm::EdgeAura.next(), WindowForm::DynamicIsland);
+        assert_eq!(WindowForm::DynamicIsland.next(), WindowForm::Card);
 
         assert_eq!(PaletteKind::Aurora.next(), PaletteKind::Cyberpunk);
         assert_eq!(PaletteKind::Prism.next(), PaletteKind::Cover);
@@ -592,6 +698,15 @@ mod tests {
         let path = env::temp_dir().join(format!("pulsescope_settings_{}.json", std::process::id()));
         let s = AppSettings {
             mode: VizMode::Particles,
+            skin: DesignSkin::FieldInstrument,
+            window_form: WindowForm::DynamicIsland,
+            dock_to_player: true,
+            anticipation_timeline: false,
+            living_lyrics: true,
+            atmosphere_fx: false,
+            speech_capsule: true,
+            adaptive_mood: true,
+            active_theme_pack: "midnight_ferro".to_string(),
             palette: PaletteKind::Custom,
             custom_colors: CustomColors {
                 stop_a: (10, 20, 30),

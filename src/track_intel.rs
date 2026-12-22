@@ -27,10 +27,12 @@ pub struct TrackGuidance {
     pub in_chorus: bool,
     pub chorus_eta_sec: Option<f32>,
     pub in_instrumental: bool,
+    pub instrumental_eta_sec: Option<f32>,
     pub future_energy_delta: f32,
     pub drop_sensitivity: f32,
     pub speed_bias: f32,
     pub silero_speech_prob: Option<f32>,
+    pub ai_energy_class: Option<u8>,
 }
 
 impl Default for TrackGuidance {
@@ -45,10 +47,52 @@ impl Default for TrackGuidance {
             in_chorus: false,
             chorus_eta_sec: None,
             in_instrumental: false,
+            instrumental_eta_sec: None,
             future_energy_delta: 0.0,
             drop_sensitivity: 1.0,
             speed_bias: 1.0,
             silero_speech_prob: None,
+            ai_energy_class: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TimelineSnapshot {
+    pub track_key: String,
+    pub duration_ms: u64,
+    pub bins: Vec<(u8, u8)>,
+    pub drop_markers_ms: Vec<u64>,
+    pub chorus_spans: Vec<(u64, u64)>,
+    pub instrumental_gaps: Vec<(u64, u64)>,
+}
+
+impl TimelineSnapshot {
+    pub fn from_sources(
+        track_key: &str,
+        entry: Option<&TrackMemoryEntry>,
+        lyric: Option<&LyricStructure>,
+        fallback_duration_ms: u64,
+    ) -> Self {
+        let dur_mem = entry.map(|e| e.duration_ms).unwrap_or(0);
+        let duration_ms = fallback_duration_ms.max(dur_mem);
+        let bins = entry
+            .map(|e| e.bins.iter().map(|b| (b.e, b.d)).collect())
+            .unwrap_or_default();
+        let drop_markers_ms = entry
+            .map(|e| e.drop_markers_ms.clone())
+            .unwrap_or_default();
+        let (chorus_spans, instrumental_gaps) = lyric
+            .filter(|l| l.has_synced && l.track_key == track_key)
+            .map(|l| (l.chorus_spans.clone(), l.instrumental_gaps.clone()))
+            .unwrap_or_default();
+        Self {
+            track_key: track_key.to_string(),
+            duration_ms,
+            bins,
+            drop_markers_ms,
+            chorus_spans,
+            instrumental_gaps,
         }
     }
 }
@@ -237,6 +281,10 @@ impl TrackMemoryStore {
 
     pub fn track_count(&self) -> usize {
         self.tracks.len()
+    }
+
+    pub fn get_entry(&self, key: &str) -> Option<&TrackMemoryEntry> {
+        self.tracks.get(key)
     }
 
     pub fn has_ai_profile(&self, key: &str) -> bool {
@@ -473,6 +521,7 @@ impl TrackMemoryStore {
                 g.in_chorus = m.in_chorus;
                 g.chorus_eta_sec = m.chorus_eta_sec;
                 g.in_instrumental = m.in_instrumental;
+                g.instrumental_eta_sec = m.instrumental_eta_sec;
             }
         }
 
@@ -480,6 +529,11 @@ impl TrackMemoryStore {
             if let Some(ai) = entry.and_then(|e| e.ai_profile.as_ref()) {
                 g.drop_sensitivity = ai.drop_sensitivity.clamp(0.65, 1.35);
                 g.speed_bias = ai.speed_bias.clamp(0.70, 1.30);
+                g.ai_energy_class = Some(match ai.energy_class.as_str() {
+                    "calm" => 0,
+                    "hype" => 2,
+                    _ => 1,
+                });
                 if g.known_bpm.is_none() {
                     if let Some(bpm) = ai.est_bpm {
                         g.known_bpm = Some(bpm.clamp(72.0, 185.0));
