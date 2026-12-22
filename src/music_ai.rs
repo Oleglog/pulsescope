@@ -313,7 +313,7 @@ impl LogFilterbank {
         }
 
         let mut bin_log2_freq = vec![0.0f32; nyquist];
-        let mut range_for = |pred: &dyn Fn(f32) -> bool| -> (usize, usize) {
+        let range_for = |pred: &dyn Fn(f32) -> bool| -> (usize, usize) {
             let mut lo = nyquist;
             let mut hi = 0usize;
             for i in 1..nyquist {
@@ -2961,7 +2961,7 @@ mod tests {
             }
             for i in 0..k {
                 heap_perm(k - 1, a);
-                if k % 2 == 0 {
+                if k.is_multiple_of(2) {
                     a.swap(i, k - 1);
                 } else {
                     a.swap(0, k - 1);

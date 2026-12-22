@@ -75,7 +75,7 @@ impl SpectrumAnalyzer {
         let nyquist_bins = FFT_SIZE / 2;
         let inv_mag_scale = 1.0 / (FFT_SIZE as f32 * 0.25);
 
-        for b in 0..NUM_BANDS {
+        for (b, slot) in self.band_cfg.iter_mut().enumerate() {
             let f0 = min_freq * ratio.powi(b as i32);
             let f1 = min_freq * ratio.powi(b as i32 + 1);
             let i0 = ((f0 * FFT_SIZE as f32) / sr).floor() as usize;
@@ -83,7 +83,7 @@ impl SpectrumAnalyzer {
             let start = i0.clamp(1, nyquist_bins - 1);
             let end = i1.clamp(start + 1, nyquist_bins);
             let tilt = 1.0 + (b as f32 / NUM_BANDS as f32).powf(0.85) * 1.45;
-            self.band_cfg[b] = (start, end, tilt * inv_mag_scale);
+            *slot = (start, end, tilt * inv_mag_scale);
         }
     }
 

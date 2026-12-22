@@ -1279,8 +1279,9 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
             c * c * (3.0 - 2.0 * c)
         };
 
+        type BarStripEntry = ((u8, u8, u8), f32);
         thread_local! {
-            static BAR_STRIP: std::cell::RefCell<Vec<((u8, u8, u8), f32)>> =
+            static BAR_STRIP: std::cell::RefCell<Vec<BarStripEntry>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
         BAR_STRIP.with(|cell| {
