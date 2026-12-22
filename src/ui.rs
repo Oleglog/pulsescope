@@ -25,8 +25,8 @@ use crate::scenes::{
 };
 use crate::settings_ui;
 use crate::theme::{
-    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, Palette, PaletteKind, SourceFilter,
-    SttProvider, VizMode, WindowForm,
+    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, EdgeLayoutPreset, Palette, PaletteKind,
+    SourceFilter, SttProvider, VizMode, WindowForm,
 };
 use crate::track_intel::{normalize_track_key, TrackMemoryStore};
 use crate::vad::LiveVadMonitor;
@@ -767,6 +767,31 @@ pub fn set_source_filter(filter: SourceFilter) {
     });
 }
 
+pub fn set_edge_layout(layout: EdgeLayoutPreset) {
+    with_state(|s| {
+        s.settings.edge_layout = layout;
+        s.save();
+    });
+}
+
+pub fn set_edge_intensity_pct(pct: u8, persist: bool) {
+    with_state(|s| {
+        s.settings.edge_intensity_pct = pct.clamp(20, 160);
+        if persist {
+            s.save();
+        }
+    });
+}
+
+pub fn set_edge_height_px(px: u8, persist: bool) {
+    with_state(|s| {
+        s.settings.edge_height_px = px.clamp(12, 56);
+        if persist {
+            s.save();
+        }
+    });
+}
+
 pub fn set_hotkeys_config(cfg: HotkeysConfig) {
     let hwnd = main_hwnd();
     with_state(|s| {
@@ -1082,6 +1107,7 @@ fn rect_hit(rc: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
 fn compute_vol_popup_pos_and_bridge(
     hwnd: HWND,
     flags: (bool, bool, bool),
+    edge_layout: EdgeLayoutPreset,
     win_pos: (i32, i32, i32, i32),
     hover_anim: f32,
     dpi: i32,
@@ -1089,7 +1115,7 @@ fn compute_vol_popup_pos_and_bridge(
     let (is_edge, show_mc, show_repeat) = flags;
     let (wx, wy, ww, wh) = win_pos;
     let btn = if is_edge {
-        edge_aura_volume_rect(ww, wh, dpi, show_mc, show_repeat)
+        edge_aura_volume_rect(ww, wh, dpi, show_mc, show_repeat, edge_layout)
     } else {
         media_volume_rect(ww, dpi, hover_anim.clamp(0.0, 1.0))
     };
@@ -1400,9 +1426,9 @@ fn cursor_hover_state(
     win_h: i32,
     show_media_controls: bool,
     show_repeat: bool,
-    edge_flags: (bool, bool),
+    edge_cfg: (bool, bool, EdgeLayoutPreset, u8),
 ) -> (bool, HoverButton) {
-    let (is_edge, edge_memes_on) = edge_flags;
+    let (is_edge, edge_memes_on, edge_layout, edge_h_px) = edge_cfg;
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
         if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
@@ -1416,13 +1442,16 @@ fn cursor_hover_state(
     let dpi = DPI_CELL.with(Cell::get);
     if is_edge {
         // Keep the transparent upper meme strip click-through when the ribbon is collapsed
-        if edge_memes_on && hover_anim <= 0.18 && pt.y < win_h - scale(26, dpi) {
+        if edge_memes_on
+            && hover_anim <= 0.18
+            && pt.y < win_h - scale(edge_h_px as i32 + 4, dpi)
+        {
             return (false, HoverButton::None);
         }
         if hover_anim > 0.18 {
             let scale_f = dpi.max(72) as f32 / 96.0;
             if show_media_controls && win_w >= 280 {
-                let m = edge_aura_media_rects(win_w, win_h, dpi, show_repeat);
+                let m = edge_aura_media_rects(win_w, win_h, dpi, show_repeat, edge_layout);
                 if rect_hit(m.volume, pt.x, pt.y) {
                     return (true, HoverButton::VolumeMute);
                 }
@@ -1440,7 +1469,14 @@ fn cursor_hover_state(
                 }
             } else if win_w >= 260
                 && rect_hit(
-                    edge_aura_volume_rect(win_w, win_h, dpi, show_media_controls, show_repeat),
+                    edge_aura_volume_rect(
+                        win_w,
+                        win_h,
+                        dpi,
+                        show_media_controls,
+                        show_repeat,
+                        edge_layout,
+                    ),
                     pt.x,
                     pt.y,
                 )
@@ -1616,6 +1652,8 @@ unsafe fn present_widget(hwnd: HWND) {
             bass: state.analyzer.bass,
             mode: eff_mode,
             window_form: state.settings.window_form,
+            edge_layout: state.settings.edge_layout,
+            edge_intensity_pct: state.settings.edge_intensity_pct,
             palette: state.settings.palette,
             custom_colors: eff_custom,
             phase: state.analyzer.phase(),
@@ -1654,11 +1692,11 @@ unsafe fn present_widget(hwnd: HWND) {
         let pal = state.settings.palette.colors_with_custom(eff_custom);
         if edge_memes_on {
             pixels.fill(0);
-            let min_rib = scale(24, dpi) as f32;
-            let max_rib = scale(68, dpi) as f32;
+            let min_rib = scale(state.settings.edge_height_px as i32, dpi) as f32;
+            let max_rib = scale((state.settings.edge_height_px as i32).max(68), dpi) as f32;
             let rib_h = ((min_rib + (max_rib - min_rib) * state.hover_anim.clamp(0.0, 1.0))
                 .round() as usize)
-                .clamp(18, uh);
+                .clamp(12, uh);
             let row_off = (uh - rib_h) * uw;
             render_frame_pixels_with_crossfade(&mut pixels[row_off..], uw, rib_h, &view, None);
         } else {
@@ -1683,7 +1721,13 @@ unsafe fn present_widget(hwnd: HWND) {
         if is_edge {
             if edge_memes_on {
                 let avoid = if state.hover_anim > 0.18 && state.settings.show_media_controls && w >= 280 {
-                    let m = edge_aura_media_rects(w, h, dpi, show_rep_now);
+                    let m = edge_aura_media_rects(
+                        w,
+                        h,
+                        dpi,
+                        show_rep_now,
+                        state.settings.edge_layout,
+                    );
                     Some((
                         m.prev.0 as f32 - 20.0 * scale_f,
                         m.volume.2 as f32 + 20.0 * scale_f,
@@ -1717,15 +1761,35 @@ unsafe fn present_widget(hwnd: HWND) {
                             let mh = scratch.h as usize;
                             let text_y = row_cy - scratch.h / 2;
                             if has_controls {
-                                let m = edge_aura_media_rects(w, h, dpi, show_rep_now);
+                                let m = edge_aura_media_rects(
+                                    w,
+                                    h,
+                                    dpi,
+                                    show_rep_now,
+                                    state.settings.edge_layout,
+                                );
+                                let gr = edge_aura_gear_rect(w, h, dpi);
                                 let pad_x = scale(24, dpi);
-                                let left_max_w = (m.prev.0 - pad_x - scale(18, dpi)).max(40);
+                                let (title_x, title_max_w) = match state.settings.edge_layout {
+                                    EdgeLayoutPreset::Left => {
+                                        let tx = m.volume.2 + scale(18, dpi);
+                                        let tr = if dur > 0 && show_edge_aura_time(w, dpi) {
+                                            gr.0 - scale(122, dpi)
+                                        } else {
+                                            gr.0 - scale(16, dpi)
+                                        };
+                                        (tx, (tr - tx).max(40))
+                                    }
+                                    EdgeLayoutPreset::Center | EdgeLayoutPreset::Right => {
+                                        (pad_x, (m.prev.0 - pad_x - scale(18, dpi)).max(40))
+                                    }
+                                };
                                 let (tl, tw) = rasterize_aligned_mask(
                                     scratch,
                                     state.font_stt,
                                     &media_text,
-                                    pad_x,
-                                    left_max_w,
+                                    title_x,
+                                    title_max_w,
                                     DT_LEFT,
                                 );
                                 let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
@@ -1794,7 +1858,15 @@ unsafe fn present_widget(hwnd: HWND) {
                                 };
                                 let pad_x = scale(24, dpi);
                                 let left_lim = if w >= 260 {
-                                    edge_aura_volume_rect(w, h, dpi, false, false).0 - scale(16, dpi)
+                                    edge_aura_volume_rect(
+                                        w,
+                                        h,
+                                        dpi,
+                                        false,
+                                        false,
+                                        state.settings.edge_layout,
+                                    )
+                                    .0 - scale(16, dpi)
                                 } else {
                                     w - pad_x
                                 };
@@ -1916,7 +1988,13 @@ unsafe fn present_widget(hwnd: HWND) {
                         && state.hover_anim > 0.18
                         && show_edge_aura_time(w, dpi)
                     {
-                        let m = edge_aura_media_rects(w, h, dpi, show_rep_now);
+                        let m = edge_aura_media_rects(
+                            w,
+                            h,
+                            dpi,
+                            show_rep_now,
+                            state.settings.edge_layout,
+                        );
                         let gr = edge_aura_gear_rect(w, h, dpi);
                         let right_x = if state.media_info.duration_ms > 0 {
                             gr.0 - scale(116, dpi)
@@ -1924,18 +2002,22 @@ unsafe fn present_widget(hwnd: HWND) {
                             gr.0
                         };
                         let (row_t, row_b) = edge_aura_top_row_y(h, dpi);
-                        let src = if right_x - m.volume.2 >= scale(180, dpi) {
+                        let (cx, avail_w) = match state.settings.edge_layout {
+                            EdgeLayoutPreset::Right => (
+                                (scale(24, dpi) + m.prev.0) as f32 * 0.5,
+                                m.prev.0 - scale(24, dpi),
+                            ),
+                            EdgeLayoutPreset::Center | EdgeLayoutPreset::Left => (
+                                (m.volume.2 + right_x) as f32 * 0.5,
+                                right_x - m.volume.2,
+                            ),
+                        };
+                        let src = if avail_w >= scale(180, dpi) {
                             src_hud_opt
                         } else {
                             None
                         };
-                        (
-                            (
-                                (m.volume.2 + right_x) as f32 * 0.5,
-                                (row_t + row_b) as f32 * 0.5,
-                            ),
-                            src,
-                        )
+                        ((cx, (row_t + row_b) as f32 * 0.5), src)
                     } else {
                         ((w as f32 * 0.5, h as f32 * 0.5), src_hud_opt)
                     };
@@ -2570,7 +2652,7 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_memes, fs_hide_on, fs_hk_on, need_fs_check, visible) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_memes, edge_layout, edge_h_px, fs_hide_on, fs_hk_on, need_fs_check, visible) = with_state(|s| {
         let now = Instant::now();
         let want_fs = s.settings.fullscreen_autohide || s.settings.hotkeys.pause_in_fullscreen;
         let due = want_fs && now.duration_since(s.last_fs_check).as_millis() >= 450;
@@ -2585,13 +2667,15 @@ fn tick_frame(hwnd: HWND) -> f32 {
             s.show_repeat_now(),
             s.settings.window_form == WindowForm::EdgeAura,
             s.settings.dancer_mode || s.settings.joker_mode,
+            s.settings.edge_layout,
+            s.settings.edge_height_px,
             s.settings.fullscreen_autohide,
             s.settings.hotkeys.pause_in_fullscreen,
             due,
             s.visible,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, false, false, false, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, EdgeLayoutPreset::Center, 24, false, false, false, false));
 
     if need_fs_check && (fs_hide_on || fs_hk_on) {
         let is_fs = unsafe {
@@ -2633,7 +2717,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
         win_h,
         show_mc,
         show_rep,
-        (is_edge, edge_memes),
+        (is_edge, edge_memes, edge_layout, edge_h_px),
     );
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
@@ -2670,6 +2754,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
         let (popup_rc, bridge_rc) = compute_vol_popup_pos_and_bridge(
             hwnd,
             (is_edge_now, state.settings.show_media_controls, show_rep),
+            state.settings.edge_layout,
             (state.win_x, state.win_y, state.win_w, state.win_h),
             state.hover_anim,
             dpi,
@@ -3065,15 +3150,16 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 match state.settings.window_form {
                     WindowForm::EdgeAura => {
                         let has_memes = state.settings.dancer_mode || state.settings.joker_mode;
+                        let base_h = state.settings.edge_height_px as i32;
                         let target_h = if state.hovered {
-                            scale(68, dpi) as f32
+                            scale(base_h.max(68), dpi) as f32
                         } else if has_memes {
-                            scale(56, dpi) as f32
+                            scale(base_h.max(56), dpi) as f32
                         } else {
-                            scale(24, dpi) as f32
+                            scale(base_h, dpi) as f32
                         };
                         state.edge_aura_h += (target_h - state.edge_aura_h) * (1.0 - (-12.0 * dt).exp());
-                        let aura_h = state.edge_aura_h.round().max(18.0) as i32;
+                        let aura_h = state.edge_aura_h.round().max(12.0) as i32;
                         state.win_x = work.left;
                         state.win_w = (work.right - work.left).max(200);
                         state.win_h = aura_h;
@@ -3323,7 +3409,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_SETCURSOR => {
-            let (mini, anim, w, h, show_mc, show_rep, j_on, d_on, form, has_dur) = with_state(|s| {
+            let (mini, anim, w, h, show_mc, show_rep, j_on, d_on, form, edge_layout, has_dur) = with_state(|s| {
                 (
                     s.settings.mini_mode,
                     s.hover_anim,
@@ -3334,10 +3420,11 @@ unsafe extern "system" fn wnd_proc(
                     s.settings.joker_mode,
                     s.settings.dancer_mode,
                     s.settings.window_form,
+                    s.settings.edge_layout,
                     s.media_info.duration_ms > 0,
                 )
             })
-            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, WindowForm::Card, false));
+            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, WindowForm::Card, EdgeLayoutPreset::Center, false));
             let mut pt = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
                 let dpi = DPI_CELL.with(Cell::get);
@@ -3345,14 +3432,14 @@ unsafe extern "system" fn wnd_proc(
                 let on_edge_btn = form == WindowForm::EdgeAura
                     && anim > 0.18
                     && ((show_mc && w >= 280 && {
-                        let m = edge_aura_media_rects(w, h, dpi, show_rep);
+                        let m = edge_aura_media_rects(w, h, dpi, show_rep, edge_layout);
                         rect_hit(m.prev, pt.x, pt.y)
                             || rect_hit(m.play, pt.x, pt.y)
                             || rect_hit(m.next, pt.x, pt.y)
                             || m.repeat.is_some_and(|rr| rect_hit(rr, pt.x, pt.y))
                             || rect_hit(m.volume, pt.x, pt.y)
                     }) || (!show_mc && w >= 260 && {
-                        rect_hit(edge_aura_volume_rect(w, h, dpi, false, false), pt.x, pt.y)
+                        rect_hit(edge_aura_volume_rect(w, h, dpi, false, false, edge_layout), pt.x, pt.y)
                     }) || (w >= scale(260, dpi)
                         && rect_hit(edge_aura_gear_rect(w, h, dpi), pt.x, pt.y)));
                 let has_mc = show_mc && w >= scale(250, dpi);
@@ -3407,7 +3494,7 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
-            let (mini, anim, w, h, wx, wy, show_mc, show_rep, is_edge) = with_state(|s| {
+            let (mini, anim, w, h, wx, wy, show_mc, show_rep, is_edge, edge_layout) = with_state(|s| {
                 (
                     s.settings.mini_mode,
                     s.hover_anim,
@@ -3418,9 +3505,10 @@ unsafe extern "system" fn wnd_proc(
                     s.settings.show_media_controls,
                     s.show_repeat_now(),
                     s.settings.window_form == WindowForm::EdgeAura,
+                    s.settings.edge_layout,
                 )
             })
-            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true, false, false));
+            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true, false, false, EdgeLayoutPreset::Center));
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let mut cpt = pt;
@@ -3430,7 +3518,7 @@ unsafe extern "system" fn wnd_proc(
 
             if is_edge && anim > 0.18 {
                 if show_mc && w >= 280 {
-                    let m = edge_aura_media_rects(w, h, dpi, show_rep);
+                    let m = edge_aura_media_rects(w, h, dpi, show_rep, edge_layout);
                     let cmd = if rect_hit(m.prev, cpt.x, cpt.y) {
                         Some(MediaCommand::Prev)
                     } else if rect_hit(m.play, cpt.x, cpt.y) {
@@ -3468,7 +3556,11 @@ unsafe extern "system" fn wnd_proc(
                         return 0;
                     }
                 } else if w >= 260
-                    && rect_hit(edge_aura_volume_rect(w, h, dpi, show_mc, show_rep), cpt.x, cpt.y)
+                    && rect_hit(
+                        edge_aura_volume_rect(w, h, dpi, show_mc, show_rep, edge_layout),
+                        cpt.x,
+                        cpt.y,
+                    )
                 {
                     with_state(|s| {
                         s.toggle_volume_mute();

@@ -6,7 +6,8 @@ use crate::scenes::{
     draw_ferrofluid, draw_island_pill_bars, draw_progress_bar, SceneDrawCtx,
 };
 use crate::theme::{
-    lerp_rgb, shade_color, CustomColors, Palette, PaletteKind, VizMode, WindowForm,
+    lerp_rgb, shade_color, CustomColors, EdgeLayoutPreset, Palette, PaletteKind, VizMode,
+    WindowForm,
 };
 use std::f32::consts::PI;
 
@@ -166,6 +167,8 @@ pub struct FrameView<'a> {
     pub bass: f32,
     pub mode: VizMode,
     pub window_form: WindowForm,
+    pub edge_layout: EdgeLayoutPreset,
+    pub edge_intensity_pct: u8,
     pub palette: PaletteKind,
     pub custom_colors: CustomColors,
     pub phase: f32,
@@ -309,19 +312,33 @@ pub struct EdgeAuraMediaRects {
     pub volume: BtnRect,
 }
 
-/// Returns centered `(prev, play_pause, next, [repeat], volume)` hit rects inside expanded EdgeAura.
+/// Returns `(prev, play_pause, next, [repeat], volume)` hit rects inside expanded EdgeAura.
 pub fn edge_aura_media_rects(
     w: i32,
     h: i32,
     dpi: i32,
     show_repeat: bool,
+    layout: EdgeLayoutPreset,
 ) -> EdgeAuraMediaRects {
     let scale_f = (dpi.max(72) as f32) / 96.0;
     let size = (28.0 * scale_f).round() as i32;
     let gap = (8.0 * scale_f).round() as i32;
     let count = if show_repeat { 5 } else { 4 };
     let total_w = size * count + gap * (count - 1);
-    let prev_l = (w - total_w) / 2;
+    let pad_l = (24.0 * scale_f).round() as i32;
+    let prev_l = match layout {
+        EdgeLayoutPreset::Center => (w - total_w) / 2,
+        EdgeLayoutPreset::Left => pad_l,
+        EdgeLayoutPreset::Right => {
+            let gr = edge_aura_gear_rect(w, h, dpi);
+            let reserve = if show_edge_aura_time(w, dpi) {
+                (124.0 * scale_f).round() as i32
+            } else {
+                (16.0 * scale_f).round() as i32
+            };
+            (gr.0 - reserve - total_w).max(pad_l)
+        }
+    };
     let play_l = prev_l + size + gap;
     let next_l = play_l + size + gap;
     let (top, bottom) = edge_aura_top_row_y(h, dpi);
@@ -340,21 +357,29 @@ pub fn edge_aura_media_rects(
     }
 }
 
-/// Returns the active speaker icon rect in EdgeAura (right of playback controls, or centered alone).
+/// Returns the active speaker icon rect in EdgeAura (part of controls cluster or solo per preset).
 pub fn edge_aura_volume_rect(
     w: i32,
     h: i32,
     dpi: i32,
     show_media_controls: bool,
     show_repeat: bool,
+    layout: EdgeLayoutPreset,
 ) -> BtnRect {
     if show_media_controls && w >= 280 {
-        edge_aura_media_rects(w, h, dpi, show_repeat).volume
+        edge_aura_media_rects(w, h, dpi, show_repeat, layout).volume
     } else {
         let scale_f = (dpi.max(72) as f32) / 96.0;
         let size = (28.0 * scale_f).round() as i32;
         let (top, bottom) = edge_aura_top_row_y(h, dpi);
-        let left = (w - size) / 2;
+        let left = match layout {
+            EdgeLayoutPreset::Center => (w - size) / 2,
+            EdgeLayoutPreset::Left => (24.0 * scale_f).round() as i32,
+            EdgeLayoutPreset::Right => {
+                let gr = edge_aura_gear_rect(w, h, dpi);
+                (gr.0 - (16.0 * scale_f).round() as i32 - size).max((24.0 * scale_f).round() as i32)
+            }
+        };
         (left, top, left + size, bottom)
     }
 }
@@ -825,7 +850,13 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
     let pal = view.palette.colors_with_custom(view.custom_colors);
     if view.show_media_controls && w >= 280 {
-        let m = edge_aura_media_rects(w as i32, h as i32, view.dpi, view.show_repeat);
+        let m = edge_aura_media_rects(
+            w as i32,
+            h as i32,
+            view.dpi,
+            view.show_repeat,
+            view.edge_layout,
+        );
 
         let (vcx, vcy, vcol) = draw_hover_button_bg(
             buf,
@@ -886,6 +917,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             view.dpi,
             view.show_media_controls,
             view.show_repeat,
+            view.edge_layout,
         );
         let (icx, icy, icol) = draw_hover_button_bg(
             buf,
@@ -2124,6 +2156,7 @@ pub fn render_frame_pixels_with_crossfade(
         ai: view.ai_fx,
         reactivity: view.reactivity,
         fx: view.fx,
+        edge_intensity: (view.edge_intensity_pct as f32 / 100.0).clamp(0.2, 1.6),
     };
 
     if is_edge {
@@ -2251,6 +2284,8 @@ mod tests {
                     bass: 0.5,
                     mode,
                     window_form: WindowForm::Card,
+                    edge_layout: EdgeLayoutPreset::Center,
+                    edge_intensity_pct: 100,
                     palette: pal,
                     custom_colors: custom,
                     phase: 1.2,
@@ -2313,6 +2348,8 @@ mod tests {
                 bass: 0.7,
                 mode,
                 window_form: WindowForm::Card,
+                edge_layout: EdgeLayoutPreset::Center,
+                edge_intensity_pct: 100,
                 palette: PaletteKind::Aurora,
                 custom_colors: CustomColors::default(),
                 phase: 0.8,
@@ -2380,6 +2417,8 @@ mod tests {
             bass: 0.6,
             mode: VizMode::Bars,
             window_form: WindowForm::Card,
+            edge_layout: EdgeLayoutPreset::Center,
+            edge_intensity_pct: 100,
             palette: PaletteKind::Solar,
             custom_colors: CustomColors::default(),
             phase: 0.2,
@@ -2445,26 +2484,34 @@ mod tests {
             for base_ew in [560, 780, 1280, 1920] {
                 let ew = (base_ew * dpi + 48) / 96;
                 let eh = (68 * dpi + 48) / 96;
-                for show_rep in [true, false] {
-                    let m = edge_aura_media_rects(ew, eh, dpi, show_rep);
-                    let mut erects = vec![m.prev, m.play, m.next];
-                    if let Some(rr) = m.repeat {
-                        erects.push(rr);
-                    }
-                    erects.push(m.volume);
-                    for &(l, t, r, b) in &erects {
-                        assert!(l >= 0 && t >= 0 && r <= ew && b <= eh && l < r && t < b);
-                    }
-                    for pair in erects.windows(2) {
-                        assert!(pair[0].2 <= pair[1].0, "EdgeAura overlap between {pair:?}");
-                    }
-                    let center_x = (m.prev.0 + m.volume.2) / 2;
-                    assert!((center_x - ew / 2).abs() <= 2, "EdgeAura buttons must be centered");
-                    let eg = edge_aura_gear_rect(ew, eh, dpi);
-                    assert!(m.volume.2 <= eg.0 && eg.2 <= ew, "EdgeAura gear overlap on {base_ew}@{dpi}");
-                    if show_edge_aura_time(ew, dpi) {
-                        let time_left = eg.0 - (116.0 * dpi as f32 / 96.0).round() as i32;
-                        assert!(time_left >= m.volume.2, "EdgeAura time overlap on {base_ew}@{dpi}: vol={:?} time_left={time_left}", m.volume);
+                for layout in [
+                    EdgeLayoutPreset::Center,
+                    EdgeLayoutPreset::Left,
+                    EdgeLayoutPreset::Right,
+                ] {
+                    for show_rep in [true, false] {
+                        let m = edge_aura_media_rects(ew, eh, dpi, show_rep, layout);
+                        let mut erects = vec![m.prev, m.play, m.next];
+                        if let Some(rr) = m.repeat {
+                            erects.push(rr);
+                        }
+                        erects.push(m.volume);
+                        for &(l, t, r, b) in &erects {
+                            assert!(l >= 0 && t >= 0 && r <= ew && b <= eh && l < r && t < b);
+                        }
+                        for pair in erects.windows(2) {
+                            assert!(pair[0].2 <= pair[1].0, "EdgeAura overlap between {pair:?} ({layout:?})");
+                        }
+                        if layout == EdgeLayoutPreset::Center {
+                            let center_x = (m.prev.0 + m.volume.2) / 2;
+                            assert!((center_x - ew / 2).abs() <= 2, "EdgeAura center preset must be centered");
+                        }
+                        let eg = edge_aura_gear_rect(ew, eh, dpi);
+                        assert!(m.volume.2 <= eg.0 && eg.2 <= ew, "EdgeAura gear overlap on {base_ew}@{dpi} ({layout:?})");
+                        if show_edge_aura_time(ew, dpi) {
+                            let time_left = eg.0 - (116.0 * dpi as f32 / 96.0).round() as i32;
+                            assert!(time_left >= m.volume.2, "EdgeAura time overlap on {base_ew}@{dpi} ({layout:?}): vol={:?} time_left={time_left}", m.volume);
+                        }
                     }
                 }
             }

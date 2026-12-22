@@ -305,12 +305,37 @@ impl SourceFilter {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeLayoutPreset {
+    #[default]
+    Center,
+    Left,
+    Right,
+}
+
+impl EdgeLayoutPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Center => "Центр",
+            Self::Left => "Слева",
+            Self::Right => "Справа",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub mode: VizMode,
     #[serde(default)]
     pub window_form: WindowForm,
+    #[serde(default)]
+    pub edge_layout: EdgeLayoutPreset,
+    #[serde(default = "default_edge_intensity")]
+    pub edge_intensity_pct: u8,
+    #[serde(default = "default_edge_height")]
+    pub edge_height_px: u8,
     #[serde(default)]
     pub dock_to_player: bool,
     #[serde(default = "default_true")]
@@ -373,6 +398,14 @@ fn default_opacity_pct() -> u8 {
     94
 }
 
+fn default_edge_intensity() -> u8 {
+    100
+}
+
+fn default_edge_height() -> u8 {
+    24
+}
+
 fn default_true() -> bool {
     true
 }
@@ -386,6 +419,9 @@ impl Default for AppSettings {
         Self {
             mode: VizMode::Bars,
             window_form: WindowForm::Card,
+            edge_layout: EdgeLayoutPreset::Center,
+            edge_intensity_pct: default_edge_intensity(),
+            edge_height_px: default_edge_height(),
             dock_to_player: false,
             living_lyrics: true,
             atmosphere_fx: true,
@@ -434,6 +470,8 @@ impl AppSettings {
         };
         let mut s: Self = serde_json::from_str(&data).unwrap_or_default();
         s.opacity_pct = s.opacity_pct.clamp(35, 100);
+        s.edge_intensity_pct = s.edge_intensity_pct.clamp(20, 160);
+        s.edge_height_px = s.edge_height_px.clamp(12, 56);
         s.dancer_pos_x = s.dancer_pos_x.clamp(0.0, 1.0);
         s.lyrics_offset_ms = s.lyrics_offset_ms.clamp(-3000, 3000);
         s.music_ai.latency_comp_ms = s.music_ai.latency_comp_ms.clamp(0.0, 120.0);
@@ -707,6 +745,9 @@ mod tests {
         let s = AppSettings {
             mode: VizMode::Particles,
             window_form: WindowForm::DynamicIsland,
+            edge_layout: EdgeLayoutPreset::Left,
+            edge_intensity_pct: 120,
+            edge_height_px: 30,
             dock_to_player: true,
             living_lyrics: true,
             atmosphere_fx: false,

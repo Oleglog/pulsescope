@@ -1,8 +1,8 @@
 use crate::hotkeys::{is_pure_modifier_vk, HotkeyAction, HotkeyBind, RegStatus};
 use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
 use crate::theme::{
-    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, PaletteKind, SourceFilter, SttProvider,
-    VizMode, WindowForm,
+    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, EdgeLayoutPreset, PaletteKind,
+    SourceFilter, SttProvider, VizMode, WindowForm,
 };
 use crate::ui;
 use crate::updater::{self, UpdateStatus};
@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 const BASE_W: i32 = 528;
-const BASE_H: i32 = 684;
+const BASE_H: i32 = 776;
 
 const BG_TOP: (u8, u8, u8) = (9, 9, 11);
 const BG_BOT: (u8, u8, u8) = (9, 9, 11);
@@ -73,6 +73,9 @@ enum HoverTarget {
     ClearKeyBtn,
     Form(usize),
     ResetIslandBtn,
+    EdgePreset(usize),
+    EdgeIntSlider,
+    EdgeHeightSlider,
     SourcePreset(usize),
     SourceBox,
     HotkeyRow(usize),
@@ -177,6 +180,19 @@ fn hit_hover(
             if vis.form == WindowForm::DynamicIsland && lay.reset_island_btn.contains(x, y) {
                 return HoverTarget::ResetIslandBtn;
             }
+            if vis.form == WindowForm::EdgeAura {
+                for (i, r) in lay.edge_presets.iter().enumerate() {
+                    if r.contains(x, y) {
+                        return HoverTarget::EdgePreset(i);
+                    }
+                }
+                if lay.edge_int_slider.contains(x, y) {
+                    return HoverTarget::EdgeIntSlider;
+                }
+                if lay.edge_h_slider.contains(x, y) {
+                    return HoverTarget::EdgeHeightSlider;
+                }
+            }
             for (i, r) in lay.source_presets.iter().enumerate() {
                 if r.contains(x, y) {
                     return HoverTarget::SourcePreset(i);
@@ -219,6 +235,8 @@ enum DragTarget {
     None,
     Header { grab_dx: i32, grab_dy: i32 },
     Opacity,
+    EdgeIntensity,
+    EdgeHeight,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -317,6 +335,12 @@ struct TabLayout {
     form_desc_rc: BoxRc,
     tog_dock: BoxRc,
     reset_island_btn: BoxRc,
+    edge_lbl_rc: BoxRc,
+    edge_presets: [BoxRc; 3],
+    edge_int_lbl_rc: BoxRc,
+    edge_int_slider: BoxRc,
+    edge_h_lbl_rc: BoxRc,
+    edge_h_slider: BoxRc,
     win_card: BoxRc,
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
@@ -474,17 +498,28 @@ impl TabLayout {
         let tog_media = BoxRc { l: mx, t: source_box.b + s(10), r: mx + m_inner, b: source_box.b + s(38) };
         let tog_media_ctrl = BoxRc { l: mx, t: tog_media.b + s(4), r: mx + m_inner, b: tog_media.b + s(32) };
 
-        let spatial_card = BoxRc { l: pad, t: source_card.b + s(12), r: pad + inner, b: source_card.b + s(166) };
+        let spatial_card = BoxRc { l: pad, t: source_card.b + s(12), r: pad + inner, b: source_card.b + s(274) };
         let fy = spatial_card.t + s(34);
         let forms = [
             BoxRc { l: mx, t: fy, r: mx + m3w, b: fy + s(34) },
             BoxRc { l: mx + m3w + gap, t: fy, r: mx + m3w * 2 + gap, b: fy + s(34) },
             BoxRc { l: mx + (m3w + gap) * 2, t: fy, r: mx + m_inner, b: fy + s(34) },
         ];
-        let form_desc_rc = BoxRc { l: mx, t: forms[0].b + s(8), r: mx + m_inner, b: forms[0].b + s(30) };
-        // Shared contextual slot for Card (dock toggle) / DynamicIsland (reset btn) / EdgeAura (hint)
+        let form_desc_rc = BoxRc { l: mx, t: forms[0].b + s(8), r: mx + m_inner, b: forms[0].b + s(28) };
+        // Shared contextual slot for Card (dock toggle) / DynamicIsland (reset btn) / EdgeAura (presets + sliders)
         let tog_dock = BoxRc { l: mx, t: form_desc_rc.b + s(8), r: mx + m_inner, b: form_desc_rc.b + s(42) };
         let reset_island_btn = tog_dock;
+        let edge_lbl_rc = BoxRc { l: mx, t: form_desc_rc.b + s(6), r: mx + m_inner, b: form_desc_rc.b + s(24) };
+        let epy = edge_lbl_rc.b + s(4);
+        let edge_presets = [
+            BoxRc { l: mx, t: epy, r: mx + m3w, b: epy + s(30) },
+            BoxRc { l: mx + m3w + gap, t: epy, r: mx + m3w * 2 + gap, b: epy + s(30) },
+            BoxRc { l: mx + (m3w + gap) * 2, t: epy, r: mx + m_inner, b: epy + s(30) },
+        ];
+        let edge_int_lbl_rc = BoxRc { l: mx, t: edge_presets[0].b + s(10), r: mx + m_inner, b: edge_presets[0].b + s(28) };
+        let edge_int_slider = BoxRc { l: mx, t: edge_int_lbl_rc.b + s(2), r: mx + m_inner, b: edge_int_lbl_rc.b + s(22) };
+        let edge_h_lbl_rc = BoxRc { l: mx, t: edge_int_slider.b + s(8), r: mx + m_inner, b: edge_int_slider.b + s(26) };
+        let edge_h_slider = BoxRc { l: mx, t: edge_h_lbl_rc.b + s(2), r: mx + m_inner, b: edge_h_lbl_rc.b + s(22) };
 
         let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(144) };
         let wy = win_card.t + s(32);
@@ -580,6 +615,12 @@ impl TabLayout {
             form_desc_rc,
             tog_dock,
             reset_island_btn,
+            edge_lbl_rc,
+            edge_presets,
+            edge_int_lbl_rc,
+            edge_int_slider,
+            edge_h_lbl_rc,
+            edge_h_slider,
             win_card,
             tog_mini,
             tog_topmost,
@@ -855,6 +896,20 @@ fn update_drag(lay: &TabLayout, x: i32, _y: i32, persist: bool) {
             let t = ((x - lay.slider_rect.l) as f32 / lay.slider_rect.w() as f32).clamp(0.0, 1.0);
             let pct = (35.0 + t * 65.0).round() as u8;
             ui::set_opacity_pct(pct, persist);
+            cur.dirty = true;
+            set_st(cur);
+        }
+        DragTarget::EdgeIntensity => {
+            let t = ((x - lay.edge_int_slider.l) as f32 / lay.edge_int_slider.w() as f32).clamp(0.0, 1.0);
+            let pct = (20.0 + t * 140.0).round() as u8;
+            ui::set_edge_intensity_pct(pct, persist);
+            cur.dirty = true;
+            set_st(cur);
+        }
+        DragTarget::EdgeHeight => {
+            let t = ((x - lay.edge_h_slider.l) as f32 / lay.edge_h_slider.w() as f32).clamp(0.0, 1.0);
+            let px = (12.0 + t * 44.0).round() as u8;
+            ui::set_edge_height_px(px, persist);
             cur.dirty = true;
             set_st(cur);
         }
@@ -1173,7 +1228,44 @@ unsafe fn present_settings() {
                         let rh = cur.hover == HoverTarget::ResetIslandBtn;
                         fill_round(buf, uw, uh, lay.reset_island_btn, if rh { PILL_HOVER } else { PILL_BG }, if rh { ACCENT } else { BORDER }, sc(8));
                     }
-                    WindowForm::EdgeAura => {}
+                    WindowForm::EdgeAura => {
+                        let presets = [
+                            EdgeLayoutPreset::Center,
+                            EdgeLayoutPreset::Left,
+                            EdgeLayoutPreset::Right,
+                        ];
+                        for (i, &ep) in presets.iter().enumerate() {
+                            let on = settings.edge_layout == ep;
+                            let hov = cur.hover == HoverTarget::EdgePreset(i);
+                            let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
+                            let bcol = if on { ACCENT } else { BORDER };
+                            fill_round(buf, uw, uh, lay.edge_presets[i], fill, bcol, sc(8));
+                        }
+                        let th = scale(6, cur.dpi);
+                        for (rc, frac, active) in [
+                            (
+                                lay.edge_int_slider,
+                                ((settings.edge_intensity_pct as f32 - 20.0) / 140.0).clamp(0.0, 1.0),
+                                cur.drag == DragTarget::EdgeIntensity || cur.hover == HoverTarget::EdgeIntSlider,
+                            ),
+                            (
+                                lay.edge_h_slider,
+                                ((settings.edge_height_px as f32 - 12.0) / 44.0).clamp(0.0, 1.0),
+                                cur.drag == DragTarget::EdgeHeight || cur.hover == HoverTarget::EdgeHeightSlider,
+                            ),
+                        ] {
+                            let cy = (rc.t + rc.b) / 2;
+                            let track = BoxRc { l: rc.l, t: cy - th / 2, r: rc.r, b: cy + th / 2 };
+                            let kx = track.l as f32 + frac * track.w() as f32;
+                            fill_round(buf, uw, uh, track, PILL_BG, BORDER, th as f32 * 0.5);
+                            let fill_tr = BoxRc { l: track.l, t: track.t, r: kx.round() as i32, b: track.b };
+                            if fill_tr.r > fill_tr.l + 2 {
+                                fill_round(buf, uw, uh, fill_tr, ACCENT, ACCENT, th as f32 * 0.5);
+                            }
+                            let kr = if active { sc(9) } else { sc(7) };
+                            fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
+                        }
+                    }
                 }
 
                 // Window behavior card (3 toggles)
@@ -1545,7 +1637,27 @@ unsafe fn present_settings() {
                         draw_text(surf.dc, cur.font_small, "Вернуть остров в верхний центр", lay.reset_island_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                     }
                     WindowForm::EdgeAura => {
-                        draw_text(surf.dc, cur.font_small, "Наведите на полосу: трек, время и кнопки управления", lay.tog_dock.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                        draw_text(surf.dc, cur.font_small, "Раскладка кнопок Кромки", lay.edge_lbl_rc.to_rect(), TEXT_MUTED, DT_LEFT);
+                        let presets = [
+                            EdgeLayoutPreset::Center,
+                            EdgeLayoutPreset::Left,
+                            EdgeLayoutPreset::Right,
+                        ];
+                        for (i, &ep) in presets.iter().enumerate() {
+                            let on = settings.edge_layout == ep;
+                            draw_text(
+                                surf.dc,
+                                if on { cur.font_semi } else { cur.font_reg },
+                                ep.label(),
+                                lay.edge_presets[i].to_rect(),
+                                if on { TEXT_DARK } else { TEXT_PRI },
+                                DT_CENTER,
+                            );
+                        }
+                        let int_lbl = format!("Интенсивность градиента: {}%", settings.edge_intensity_pct);
+                        draw_text(surf.dc, cur.font_small, &int_lbl, lay.edge_int_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
+                        let h_lbl = format!("Высота кромки: {} px", settings.edge_height_px);
+                        draw_text(surf.dc, cur.font_small, &h_lbl, lay.edge_h_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
                     }
                 }
 
@@ -2078,7 +2190,36 @@ unsafe extern "system" fn settings_wnd_proc(
                                 return 0;
                             }
                         }
-                        WindowForm::EdgeAura => {}
+                        WindowForm::EdgeAura => {
+                            let presets = [
+                                EdgeLayoutPreset::Center,
+                                EdgeLayoutPreset::Left,
+                                EdgeLayoutPreset::Right,
+                            ];
+                            for (i, &ep) in presets.iter().enumerate() {
+                                if lay.edge_presets[i].contains(x, y) {
+                                    ui::set_edge_layout(ep);
+                                    sync_settings_ui();
+                                    return 0;
+                                }
+                            }
+                            if lay.edge_int_slider.contains(x, y) {
+                                let mut c = st();
+                                c.drag = DragTarget::EdgeIntensity;
+                                set_st(c);
+                                SetCapture(hwnd);
+                                update_drag(&lay, x, y, false);
+                                return 0;
+                            }
+                            if lay.edge_h_slider.contains(x, y) {
+                                let mut c = st();
+                                c.drag = DragTarget::EdgeHeight;
+                                set_st(c);
+                                SetCapture(hwnd);
+                                update_drag(&lay, x, y, false);
+                                return 0;
+                            }
+                        }
                     }
                     if lay.tog_mini.contains(x, y) {
                         ui::set_mini_mode(!settings.mini_mode);
@@ -2181,7 +2322,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 set_st(cur);
                 ReleaseCapture();
-                if matches!(drag, DragTarget::Opacity) {
+                if matches!(drag, DragTarget::Opacity | DragTarget::EdgeIntensity | DragTarget::EdgeHeight) {
                     ui::save_settings();
                 }
             }
@@ -2649,7 +2790,14 @@ mod tests {
                 ("form1", lay.forms[1]),
                 ("form2", lay.forms[2]),
                 ("form_desc", lay.form_desc_rc),
-                ("tog_dock", lay.tog_dock),
+                ("edge_lbl", lay.edge_lbl_rc),
+                ("edge_p0", lay.edge_presets[0]),
+                ("edge_p1", lay.edge_presets[1]),
+                ("edge_p2", lay.edge_presets[2]),
+                ("edge_int_lbl", lay.edge_int_lbl_rc),
+                ("edge_int_sl", lay.edge_int_slider),
+                ("edge_h_lbl", lay.edge_h_lbl_rc),
+                ("edge_h_sl", lay.edge_h_slider),
                 ("tog_mini", lay.tog_mini),
                 ("tog_top", lay.tog_topmost),
                 ("tog_autohide", lay.tog_autohide),

@@ -18,6 +18,7 @@ pub struct SceneDrawCtx<'a> {
     pub ai: VizAiFx,
     pub reactivity: SceneReactivity,
     pub fx: &'a FxState,
+    pub edge_intensity: f32,
 }
 
 /// Returns the clickable bounding box `(left, top, right, bottom)` for the minimal progress/seek bar.
@@ -671,6 +672,7 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
     let play_u = (ctx.ai.track_pos_ms as f32 / dur).clamp(0.0, 1.0);
     let pal = ctx.palette.colors_with_custom(ctx.custom_colors);
     let feather = 0.085;
+    let gain = ctx.edge_intensity.clamp(0.2, 1.6);
 
     for x in 0..w {
         let u = x as f32 / wf;
@@ -698,7 +700,7 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
             let v = (y as f32 + 0.5) / hf;
             // Smooth vertical falloff with a soft glowing core near the bottom edge
             let core_boost = smoothstep(0.74, 1.0, v) * 0.34;
-            let cov = (v.powf(1.32) * inten + core_boost * pulse * 0.42).clamp(0.0, 1.0);
+            let cov = ((v.powf(1.32) * inten + core_boost * pulse * 0.42) * gain).clamp(0.0, 1.0);
             let white_k = smoothstep(0.84, 1.0, v) * 0.38;
             let px_col = lerp_rgb(col_mix, (255, 255, 255), white_k);
             let a = (cov * 255.0).round() as u32;
@@ -807,6 +809,7 @@ mod tests {
             },
             reactivity: SceneReactivity::default(),
             fx,
+            edge_intensity: 1.0,
         }
     }
 
