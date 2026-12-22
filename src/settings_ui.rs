@@ -24,14 +24,16 @@ use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
+    VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW,
     RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow, IDC_ARROW,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, ULW_ALPHA, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
@@ -853,17 +855,6 @@ fn draw_toggle_anim(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, anim: f32, d
     fill_circle(buf, w, h, (kcx, (pill.t + pill.b) as f32 * 0.5), kr, kcol, kcol);
 }
 
-fn draw_kbd_badge_bg(buf: &mut [u32], dims: (usize, usize), card: BoxRc, label_w: i32, dpi: i32) -> BoxRc {
-    let bh = scale(18, dpi);
-    let pad_x = scale(6, dpi);
-    let bw = (label_w + pad_x * 2).max(scale(20, dpi));
-    let r = card.r - scale(12, dpi);
-    let t = card.t + scale(8, dpi);
-    let rc = BoxRc { l: r - bw, t, r, b: t + bh };
-    fill_round(buf, dims.0, dims.1, rc, PILL_BG, BORDER, scale(5, dpi) as f32);
-    rc
-}
-
 fn draw_text(hdc: HDC, font: HFONT, text: &str, rc: RECT, color: (u8, u8, u8), flags: u32) {
     unsafe {
         let old = SelectObject(hdc, font);
@@ -1362,33 +1353,6 @@ unsafe fn present_settings() {
             }
         }
 
-        // Draw kbd badge pill backgrounds before GDI text pass
-        let kbd_mode = if cur.active_tab == 0 {
-            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.mode_card, scale(22, cur.dpi), cur.dpi))
-        } else {
-            None
-        };
-        let kbd_pal = if cur.active_tab == 1 {
-            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.pal_card, scale(8, cur.dpi), cur.dpi))
-        } else {
-            None
-        };
-        let kbd_joker = if cur.active_tab == 2 {
-            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.joker_card, scale(8, cur.dpi), cur.dpi))
-        } else {
-            None
-        };
-        let kbd_dancer = if cur.active_tab == 2 {
-            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.dancer_card, scale(8, cur.dpi), cur.dpi))
-        } else {
-            None
-        };
-        let kbd_form = if cur.active_tab == 4 {
-            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.spatial_card, scale(10, cur.dpi), cur.dpi))
-        } else {
-            None
-        };
-
         // ClearType text
         SetBkMode(surf.dc, TRANSPARENT as i32);
         draw_text(
@@ -1424,10 +1388,7 @@ unsafe fn present_settings() {
 
         match cur.active_tab {
             0 => {
-                draw_text(surf.dc, cur.font_small, "Режим", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(8, cur.dpi), right: lay.mode_card.r - scale(56, cur.dpi), bottom: lay.mode_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                if let Some(rc) = kbd_mode {
-                    draw_text(surf.dc, cur.font_mono, "1–5", rc.to_rect(), TEXT_MUTED, DT_CENTER);
-                }
+                draw_text(surf.dc, cur.font_small, "Режим", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(8, cur.dpi), right: lay.mode_card.r - scale(12, cur.dpi), bottom: lay.mode_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 for (i, &m) in mode_vals.iter().enumerate() {
                     let on = !settings.adaptive_mood && settings.mode == m;
                     draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, m.label(), lay.modes[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
@@ -1443,10 +1404,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_mono, &format!("{}%", settings.opacity_pct), RECT { left: lay.opacity_lbl_rc.r - scale(56, cur.dpi), top: lay.opacity_lbl_rc.t, right: lay.opacity_lbl_rc.r, bottom: lay.opacity_lbl_rc.b }, TEXT_PRI, DT_RIGHT);
             }
             1 => {
-                draw_text(surf.dc, cur.font_small, "Цветовая палитра", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(8, cur.dpi), right: lay.pal_card.r - scale(44, cur.dpi), bottom: lay.pal_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                if let Some(rc) = kbd_pal {
-                    draw_text(surf.dc, cur.font_mono, "C", rc.to_rect(), TEXT_MUTED, DT_CENTER);
-                }
+                draw_text(surf.dc, cur.font_small, "Цветовая палитра", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(8, cur.dpi), right: lay.pal_card.r - scale(12, cur.dpi), bottom: lay.pal_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 let pinfo = [
                     ("Обложка", "Цвета текущего трека"),
                     ("Монохром", "Чёрно-белый контраст"),
@@ -1487,10 +1445,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "При смене трека палитра «Обложка» обновляется плавно", lay.pal_hint_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             2 => {
-                draw_text(surf.dc, cur.font_small, "Джокер", RECT { left: lay.joker_card.l + scale(12, cur.dpi), top: lay.joker_card.t + scale(7, cur.dpi), right: lay.joker_card.r - scale(44, cur.dpi), bottom: lay.joker_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
-                if let Some(rc) = kbd_joker {
-                    draw_text(surf.dc, cur.font_mono, "J", rc.to_rect(), TEXT_MUTED, DT_CENTER);
-                }
+                draw_text(surf.dc, cur.font_small, "Джокер", RECT { left: lay.joker_card.l + scale(12, cur.dpi), top: lay.joker_card.t + scale(7, cur.dpi), right: lay.joker_card.r - scale(12, cur.dpi), bottom: lay.joker_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Показать Джокера", RECT { left: lay.tog_joker.l, top: lay.tog_joker.t, right: lay.tog_joker.r - scale(48, cur.dpi), bottom: lay.tog_joker.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Танцует в такт, ловит дроп, можно таскать и кидать", lay.joker_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.joker_mode {
@@ -1506,10 +1461,7 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, cur.font_small, "Включите, чтобы настроить свой мем-пак", RECT { left: lay.joker_pack_btn.l, top: lay.joker_pack_btn.t, right: lay.joker_reload_btn.r, bottom: lay.joker_pack_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
-                draw_text(surf.dc, cur.font_small, "Танцор в углу", RECT { left: lay.dancer_card.l + scale(12, cur.dpi), top: lay.dancer_card.t + scale(7, cur.dpi), right: lay.dancer_card.r - scale(44, cur.dpi), bottom: lay.dancer_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
-                if let Some(rc) = kbd_dancer {
-                    draw_text(surf.dc, cur.font_mono, "G", rc.to_rect(), TEXT_MUTED, DT_CENTER);
-                }
+                draw_text(surf.dc, cur.font_small, "Танцор в углу", RECT { left: lay.dancer_card.l + scale(12, cur.dpi), top: lay.dancer_card.t + scale(7, cur.dpi), right: lay.dancer_card.r - scale(12, cur.dpi), bottom: lay.dancer_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Показать Танцора", RECT { left: lay.tog_dancer.l, top: lay.tog_dancer.t, right: lay.tog_dancer.r - scale(48, cur.dpi), bottom: lay.tog_dancer.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Синхронизация с битом и упругий отскок от Джокера", lay.dancer_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.dancer_mode {
@@ -1620,10 +1572,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_reg, "Показывать название трека", RECT { left: lay.tog_media.l, top: lay.tog_media.t, right: lay.tog_media.r - scale(48, cur.dpi), bottom: lay.tog_media.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Кнопки плеера при наведении", RECT { left: lay.tog_media_ctrl.l, top: lay.tog_media_ctrl.t, right: lay.tog_media_ctrl.r - scale(48, cur.dpi), bottom: lay.tog_media_ctrl.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "Форма окна", RECT { left: lay.spatial_card.l + scale(12, cur.dpi), top: lay.spatial_card.t + scale(8, cur.dpi), right: lay.spatial_card.r - scale(44, cur.dpi), bottom: lay.spatial_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                if let Some(rc) = kbd_form {
-                    draw_text(surf.dc, cur.font_mono, "W", rc.to_rect(), TEXT_MUTED, DT_CENTER);
-                }
+                draw_text(surf.dc, cur.font_small, "Форма окна", RECT { left: lay.spatial_card.l + scale(12, cur.dpi), top: lay.spatial_card.t + scale(8, cur.dpi), right: lay.spatial_card.r - scale(12, cur.dpi), bottom: lay.spatial_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 for (i, &fm) in form_vals.iter().enumerate() {
                     let on = settings.window_form == fm;
                     draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, fm.label(), lay.forms[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
@@ -1662,8 +1611,8 @@ unsafe fn present_settings() {
                 }
 
                 draw_text(surf.dc, cur.font_small, "Поведение окна", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(8, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер) [F]", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Поверх всех окон [T]", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер)", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Поверх всех окон", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Скрывать в полноэкранных играх", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
                 draw_text(surf.dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), EXIT_TEXT, DT_CENTER);
@@ -1688,7 +1637,7 @@ unsafe fn present_settings() {
                     };
                     draw_text(surf.dc, cur.font_small, action.label(), RECT { left: rc.l, top: rc.t, right: pill_rc.left - scale(8, cur.dpi), bottom: rc.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                     let (combo_txt, combo_col) = if cap {
-                        ("Нажмите клавишу…".to_string(), TEXT_DARK)
+                        ("Клавиша / мышь…".to_string(), TEXT_DARK)
                     } else {
                         match st_reg {
                             RegStatus::Conflict => (format!("{} · занято", bind.format_label()), EXIT_TEXT),
@@ -1701,7 +1650,7 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, cur.font_mono, &combo_txt, pill_rc, combo_col, DT_CENTER | DT_END_ELLIPSIS);
                 }
                 draw_text(surf.dc, cur.font_small, "Сбросить клавиши по умолчанию", lay.hk_reset_btn.to_rect(), TEXT_PRI, DT_CENTER);
-                draw_text(surf.dc, cur.font_small, "Клик — назначить · Esc — отмена · Backspace/Del — выключить", lay.hk_hint_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Клавиша / мышь (ПКМ, СКМ, 4, 5) · Esc — отмена · Del — выкл", lay.hk_hint_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             _ => {
                 let snap = updater::snapshot();
@@ -1923,6 +1872,40 @@ pub fn tick_and_draw(dt: f32) {
     }
 }
 
+unsafe fn read_mods() -> u32 {
+    let mut mods = 0u32;
+    if GetKeyState(VK_CONTROL as i32) < 0 {
+        mods |= MOD_CONTROL;
+    }
+    if GetKeyState(VK_MENU as i32) < 0 {
+        mods |= MOD_ALT;
+    }
+    if GetKeyState(VK_SHIFT as i32) < 0 {
+        mods |= MOD_SHIFT;
+    }
+    if GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0 {
+        mods |= MOD_WIN;
+    }
+    mods
+}
+
+fn finish_hotkey_capture(new_bind: HotkeyBind) {
+    let cap_idx = st().capturing_hk;
+    if cap_idx < 0 || (cap_idx as usize) >= HotkeyAction::ALL.len() {
+        return;
+    }
+    let action = HotkeyAction::ALL[cap_idx as usize];
+    let (settings, _) = ui::current_settings_and_sources();
+    let mut hk = settings.hotkeys;
+    hk.set_bind(action, new_bind);
+    let mut c = st();
+    c.capturing_hk = -1;
+    c.dirty = true;
+    set_st(c);
+    ui::set_hotkeys_config(hk);
+    sync_settings_ui();
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1932,6 +1915,13 @@ unsafe extern "system" fn settings_wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_LBUTTONDOWN => {
+            if st().capturing_hk >= 0 {
+                let mods = read_mods();
+                if mods != 0 {
+                    finish_hotkey_capture(HotkeyBind::new(mods, VK_LBUTTON as u32));
+                    return 0;
+                }
+            }
             let x = (lparam as i32) as i16 as i32;
             let y = ((lparam >> 16) as i32) as i16 as i32;
             let cur = st();
@@ -2334,6 +2324,35 @@ unsafe extern "system" fn settings_wnd_proc(
             set_st(c);
             0
         }
+        WM_RBUTTONDOWN => {
+            if st().capturing_hk >= 0 {
+                finish_hotkey_capture(HotkeyBind::new(read_mods(), VK_RBUTTON as u32));
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MBUTTONDOWN => {
+            if st().capturing_hk >= 0 {
+                finish_hotkey_capture(HotkeyBind::new(read_mods(), VK_MBUTTON as u32));
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_XBUTTONDOWN => {
+            if st().capturing_hk >= 0 {
+                let xb = ((wparam >> 16) & 0xFFFF) as u16;
+                let vk = match xb {
+                    1 => VK_XBUTTON1 as u32,
+                    2 => VK_XBUTTON2 as u32,
+                    _ => 0,
+                };
+                if vk != 0 {
+                    finish_hotkey_capture(HotkeyBind::new(read_mods(), vk));
+                    return 1;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u32;
             let cap_idx = st().capturing_hk;
@@ -2348,34 +2367,13 @@ unsafe extern "system" fn settings_wnd_proc(
                 if is_pure_modifier_vk(vk) {
                     return 0;
                 }
-                let mut mods = 0u32;
-                if GetKeyState(VK_CONTROL as i32) < 0 {
-                    mods |= MOD_CONTROL;
-                }
-                if GetKeyState(VK_MENU as i32) < 0 {
-                    mods |= MOD_ALT;
-                }
-                if GetKeyState(VK_SHIFT as i32) < 0 {
-                    mods |= MOD_SHIFT;
-                }
-                if GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0 {
-                    mods |= MOD_WIN;
-                }
+                let mods = read_mods();
                 let new_bind = if mods == 0 && (vk == VK_BACK as u32 || vk == VK_DELETE as u32) {
                     HotkeyBind::unbound()
                 } else {
                     HotkeyBind::new(mods, vk)
                 };
-                let action = HotkeyAction::ALL[cap_idx as usize];
-                let (settings, _) = ui::current_settings_and_sources();
-                let mut hk = settings.hotkeys;
-                hk.set_bind(action, new_bind);
-                let mut c = st();
-                c.capturing_hk = -1;
-                c.dirty = true;
-                set_st(c);
-                ui::set_hotkeys_config(hk);
-                sync_settings_ui();
+                finish_hotkey_capture(new_bind);
                 return 0;
             }
             if vk == 0x1B {

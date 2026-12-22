@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
-    VK_PRIOR, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_INSERT, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON,
+    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
 };
 
 pub const HOTKEY_ID_BASE: i32 = 9001;
@@ -35,6 +37,11 @@ impl HotkeyBind {
         (self.mods & (MOD_CONTROL | MOD_ALT | MOD_WIN)) != 0
     }
 
+    /// True if the binding won't hijack normal text typing (modifier or extra side mouse button).
+    pub fn is_safe_for_typing(self) -> bool {
+        self.has_safe_modifier() || is_side_mouse_vk(self.vk)
+    }
+
     pub fn format_label(self) -> String {
         if !self.is_bound() {
             return "Выкл".to_string();
@@ -59,6 +66,11 @@ impl HotkeyBind {
 
 pub fn vk_label(vk: u32) -> String {
     match vk {
+        x if x == VK_LBUTTON as u32 => "ЛКМ".to_string(),
+        x if x == VK_RBUTTON as u32 => "ПКМ".to_string(),
+        x if x == VK_MBUTTON as u32 => "СКМ".to_string(),
+        x if x == VK_XBUTTON1 as u32 => "Мышь 4".to_string(),
+        x if x == VK_XBUTTON2 as u32 => "Мышь 5".to_string(),
         x if x == VK_SPACE as u32 => "Space".to_string(),
         x if x == VK_TAB as u32 => "Tab".to_string(),
         x if x == VK_LEFT as u32 => "Left".to_string(),
@@ -236,6 +248,9 @@ pub struct HotkeyManager {
     statuses: HashMap<i32, RegStatus>,
     last_cfg: Option<HotkeysConfig>,
     last_suspended: bool,
+    prev_down: [bool; 10],
+    wait_release: [bool; 10],
+    last_fired: [Option<Instant>; 10],
 }
 
 impl HotkeyManager {
@@ -245,7 +260,110 @@ impl HotkeyManager {
             statuses: HashMap::new(),
             last_cfg: None,
             last_suspended: false,
+            prev_down: [false; 10],
+            wait_release: [false; 10],
+            last_fired: [None; 10],
         }
+    }
+
+    pub fn mark_fired(&mut self, action: HotkeyAction) {
+        self.last_fired[action as usize] = Some(Instant::now());
+    }
+
+    /// True when at least one active binding requires GetAsyncKeyState polling
+    /// (mouse buttons, conflicted OS/driver combos, or fullscreen DirectInput fallback).
+    pub fn needs_polling(
+        &self,
+        cfg: &HotkeysConfig,
+        suspended: bool,
+        fullscreen_active: bool,
+    ) -> bool {
+        if !cfg.global_enabled || suspended {
+            return false;
+        }
+        HotkeyAction::ALL.into_iter().any(|action| {
+            let bind = cfg.bind(action);
+            bind.is_bound()
+                && (!cfg.require_safe_mods || bind.is_safe_for_typing())
+                && (is_mouse_vk(bind.vk)
+                    || fullscreen_active
+                    || self.status(action) != RegStatus::Registered)
+        })
+    }
+
+    /// Read-only fallback polling via GetAsyncKeyState for mouse buttons, fullscreen DirectInput
+    /// games, or combos that conflicted with OS/driver hotkeys (no WH_KEYBOARD_LL hook).
+    pub fn poll_fallback(
+        &mut self,
+        cfg: &HotkeysConfig,
+        suspended: bool,
+        fullscreen_active: bool,
+    ) -> Vec<HotkeyAction> {
+        if !cfg.global_enabled || suspended {
+            self.prev_down = [true; 10];
+            self.wait_release = [true; 10];
+            return Vec::new();
+        }
+        let mut cur_mods = 0u32;
+        unsafe {
+            if GetAsyncKeyState(VK_CONTROL as i32) < 0 {
+                cur_mods |= MOD_CONTROL;
+            }
+            if GetAsyncKeyState(VK_MENU as i32) < 0 {
+                cur_mods |= MOD_ALT;
+            }
+            if GetAsyncKeyState(VK_SHIFT as i32) < 0 {
+                cur_mods |= MOD_SHIFT;
+            }
+            if GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0 {
+                cur_mods |= MOD_WIN;
+            }
+        }
+        let mut fired = Vec::new();
+        let now = Instant::now();
+        for (i, action) in HotkeyAction::ALL.into_iter().enumerate() {
+            let bind = cfg.bind(action);
+            if !bind.is_bound() || (cfg.require_safe_mods && !bind.is_safe_for_typing()) {
+                self.prev_down[i] = false;
+                self.wait_release[i] = false;
+                continue;
+            }
+            let st = self.status(action);
+            if st == RegStatus::Registered && !fullscreen_active && !is_mouse_vk(bind.vk) {
+                self.prev_down[i] = false;
+                self.wait_release[i] = false;
+                continue;
+            }
+            let is_down = cur_mods == bind.mods && unsafe { GetAsyncKeyState(bind.vk as i32) < 0 };
+            if is_down {
+                if self.wait_release[i] {
+                    self.prev_down[i] = true;
+                    continue;
+                }
+                let min_gap = if action.allow_repeat() {
+                    Duration::from_millis(140)
+                } else {
+                    Duration::from_millis(260)
+                };
+                let cooled = self.last_fired[i]
+                    .map(|t| now.duration_since(t) >= min_gap)
+                    .unwrap_or(true);
+                let should_fire = if action.allow_repeat() {
+                    cooled
+                } else {
+                    !self.prev_down[i] && cooled
+                };
+                if should_fire {
+                    self.last_fired[i] = Some(now);
+                    fired.push(action);
+                }
+                self.prev_down[i] = true;
+            } else {
+                self.wait_release[i] = false;
+                self.prev_down[i] = false;
+            }
+        }
+        fired
     }
 
     pub fn status(&self, action: HotkeyAction) -> RegStatus {
@@ -262,6 +380,10 @@ impl HotkeyManager {
         if self.last_suspended == suspended && self.last_cfg.as_ref() == Some(cfg) {
             return;
         }
+        if self.last_cfg.is_some() && self.last_cfg.as_ref() != Some(cfg) {
+            self.prev_down = [true; 10];
+            self.wait_release = [true; 10];
+        }
         self.unregister_all(hwnd);
         self.statuses.clear();
         self.last_cfg = Some(cfg.clone());
@@ -277,8 +399,12 @@ impl HotkeyManager {
                 self.statuses.insert(action.id(), RegStatus::Disabled);
                 continue;
             }
-            if cfg.require_safe_mods && !bind.has_safe_modifier() {
+            if cfg.require_safe_mods && !bind.is_safe_for_typing() {
                 self.statuses.insert(action.id(), RegStatus::UnsafeBlocked);
+                continue;
+            }
+            if is_mouse_vk(bind.vk) {
+                self.statuses.insert(action.id(), RegStatus::Registered);
                 continue;
             }
             let flags = if action.allow_repeat() {
@@ -307,6 +433,18 @@ impl HotkeyManager {
             }
         }
     }
+}
+
+pub fn is_mouse_vk(vk: u32) -> bool {
+    vk == VK_LBUTTON as u32
+        || vk == VK_RBUTTON as u32
+        || vk == VK_MBUTTON as u32
+        || vk == VK_XBUTTON1 as u32
+        || vk == VK_XBUTTON2 as u32
+}
+
+pub fn is_side_mouse_vk(vk: u32) -> bool {
+    vk == VK_XBUTTON1 as u32 || vk == VK_XBUTTON2 as u32
 }
 
 pub fn is_pure_modifier_vk(vk: u32) -> bool {
@@ -346,5 +484,27 @@ mod tests {
         assert!(HotkeyBind::new(MOD_ALT, 0x41).has_safe_modifier());
         assert!(is_pure_modifier_vk(0x11));
         assert!(!is_pure_modifier_vk(0x4D));
+    }
+
+    #[test]
+    fn mouse_button_labels_and_typing_safety() {
+        assert!(is_mouse_vk(VK_LBUTTON as u32));
+        assert!(is_mouse_vk(VK_RBUTTON as u32));
+        assert!(is_mouse_vk(VK_MBUTTON as u32));
+        assert!(is_mouse_vk(VK_XBUTTON1 as u32));
+        assert!(is_mouse_vk(VK_XBUTTON2 as u32));
+        assert!(!is_mouse_vk(0x41));
+        assert!(is_side_mouse_vk(VK_XBUTTON1 as u32));
+        assert!(is_side_mouse_vk(VK_XBUTTON2 as u32));
+        assert!(!is_side_mouse_vk(VK_LBUTTON as u32));
+        assert_eq!(HotkeyBind::new(0, VK_XBUTTON1 as u32).format_label(), "Мышь 4");
+        assert_eq!(HotkeyBind::new(0, VK_XBUTTON2 as u32).format_label(), "Мышь 5");
+        assert_eq!(HotkeyBind::new(0, VK_MBUTTON as u32).format_label(), "СКМ");
+        assert_eq!(HotkeyBind::new(MOD_ALT, VK_LBUTTON as u32).format_label(), "Alt + ЛКМ");
+        assert_eq!(HotkeyBind::new(MOD_CONTROL, VK_RBUTTON as u32).format_label(), "Ctrl + ПКМ");
+        assert!(HotkeyBind::new(0, VK_XBUTTON1 as u32).is_safe_for_typing());
+        assert!(!HotkeyBind::new(0, VK_LBUTTON as u32).is_safe_for_typing());
+        assert!(!HotkeyBind::new(0, VK_RBUTTON as u32).is_safe_for_typing());
+        assert!(HotkeyBind::new(MOD_CONTROL, VK_RBUTTON as u32).is_safe_for_typing());
     }
 }

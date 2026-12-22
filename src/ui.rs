@@ -66,7 +66,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
     WM_RBUTTONUP, WM_SETCURSOR, WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -2652,9 +2652,12 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_memes, edge_layout, edge_h_px, fs_hide_on, fs_hk_on, need_fs_check, visible) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_memes, edge_layout, edge_h_px, fs_hide_on, need_fs_check, visible) = with_state(|s| {
         let now = Instant::now();
-        let want_fs = s.settings.fullscreen_autohide || s.settings.hotkeys.pause_in_fullscreen;
+        let want_fs = s.settings.fullscreen_autohide
+            || s.settings.hotkeys.pause_in_fullscreen
+            || s.settings.hotkeys.global_enabled
+            || s.settings.window_form == WindowForm::EdgeAura;
         let due = want_fs && now.duration_since(s.last_fs_check).as_millis() >= 450;
         if due {
             s.last_fs_check = now;
@@ -2670,14 +2673,13 @@ fn tick_frame(hwnd: HWND) -> f32 {
             s.settings.edge_layout,
             s.settings.edge_height_px,
             s.settings.fullscreen_autohide,
-            s.settings.hotkeys.pause_in_fullscreen,
             due,
             s.visible,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, EdgeLayoutPreset::Center, 24, false, false, false, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, EdgeLayoutPreset::Center, 24, false, false, false));
 
-    if need_fs_check && (fs_hide_on || fs_hk_on) {
+    if need_fs_check {
         let is_fs = unsafe {
             is_other_app_fullscreen_on_same_monitor(hwnd, settings_ui::settings_hwnd())
         };
@@ -2704,11 +2706,17 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
     }
 
-    with_state(|s| {
+    let fallback_actions = with_state(|s| {
         let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
             || settings_ui::is_capturing_hotkey();
         s.hotkey_mgr.sync(hwnd, &s.settings.hotkeys, suspend);
-    });
+        s.hotkey_mgr
+            .poll_fallback(&s.settings.hotkeys, suspend, s.fs_active)
+    })
+    .unwrap_or_default();
+    for action in fallback_actions {
+        run_hotkey_action(hwnd, action);
+    }
 
     let (hovered, hover_btn) = cursor_hover_state(
         hwnd,
@@ -3149,6 +3157,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 let work = mi.rcWork;
                 match state.settings.window_form {
                     WindowForm::EdgeAura => {
+                        let edge_bounds = if state.fs_active { mi.rcMonitor } else { work };
                         let has_memes = state.settings.dancer_mode || state.settings.joker_mode;
                         let base_h = state.settings.edge_height_px as i32;
                         let target_h = if state.hovered {
@@ -3160,10 +3169,10 @@ fn tick_frame(hwnd: HWND) -> f32 {
                         };
                         state.edge_aura_h += (target_h - state.edge_aura_h) * (1.0 - (-12.0 * dt).exp());
                         let aura_h = state.edge_aura_h.round().max(12.0) as i32;
-                        state.win_x = work.left;
-                        state.win_w = (work.right - work.left).max(200);
+                        state.win_x = edge_bounds.left;
+                        state.win_w = (edge_bounds.right - edge_bounds.left).max(200);
                         state.win_h = aura_h;
-                        state.win_y = work.bottom - aura_h;
+                        state.win_y = edge_bounds.bottom - aura_h;
                     }
                     WindowForm::DynamicIsland => {
                         let target_exp = if state.hovered { 1.0 } else { 0.0 };
@@ -3908,6 +3917,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_HOTKEY => {
             if let Some(action) = HotkeyAction::from_id(wparam as i32) {
+                with_state(|s| s.hotkey_mgr.mark_fired(action));
                 run_hotkey_action(hwnd, action);
             }
             0
@@ -3922,60 +3932,6 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_RBUTTONUP => {
             settings_ui::open_settings(hwnd);
-            0
-        }
-        WM_KEYDOWN => {
-            match wparam as u32 {
-                0x31 => { set_mode(VizMode::Bars); settings_ui::sync_settings_ui(); }
-                0x32 => { set_mode(VizMode::Mirror); settings_ui::sync_settings_ui(); }
-                0x33 => { set_mode(VizMode::Radial); settings_ui::sync_settings_ui(); }
-                0x34 => { set_mode(VizMode::Particles); settings_ui::sync_settings_ui(); }
-                0x35 => { set_mode(VizMode::Ferrofluid); settings_ui::sync_settings_ui(); }
-                0x20 | 0x09 => {
-                    let m = with_state(|s| s.settings.mode.next()).unwrap_or(VizMode::Bars);
-                    set_mode(m);
-                    settings_ui::sync_settings_ui();
-                }
-                0x43 => {
-                    let p = with_state(|s| s.settings.palette.next()).unwrap_or(PaletteKind::Mono);
-                    set_palette(p);
-                    settings_ui::sync_settings_ui();
-                }
-                0x46 => {
-                    let next = with_state(|s| !s.settings.mini_mode).unwrap_or(false);
-                    set_mini_mode(next);
-                    settings_ui::sync_settings_ui();
-                }
-                0x47 => {
-                    let next = with_state(|s| !s.settings.dancer_mode).unwrap_or(false);
-                    set_dancer_mode(next);
-                    settings_ui::sync_settings_ui();
-                }
-                0x4A => {
-                    let next = with_state(|s| !s.settings.joker_mode).unwrap_or(false);
-                    set_joker_mode(next);
-                    settings_ui::sync_settings_ui();
-                }
-                0x4D => {
-                    let next = with_state(|s| !s.settings.show_media).unwrap_or(true);
-                    set_show_media(next);
-                    settings_ui::sync_settings_ui();
-                }
-                0x54 => {
-                    let next = with_state(|s| !s.settings.topmost).unwrap_or(true);
-                    set_topmost(next);
-                    settings_ui::sync_settings_ui();
-                }
-                0x57 => {
-                    let next = with_state(|s| s.settings.window_form.next()).unwrap_or(WindowForm::Card);
-                    set_window_form(next);
-                    settings_ui::sync_settings_ui();
-                }
-                0x1B => {
-                    DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
             0
         }
         WM_SHOW_WIDGET => {
@@ -4232,9 +4188,22 @@ pub fn run() {
             let dt = tick_frame(hwnd);
             settings_ui::tick_and_draw(dt);
 
-            let (is_vis, is_fs_hidden) = with_state(|s| (s.visible, s.fs_hidden)).unwrap_or((false, false));
+            let (is_vis, is_fs_hidden, poll_hk_fast) = with_state(|s| {
+                let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
+                    || settings_ui::is_capturing_hotkey();
+                let needs_poll =
+                    s.hotkey_mgr
+                        .needs_polling(&s.settings.hotkeys, suspend, s.fs_active);
+                let fs_fast = s.fs_hidden
+                    && s.settings.hotkeys.global_enabled
+                    && !s.settings.hotkeys.pause_in_fullscreen;
+                (s.visible, s.fs_hidden, needs_poll || fs_fast)
+            })
+            .unwrap_or((false, false, false));
             if is_vis && !is_fs_hidden {
                 let _ = DwmFlush();
+            } else if poll_hk_fast {
+                std::thread::sleep(std::time::Duration::from_millis(40));
             } else if is_vis && is_fs_hidden {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             } else {
