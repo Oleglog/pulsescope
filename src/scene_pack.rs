@@ -170,7 +170,7 @@ pub fn load_theme_packs_from(dir: &Path) -> Vec<ScenePack> {
 pub fn select_adaptive_mode(
     energy_class: u8,
     mood: MusicMood,
-    current: VizMode,
+    _current: VizMode,
     energy: f32,
     pool: AdaptivePool,
     variation: u8,

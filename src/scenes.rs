@@ -898,7 +898,7 @@ pub fn draw_anticipation_timeline(
         }
     } else if play_x > l as f32 {
         let px_end = (play_x as i32).min(r);
-        let thick = if exp > 0.2 { 2 } else { 1 };
+        let thick: i32 = if exp > 0.2 { 2 } else { 1 };
         for x in l..=px_end {
             for dy in -thick..=thick {
                 let fall = 1.0 - (dy.abs() as f32 / (thick as f32 + 1.0));
@@ -1134,7 +1134,7 @@ pub fn draw_skin_overlay(
                         }
                     }
                 }
-                for i in 0..=20 {
+                for i in 0u32..=20 {
                     let frac = i as f32 / 20.0;
                     let ang = -PI * 0.82 + frac * (PI * 0.64);
                     let major = i.is_multiple_of(5);
