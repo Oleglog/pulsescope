@@ -9,6 +9,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Storage::Streams::{DataReader, IInputStream};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
@@ -20,11 +21,30 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible,
 };
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaCommand {
     Prev,
     PlayPause,
     Next,
+    SetRepeat(RepeatMode),
     Seek(u64),
 }
 
@@ -34,6 +54,7 @@ pub struct MediaInfo {
     pub title: String,
     pub artist: String,
     pub is_playing: bool,
+    pub repeat_mode: RepeatMode,
     pub is_visible: bool,
     pub z_rank: usize,
     pub position_ms: u64,
@@ -140,6 +161,7 @@ impl Default for MediaInfo {
             title: String::new(),
             artist: String::new(),
             is_playing: false,
+            repeat_mode: RepeatMode::Off,
             is_visible: false,
             z_rank: usize::MAX,
             position_ms: 0,
@@ -711,11 +733,26 @@ fn read_session(
         None => (false, usize::MAX),
     };
 
-    let is_playing = session
+    let (is_playing, repeat_mode) = session
         .GetPlaybackInfo()
-        .and_then(|pi| pi.PlaybackStatus())
-        .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-        .unwrap_or(false);
+        .ok()
+        .map(|pi| {
+            let playing = pi
+                .PlaybackStatus()
+                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                .unwrap_or(false);
+            let rep = pi
+                .AutoRepeatMode()
+                .and_then(|r| r.Value())
+                .map(|m| match m {
+                    MediaPlaybackAutoRepeatMode::List => RepeatMode::All,
+                    MediaPlaybackAutoRepeatMode::Track => RepeatMode::One,
+                    _ => RepeatMode::Off,
+                })
+                .unwrap_or(RepeatMode::Off);
+            (playing, rep)
+        })
+        .unwrap_or((false, RepeatMode::Off));
 
     let media_props = session
         .TryGetMediaPropertiesAsync()
@@ -794,6 +831,7 @@ fn read_session(
         title,
         artist,
         is_playing,
+        repeat_mode,
         is_visible,
         z_rank,
         position_ms,
@@ -834,6 +872,16 @@ fn execute_media_command(cmd: MediaCommand, target_app: Option<&str>) {
         MediaCommand::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.get()),
         MediaCommand::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
+        MediaCommand::SetRepeat(mode) => {
+            let target = match mode {
+                RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
+                RepeatMode::All => MediaPlaybackAutoRepeatMode::List,
+                RepeatMode::One => MediaPlaybackAutoRepeatMode::Track,
+            };
+            session
+                .TryChangeAutoRepeatModeAsync(target)
+                .and_then(|o| o.get())
+        }
         MediaCommand::Seek(pos_ms) => {
             let ticks = pos_ms.saturating_mul(10_000).min(i64::MAX as u64) as i64;
             session
@@ -931,6 +979,13 @@ fn poll_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_mode_cycles_cleanly() {
+        assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.next(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+    }
 
     #[test]
     fn friendly_app_names_map_known_players() {
