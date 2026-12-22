@@ -859,7 +859,7 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
                     continue;
                 }
                 for (px, &(inten_q8, cr, cg, cb)) in dst_row.iter_mut().zip(cols.iter()) {
-                    let cov_raw = (((v_pow_q8 * inten_q8) >> 8) + core_q8) * gain_q8 >> 8;
+                    let cov_raw = ((((v_pow_q8 * inten_q8) >> 8) + core_q8) * gain_q8) >> 8;
                     let a = cov_raw.min(255);
                     let pr = (((cr * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
                     let pg = (((cg * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
