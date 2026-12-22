@@ -52,6 +52,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -65,14 +69,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
     UpdateLayeredWindowIndirect, WaitMessage, GWL_EXSTYLE, HICON, HMENU, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA,
+    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
+    RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA,
     UPDATELAYEREDWINDOWINFO, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WHEEL_DELTA, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
+    WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
@@ -230,6 +234,7 @@ struct AppState {
     mir_scratch: Vec<f32>,
     last_click_through: Option<bool>,
     last_no_activate: Option<bool>,
+    raw_wheel_registered: bool,
     last_present: Instant,
     force_redraw: bool,
     idle_settled: bool,
@@ -451,6 +456,7 @@ impl AppState {
             mir_scratch: Vec::with_capacity(4096),
             last_click_through: None,
             last_no_activate: None,
+            raw_wheel_registered: false,
             last_present: past_now,
             force_redraw: true,
             idle_settled: false,
@@ -1480,7 +1486,9 @@ unsafe extern "system" fn vol_popup_wnd_proc(
             let delta = (z_delta as f32 / WHEEL_DELTA as f32) * 0.04;
             if delta.abs() > 1e-4 {
                 with_state(|s| {
-                    s.adjust_volume(delta);
+                    if !s.raw_wheel_registered {
+                        s.adjust_volume(delta);
+                    }
                     s.vol_popup_grace = 0.25;
                 });
             }
@@ -3072,12 +3080,16 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                 if s.fs_active != is_fs {
                     s.fs_active = is_fs;
                     s.cached_monitor = None;
+                    if !is_fs {
+                        unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
+                    }
                 }
                 if !fs_hide_on || !visible {
                     return None;
                 }
                 if is_fs && !s.fs_hidden {
                     s.fs_hidden = true;
+                    unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
                     sync_mir_state(s);
                     Some(false)
                 } else if !is_fs && s.fs_hidden {
@@ -3143,6 +3155,7 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
         state.last_tick = now;
 
         if !state.visible || state.fs_hidden {
+            unsafe { sync_raw_wheel(hwnd, false, &mut state.raw_wheel_registered) };
             return (dt, false);
         }
 
@@ -3286,14 +3299,24 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                 }
             }
         }
-        // Per-control click-through on EdgeAura (disabled while hovered in fullscreen so wheel works anywhere on the ribbon)
-        let want_ct = is_edge_now
-            && state.drag == DragAction::None
-            && !(state.fs_active && hovered)
-            && hover_btn == HoverButton::None
-            && !on_edge_seek;
+        // Per-control click-through on EdgeAura (including fullscreen so clicks pass through empty ribbon areas).
+        // In fullscreen, passive Raw Input (RIDEV_INPUTSINK) reads wheel ticks ONLY while hovering the ribbon.
+        let want_ct = edge_aura_wants_click_through(
+            is_edge_now,
+            state.drag != DragAction::None,
+            hover_btn,
+            on_edge_seek,
+        );
         apply_ex_style(hwnd, WS_EX_TRANSPARENT, want_ct, &mut state.last_click_through);
         apply_ex_style(hwnd, WS_EX_NOACTIVATE, is_edge_now, &mut state.last_no_activate);
+        let want_raw_wheel = edge_aura_wants_raw_wheel(
+            is_edge_now,
+            state.fs_active,
+            state.hovered,
+            state.visible,
+            state.fs_hidden,
+        );
+        unsafe { sync_raw_wheel(hwnd, want_raw_wheel, &mut state.raw_wheel_registered) };
 
         state.timeline_hover += (tl_hov_target - state.timeline_hover) * (1.0 - (-11.0 * dt).exp());
         if tl_hx.is_some() {
@@ -3976,6 +3999,48 @@ fn run_hotkey_action(hwnd: HWND, action: HotkeyAction) {
     }
 }
 
+fn edge_aura_wants_click_through(
+    is_edge: bool,
+    dragging: bool,
+    hover_btn: HoverButton,
+    on_edge_seek: bool,
+) -> bool {
+    is_edge && !dragging && hover_btn == HoverButton::None && !on_edge_seek
+}
+
+fn edge_aura_wants_raw_wheel(
+    is_edge: bool,
+    fs_active: bool,
+    hovered: bool,
+    visible: bool,
+    fs_hidden: bool,
+) -> bool {
+    is_edge && fs_active && hovered && visible && !fs_hidden
+}
+
+/// Registers/unregisters passive Raw Input mouse listening (read-only, no hook) strictly while
+/// hovering EdgeAura in fullscreen so wheel volume works over click-through empty ribbon areas
+/// with zero background event overhead during gameplay.
+unsafe fn sync_raw_wheel(hwnd: HWND, enable: bool, registered: &mut bool) {
+    if enable == *registered {
+        return;
+    }
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: HID_USAGE_GENERIC_MOUSE,
+        dwFlags: if enable { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if enable { hwnd } else { ptr::null_mut() },
+    };
+    let ok = RegisterRawInputDevices(
+        &rid,
+        1,
+        std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+    ) != 0;
+    *registered = enable && ok;
+}
+
 fn apply_ex_style(hwnd: HWND, flag: u32, enable: bool, cache: &mut Option<bool>) {
     if *cache == Some(enable) {
         return;
@@ -4525,10 +4590,70 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_INPUT => {
+            let mut raw: RAWINPUT = std::mem::zeroed();
+            let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+            let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+            let got = GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                (&mut raw as *mut RAWINPUT).cast::<c_void>(),
+                &mut size,
+                header_size,
+            );
+            if got != u32::MAX && got >= header_size && raw.header.dwType == RIM_TYPEMOUSE {
+                let mouse = raw.data.mouse;
+                let flags = mouse.Anonymous.Anonymous.usButtonFlags;
+                if (flags & RI_MOUSE_WHEEL as u16) != 0 {
+                    let wheel_delta = mouse.Anonymous.Anonymous.usButtonData as i16;
+                    let delta = (wheel_delta as f32 / WHEEL_DELTA as f32) * 0.04;
+                    if delta.abs() > 1e-4 {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        if GetCursorPos(&mut pt) != 0 {
+                            let dpi = DPI_CELL.with(Cell::get);
+                            with_state(|s| {
+                                if !edge_aura_wants_raw_wheel(
+                                    s.settings.window_form == WindowForm::EdgeAura,
+                                    s.fs_active,
+                                    s.hovered,
+                                    s.visible,
+                                    s.fs_hidden,
+                                ) {
+                                    return;
+                                }
+                                let in_ribbon_box = pt.x >= s.win_x
+                                    && pt.x < s.win_x + s.win_w
+                                    && pt.y >= s.win_y
+                                    && pt.y < s.win_y + s.win_h
+                                    && (s.hover_anim > 0.18
+                                        || pt.y
+                                            >= s.win_y + s.win_h
+                                                - scale(s.settings.edge_height_px as i32 + 4, dpi));
+                                let (px, py, pw, ph) = s.vol_popup_pos;
+                                let in_popup = s.vol_popup_visible
+                                    && rect_hit((px, py, px + pw, py + ph), pt.x, pt.y);
+                                if in_ribbon_box || in_popup {
+                                    s.adjust_volume(delta);
+                                    s.volume_hud_timer = 1.5;
+                                    if in_popup {
+                                        s.vol_popup_grace = 0.25;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEWHEEL => {
             let allow_wheel = with_state(|s| {
                 if s.settings.window_form == WindowForm::EdgeAura {
-                    s.fs_active || s.hover_btn == HoverButton::VolumeMute
+                    if s.fs_active {
+                        !s.raw_wheel_registered
+                    } else {
+                        s.hover_btn == HoverButton::VolumeMute
+                    }
                 } else {
                     true
                 }
@@ -4605,7 +4730,10 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
-            with_state(|s| s.hotkey_mgr.unregister_all(hwnd));
+            with_state(|s| {
+                unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
+                s.hotkey_mgr.unregister_all(hwnd);
+            });
             settings_ui::destroy_settings();
             let pop = VOL_POPUP_HWND.with(|c| {
                 let h = c.get();
@@ -4946,5 +5074,23 @@ mod tests {
         let offscreen = sanitize_card_geom(Some((2500, 1500, 500, 200)), work, 1920, 96, (660, 250));
         assert!(offscreen.0 + offscreen.2 <= work.right);
         assert!(offscreen.1 + offscreen.3 <= work.bottom);
+    }
+
+    #[test]
+    fn edge_aura_click_through_stays_enabled_over_empty_ribbon() {
+        assert!(edge_aura_wants_click_through(true, false, HoverButton::None, false));
+        assert!(!edge_aura_wants_click_through(true, false, HoverButton::MediaPlay, false));
+        assert!(!edge_aura_wants_click_through(true, false, HoverButton::VolumeMute, false));
+        assert!(!edge_aura_wants_click_through(true, false, HoverButton::EdgeGear, false));
+        assert!(!edge_aura_wants_click_through(true, false, HoverButton::None, true));
+        assert!(!edge_aura_wants_click_through(true, true, HoverButton::None, false));
+        assert!(!edge_aura_wants_click_through(false, false, HoverButton::None, false));
+
+        assert!(edge_aura_wants_raw_wheel(true, true, true, true, false));
+        assert!(!edge_aura_wants_raw_wheel(true, false, true, true, false));
+        assert!(!edge_aura_wants_raw_wheel(true, true, false, true, false));
+        assert!(!edge_aura_wants_raw_wheel(true, true, true, false, false));
+        assert!(!edge_aura_wants_raw_wheel(true, true, true, true, true));
+        assert!(!edge_aura_wants_raw_wheel(false, true, true, true, false));
     }
 }
