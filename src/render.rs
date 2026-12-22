@@ -230,12 +230,14 @@ pub fn media_prev_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32
     (left, pt, left + size, pb)
 }
 
+pub type BtnRect = (i32, i32, i32, i32);
+
 /// Returns `(prev, play_pause, stop, next)` hit rects anchored right inside expanded EdgeAura.
 pub fn edge_aura_media_rects(
     w: i32,
     h: i32,
     dpi: i32,
-) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+) -> (BtnRect, BtnRect, BtnRect, BtnRect) {
     let scale_f = (dpi.max(72) as f32) / 96.0;
     let size = (28.0 * scale_f).round() as i32;
     let gap = (6.0 * scale_f).round() as i32;

@@ -519,9 +519,7 @@ pub fn extract_cover_palette(rgba: &[u8], w: u32, h: u32) -> Option<CustomColors
     }
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let Some(&(top_w, h_b, s_b, v_b)) = ranked.first() else {
-        return None;
-    };
+    let &(top_w, h_b, s_b, v_b) = ranked.first()?;
 
     let hue_dist = |a: f32, b: f32| -> f32 {
         let d = (a - b).abs().rem_euclid(360.0);

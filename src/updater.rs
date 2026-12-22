@@ -3,7 +3,6 @@ use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,7 +42,6 @@ pub enum UpdateStatus {
 pub struct UpdateSnapshot {
     pub current: &'static str,
     pub status: UpdateStatus,
-    pub rev: u64,
 }
 
 #[derive(Deserialize)]
@@ -107,7 +105,6 @@ pub fn snapshot() -> UpdateSnapshot {
     UpdateSnapshot {
         current: env!("CARGO_PKG_VERSION"),
         status,
-        rev: state_rev(),
     }
 }
 
@@ -337,7 +334,7 @@ pub fn download_and_install() {
                 );
                 return;
             };
-            let staged_path = PathBuf::from(std::env::temp_dir())
+            let staged_path = std::env::temp_dir()
                 .join(format!("pulsescope_update_{}.exe", std::process::id()));
 
             let agent = ureq::AgentBuilder::new()
@@ -400,8 +397,8 @@ pub fn download_and_install() {
                             return;
                         }
                         downloaded = downloaded.saturating_add(n as u64);
-                        if total_size > 0 {
-                            let pct = ((downloaded.saturating_mul(100)) / total_size).min(99) as u8;
+                        if let Some(raw_pct) = downloaded.saturating_mul(100).checked_div(total_size) {
+                            let pct = raw_pct.min(99) as u8;
                             if pct >= last_pct.saturating_add(2) || pct == 99 {
                                 last_pct = pct;
                                 set_status(
