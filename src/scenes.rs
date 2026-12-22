@@ -1,7 +1,7 @@
 use crate::dsp::NUM_BANDS;
 use crate::render::{add_px, blend_px, pack_px, sd_round_rect, FxState, VizAiFx};
 use crate::scene_pack::SceneReactivity;
-use crate::theme::{lerp_rgb, shade_color, CustomColors, DesignSkin, Palette, PaletteKind};
+use crate::theme::{lerp_rgb, shade_color, CustomColors, Palette, PaletteKind};
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 pub struct SceneDrawCtx<'a> {
@@ -825,142 +825,20 @@ pub fn draw_progress_bar(
     }
 }
 
-/// Speech Capsule visualization when voice/podcast/call is detected instead of music.
-pub fn draw_speech_capsule(
+/// Clean subtle top edge highlight for the widget frame.
+pub fn draw_default_frame_highlight(
     buf: &mut [u32],
     w: usize,
     h: usize,
-    ctx: &SceneDrawCtx<'_>,
-    morph: f32,
-) {
-    let m = morph.clamp(0.0, 1.0);
-    if m <= 0.01 {
-        return;
-    }
-    let wf = w as f32;
-    let hf = h as f32;
-    let cy = (hf - ctx.timeline_reserve) * 0.49;
-    let pad_x = wf * 0.14;
-    let span_w = (wf - pad_x * 2.0).max(20.0);
-    let voice_level = (ctx.ai.silero_prob * 0.7 + ctx.bass * 0.5 + 0.12).clamp(0.1, 1.0);
-
-    let bg = pack_px(ctx.pal.bg.0, ctx.pal.bg.1, ctx.pal.bg.2);
-    let veil_a = m * 0.72;
-    for y in 0..h {
-        let row = y * w;
-        for px in &mut buf[row..row + w] {
-            let dr = (*px >> 16) & 0xFF;
-            let dg = (*px >> 8) & 0xFF;
-            let db = *px & 0xFF;
-            let br = (bg >> 16) & 0xFF;
-            let bgc = (bg >> 8) & 0xFF;
-            let bb = bg & 0xFF;
-            let nr = (dr as f32 * (1.0 - veil_a) + br as f32 * veil_a) as u32;
-            let ng = (dg as f32 * (1.0 - veil_a) + bgc as f32 * veil_a) as u32;
-            let nb = (db as f32 * (1.0 - veil_a) + bb as f32 * veil_a) as u32;
-            *px = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
-        }
-    }
-
-    let bars = 28usize;
-    let slot = span_w / bars as f32;
-    let max_h = ((hf - ctx.timeline_reserve) * 0.22).max(12.0 * ctx.scale_f);
-    for i in 0..bars {
-        let u = i as f32 / (bars - 1) as f32;
-        let env = (u * PI).sin().powf(0.85);
-        let wave = ((u * 14.0 + ctx.phase * 4.2).sin().abs() * 0.65
-            + (u * 23.0 - ctx.phase * 6.5).cos().abs() * 0.35)
-            * voice_level;
-        let half = (3.0 * ctx.scale_f + wave * max_h * env).round() as i32;
-        let bx = (pad_x + (i as f32 + 0.5) * slot).round() as i32;
-        let col = lerp_rgb(ctx.pal.muted, ctx.pal.accent, env * voice_level);
-        for dy in -half..=half {
-            blend_px(buf, w, h, bx, cy as i32 + dy, col, m * 0.90);
-            blend_px(buf, w, h, bx + 1, cy as i32 + dy, col, m * 0.62);
-        }
-    }
-}
-
-/// Screen style overlays (`Default` clean dark frame and `RetroCrt`).
-pub fn draw_skin_overlay(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    skin: DesignSkin,
     ctx: &SceneDrawCtx<'_>,
 ) {
     let wi = w as i32;
-    let hi = h as i32;
-    match skin {
-        DesignSkin::Default => {
-            // Subtle clean top edge highlight
-            let pad = (16.0 * ctx.scale_f).round() as i32;
-            for x in pad..(wi - pad) {
-                let u = ((x - pad) as f32 / (wi - pad * 2).max(1) as f32) * PI;
-                let a = u.sin() * 0.14;
-                add_px(buf, w, h, x, 1, (255, 255, 255), a);
-                add_px(buf, w, h, x, 2, ctx.pal.accent, a * 0.35);
-            }
-        }
-        DesignSkin::RetroCrt => {
-            // Phosphor scanlines + subtle RGB aperture grille + gentle rolling refresh bar
-            let step = (2.0 * ctx.scale_f).round().max(2.0) as usize;
-            let sweep_y = ((ctx.phase * 0.14).rem_euclid(1.0) * h as f32) as i32;
-            let sweep_span = (18.0 * ctx.scale_f).max(10.0);
-            for y in 0..h {
-                let row = y * w;
-                let scan_mul = if y.is_multiple_of(step) { 0.74f32 } else { 1.04f32 };
-                let bar_d = (y as i32 - sweep_y).abs() as f32;
-                let bar_boost = if bar_d < sweep_span {
-                    1.0 + (1.0 - bar_d / sweep_span) * 0.14
-                } else {
-                    1.0
-                };
-                for x in 0..w {
-                    let px = buf[row + x];
-                    let mut r = ((px >> 16) & 0xFF) as f32 * scan_mul * bar_boost;
-                    let mut g = ((px >> 8) & 0xFF) as f32 * scan_mul * bar_boost;
-                    let mut b = (px & 0xFF) as f32 * scan_mul * bar_boost;
-                    // Subtle aperture grille tint
-                    match x % 3 {
-                        0 => r *= 1.06,
-                        1 => g *= 1.08,
-                        _ => b *= 1.05,
-                    }
-                    buf[row + x] = 0xFF00_0000
-                        | ((r.min(255.0) as u32) << 16)
-                        | ((g.min(255.0) as u32) << 8)
-                        | (b.min(255.0) as u32);
-                }
-            }
-            // Pronounced curved CRT glass vignette + green phosphor rim echo
-            let cx = w as f32 * 0.5;
-            let cy = h as f32 * 0.5;
-            let inv_w = 1.0 / cx.max(1.0);
-            let inv_h = 1.0 / cy.max(1.0);
-            for yy in 0..h {
-                let dy = (yy as f32 - cy) * inv_h;
-                let row = yy * w;
-                for xx in 0..w {
-                    let dx = (xx as f32 - cx) * inv_w;
-                    let r2 = dx * dx + dy * dy;
-                    let v = ((r2 - 0.42) * 0.58).clamp(0.0, 0.58);
-                    if v > 0.01 {
-                        let px = buf[row + xx];
-                        let k = 1.0 - v;
-                        let r = (((px >> 16) & 0xFF) as f32 * k) as u32;
-                        let g = (((px >> 8) & 0xFF) as f32 * (k + 0.04 * v)) as u32;
-                        let b = ((px & 0xFF) as f32 * k) as u32;
-                        buf[row + xx] = 0xFF00_0000 | (r << 16) | (g.min(255) << 8) | b;
-                    }
-                }
-            }
-            let ph_col = (110, 255, 168);
-            for x in 12..(wi - 12) {
-                add_px(buf, w, h, x, 2, ph_col, 0.16);
-                add_px(buf, w, h, x, hi - 3, ph_col, 0.14);
-            }
-        }
+    let pad = (16.0 * ctx.scale_f).round() as i32;
+    for x in pad..(wi - pad) {
+        let u = ((x - pad) as f32 / (wi - pad * 2).max(1) as f32) * PI;
+        let a = u.sin() * 0.14;
+        add_px(buf, w, h, x, 1, (255, 255, 255), a);
+        add_px(buf, w, h, x, 2, ctx.pal.accent, a * 0.35);
     }
 }
 
@@ -1091,12 +969,10 @@ mod tests {
         draw_chladni(&mut buf, w, h, &ctx);
         draw_atmosphere(&mut buf, w, h, &ctx);
         draw_instrumental_bloom(&mut buf, (w, h), (260.0, 90.0), 1.0, 1.0, ctx.pal, 0.8);
-        draw_skin_overlay(&mut buf, w, h, DesignSkin::Default, &ctx);
-        draw_skin_overlay(&mut buf, w, h, DesignSkin::RetroCrt, &ctx);
+        draw_default_frame_highlight(&mut buf, w, h, &ctx);
 
         draw_progress_bar(&mut buf, w, h, 96, 45_000, 180_000, ctx.pal, 0.0, None);
         draw_progress_bar(&mut buf, w, h, 96, 45_000, 180_000, ctx.pal, 1.0, Some(260));
-        draw_speech_capsule(&mut buf, w, h, &ctx, 0.5);
 
         let seek = timeline_seek_ms(260, h as i32 - 10, w as i32, h as i32, 96, 180_000);
         assert!(seek.is_some_and(|ms| (80_000..=100_000).contains(&ms)));

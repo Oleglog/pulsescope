@@ -64,10 +64,8 @@ pub struct MusicTelemetry {
     pub motion_scale: f32,
     pub side_ratio: f32,
     pub is_speech_gated: bool,
-    pub silero_speech_prob: f32,
     pub in_instrumental: bool,
     pub instrumental_eta_sec: Option<f32>,
-    pub energy_class_hint: u8,
 }
 
 impl Default for MusicTelemetry {
@@ -106,10 +104,8 @@ impl Default for MusicTelemetry {
             motion_scale: 1.0,
             side_ratio: 0.0,
             is_speech_gated: false,
-            silero_speech_prob: 0.0,
             in_instrumental: false,
             instrumental_eta_sec: None,
-            energy_class_hint: 1,
         }
     }
 }
@@ -1001,14 +997,6 @@ impl MusicAi {
 
         let bar_slot = (self.bar_beat + 4 - self.downbeat_slot) % 4;
         let bar_phase = (bar_slot as f32 + self.pred_beat_phase) * 0.25;
-        let silero_prob = self.guidance.silero_speech_prob.unwrap_or(0.0).clamp(0.0, 1.0);
-        let energy_class_hint = if self.energy < 0.34 {
-            0
-        } else if self.energy > 0.68 || self.mood == MusicMood::Drop {
-            2
-        } else {
-            1
-        };
 
         let out = if speech_gated {
             MusicTelemetry {
@@ -1030,10 +1018,8 @@ impl MusicAi {
                 motion_scale: 1.0,
                 side_ratio: self.side_ratio,
                 is_speech_gated: true,
-                silero_speech_prob: silero_prob,
                 in_instrumental: self.guidance.in_instrumental,
                 instrumental_eta_sec: self.guidance.instrumental_eta_sec,
-                energy_class_hint,
                 ..Default::default()
             }
         } else {
@@ -1071,10 +1057,8 @@ impl MusicAi {
                 motion_scale: 1.0,
                 side_ratio: self.side_ratio,
                 is_speech_gated: false,
-                silero_speech_prob: silero_prob,
                 in_instrumental: self.guidance.in_instrumental,
                 instrumental_eta_sec: self.guidance.instrumental_eta_sec,
-                energy_class_hint,
             }
         };
         self.clear_pending();

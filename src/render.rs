@@ -1,11 +1,11 @@
 use crate::dsp::NUM_BANDS;
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
-    draw_atmosphere, draw_chladni, draw_edge_aura, draw_ferrofluid, draw_horizon,
-    draw_island_pill_bars, draw_progress_bar, draw_skin_overlay, draw_speech_capsule, SceneDrawCtx,
+    draw_atmosphere, draw_chladni, draw_default_frame_highlight, draw_edge_aura, draw_ferrofluid,
+    draw_horizon, draw_island_pill_bars, draw_progress_bar, SceneDrawCtx,
 };
 use crate::theme::{
-    lerp_rgb, shade_color, CustomColors, DesignSkin, Palette, PaletteKind, VizMode, WindowForm,
+    lerp_rgb, shade_color, CustomColors, Palette, PaletteKind, VizMode, WindowForm,
 };
 use std::collections::VecDeque;
 use std::f32::consts::PI;
@@ -56,7 +56,6 @@ pub struct VizAiFx {
     pub snare_ripple: f32,
     pub hihat_roll: f32,
     pub melody_pitch: f32,
-    pub silero_prob: f32,
     pub track_pos_ms: u64,
     pub track_dur_ms: u64,
 }
@@ -218,7 +217,6 @@ pub struct FrameView<'a> {
     pub stereo: &'a [(f32, f32)],
     pub bass: f32,
     pub mode: VizMode,
-    pub skin: DesignSkin,
     pub window_form: WindowForm,
     pub palette: PaletteKind,
     pub custom_colors: CustomColors,
@@ -234,7 +232,6 @@ pub struct FrameView<'a> {
     pub timeline_hover: f32,
     pub timeline_hover_x: Option<i32>,
     pub reactivity: SceneReactivity,
-    pub speech_morph: f32,
     pub island_expand: f32,
     pub ai_fx: VizAiFx,
     pub fx: &'a FxState,
@@ -1442,15 +1439,7 @@ pub fn render_frame_pixels_with_crossfade(
         return;
     }
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
-    let mut pal = view.palette.colors_with_custom(view.custom_colors);
-    match view.skin {
-        DesignSkin::Default => {}
-        DesignSkin::RetroCrt => {
-            pal.bg = (6, 13, 9);
-            pal.accent = lerp_rgb(pal.accent, (108, 255, 158), 0.58);
-            pal.glow = lerp_rgb(pal.glow, (64, 255, 138), 0.45);
-        }
-    }
+    let pal = view.palette.colors_with_custom(view.custom_colors);
     let is_edge = view.window_form == WindowForm::EdgeAura;
     let island_collapsed =
         view.window_form == WindowForm::DynamicIsland && view.island_expand < 0.35;
@@ -1489,7 +1478,7 @@ pub fn render_frame_pixels_with_crossfade(
 
     if island_collapsed {
         draw_island_pill_bars(buf, w, h, &scene_ctx);
-        draw_skin_overlay(buf, w, h, view.skin, &scene_ctx);
+        draw_default_frame_highlight(buf, w, h, &scene_ctx);
         draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
         return;
     }
@@ -1528,10 +1517,6 @@ pub fn render_frame_pixels_with_crossfade(
         draw_atmosphere(buf, w, h, &scene_ctx);
     }
 
-    if view.speech_morph > 0.01 {
-        draw_speech_capsule(buf, w, h, &scene_ctx, view.speech_morph);
-    }
-
     if let Some(joker) = view.joker {
         joker.draw(buf, w, h, scale_f, pal);
     }
@@ -1554,7 +1539,7 @@ pub fn render_frame_pixels_with_crossfade(
         );
     }
 
-    draw_skin_overlay(buf, w, h, view.skin, &scene_ctx);
+    draw_default_frame_highlight(buf, w, h, &scene_ctx);
     draw_hover_controls(buf, w, h, view, scale_f);
     draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
 }
@@ -1590,12 +1575,9 @@ mod tests {
             PaletteKind::Mono,
             PaletteKind::Titanium,
             PaletteKind::Aurora,
-            PaletteKind::Cyberpunk,
             PaletteKind::Solar,
             PaletteKind::Ocean,
-            PaletteKind::Prism,
             PaletteKind::Cover,
-            PaletteKind::Custom,
         ];
         let custom = CustomColors::default();
 
@@ -1607,7 +1589,6 @@ mod tests {
                     stereo: &[],
                     bass: 0.5,
                     mode,
-                    skin: DesignSkin::Default,
                     window_form: WindowForm::Card,
                     palette: pal,
                     custom_colors: custom,
@@ -1623,7 +1604,6 @@ mod tests {
                     timeline_hover: 0.0,
                     timeline_hover_x: None,
                     reactivity: SceneReactivity::default(),
-                    speech_morph: 0.0,
                     island_expand: 1.0,
                     ai_fx: VizAiFx::default(),
                     fx: &fx,
@@ -1669,7 +1649,6 @@ mod tests {
                 stereo: &[],
                 bass: 0.7,
                 mode,
-                skin: DesignSkin::RetroCrt,
                 window_form: WindowForm::Card,
                 palette: PaletteKind::Aurora,
                 custom_colors: CustomColors::default(),
@@ -1685,7 +1664,6 @@ mod tests {
                 timeline_hover: 0.7,
                 timeline_hover_x: Some(800),
                 reactivity: SceneReactivity::default(),
-                speech_morph: 0.0,
                 island_expand: 1.0,
                 ai_fx: VizAiFx {
                     track_pos_ms: 45_000,
@@ -1734,7 +1712,6 @@ mod tests {
             stereo: &[],
             bass: 0.6,
             mode: VizMode::Bars,
-            skin: DesignSkin::Default,
             window_form: WindowForm::Card,
             palette: PaletteKind::Solar,
             custom_colors: CustomColors::default(),
@@ -1750,7 +1727,6 @@ mod tests {
             timeline_hover: 0.0,
             timeline_hover_x: None,
             reactivity: SceneReactivity::default(),
-            speech_morph: 0.0,
             island_expand: 1.0,
             ai_fx: VizAiFx::default(),
             fx: &fx,
