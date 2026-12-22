@@ -955,7 +955,7 @@ unsafe fn present_settings() {
                     let on = settings.palette == p;
                     let hov = cur.hover == HoverTarget::Palette(i);
                     let card = lay.pals[i];
-                    let fill = if on { PILL_HOVER } else if hov { PILL_HOVER } else { PILL_BG };
+                    let fill = if on || hov { PILL_HOVER } else { PILL_BG };
                     let bcol = if on { ACCENT } else if hov { BORDER_STRONG } else { BORDER };
                     fill_round(buf, uw, uh, card, fill, bcol, sc(10));
                     if on {

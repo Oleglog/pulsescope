@@ -941,7 +941,6 @@ mod tests {
                 melody_pitch: 0.6,
                 track_pos_ms: 45_000,
                 track_dur_ms: 180_000,
-                ..Default::default()
             },
             reactivity: SceneReactivity::default(),
             fx,

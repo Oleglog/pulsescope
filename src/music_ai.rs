@@ -63,7 +63,6 @@ pub struct MusicTelemetry {
     pub chord_change: f32,
     pub motion_scale: f32,
     pub side_ratio: f32,
-    pub is_speech_gated: bool,
     pub in_instrumental: bool,
     pub instrumental_eta_sec: Option<f32>,
 }
@@ -103,7 +102,6 @@ impl Default for MusicTelemetry {
             chord_change: 0.0,
             motion_scale: 1.0,
             side_ratio: 0.0,
-            is_speech_gated: false,
             in_instrumental: false,
             instrumental_eta_sec: None,
         }
@@ -1017,7 +1015,6 @@ impl MusicAi {
                 chord_change: (self.chord_change * 0.2).clamp(0.0, 1.0),
                 motion_scale: 1.0,
                 side_ratio: self.side_ratio,
-                is_speech_gated: true,
                 in_instrumental: self.guidance.in_instrumental,
                 instrumental_eta_sec: self.guidance.instrumental_eta_sec,
                 ..Default::default()
@@ -1056,7 +1053,6 @@ impl MusicAi {
                 chord_change: self.chord_change.clamp(0.0, 1.0),
                 motion_scale: 1.0,
                 side_ratio: self.side_ratio,
-                is_speech_gated: false,
                 in_instrumental: self.guidance.in_instrumental,
                 instrumental_eta_sec: self.guidance.instrumental_eta_sec,
             }
