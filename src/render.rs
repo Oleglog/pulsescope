@@ -1415,6 +1415,7 @@ fn render_mode_layer(
     }
 }
 
+#[cfg(test)]
 pub fn render_frame_pixels(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
     render_frame_pixels_with_crossfade(buf, w, h, view, None);
 }

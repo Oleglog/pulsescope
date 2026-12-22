@@ -75,6 +75,7 @@ fn draw_line_aa(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_circle_outline_aa(
     buf: &mut [u32],
     dims: (usize, usize),
