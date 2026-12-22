@@ -1,7 +1,8 @@
+use crate::hotkeys::{is_pure_modifier_vk, HotkeyAction, HotkeyBind, RegStatus};
 use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
 use crate::theme::{
-    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, PaletteKind, SttProvider, VizMode,
-    WindowForm,
+    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, PaletteKind, SourceFilter, SttProvider,
+    VizMode, WindowForm,
 };
 use crate::ui;
 use crate::updater::{self, UpdateStatus};
@@ -21,18 +22,21 @@ use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData,
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW,
     RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow, IDC_ARROW,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, ULW_ALPHA, WM_CAPTURECHANGED,
     WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
-const BASE_W: i32 = 496;
-const BASE_H: i32 = 656;
+const BASE_W: i32 = 528;
+const BASE_H: i32 = 684;
 
 const BG_TOP: (u8, u8, u8) = (9, 9, 11);
 const BG_BOT: (u8, u8, u8) = (9, 9, 11);
@@ -69,7 +73,10 @@ enum HoverTarget {
     ClearKeyBtn,
     Form(usize),
     ResetIslandBtn,
+    SourcePreset(usize),
     SourceBox,
+    HotkeyRow(usize),
+    HotkeyResetBtn,
     UpdateCheckBtn,
     UpdateInstallBtn,
     UpdateOpenPageBtn,
@@ -170,11 +177,26 @@ fn hit_hover(
             if vis.form == WindowForm::DynamicIsland && lay.reset_island_btn.contains(x, y) {
                 return HoverTarget::ResetIslandBtn;
             }
+            for (i, r) in lay.source_presets.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::SourcePreset(i);
+                }
+            }
             if lay.source_box.contains(x, y) {
                 return HoverTarget::SourceBox;
             }
             if lay.exit_btn.contains(x, y) {
                 return HoverTarget::ExitBtn;
+            }
+        }
+        5 => {
+            for (i, r) in lay.hk_rows.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::HotkeyRow(i);
+                }
+            }
+            if lay.hk_reset_btn.contains(x, y) {
+                return HoverTarget::HotkeyResetBtn;
             }
         }
         _ => {
@@ -225,7 +247,11 @@ impl BoxRc {
             bottom: self.b,
         }
     }
-    #[cfg(test)]
+    pub fn is_capturing_hotkey() -> bool {
+    st().capturing_hk >= 0
+}
+
+#[cfg(test)]
     fn overlaps(self, other: Self) -> bool {
         self.l < other.r && self.r > other.l && self.t < other.b && self.b > other.t
     }
@@ -236,7 +262,7 @@ struct TabLayout {
     header_h: i32,
     close_btn: BoxRc,
     tab_bar: BoxRc,
-    tabs: [BoxRc; 6],
+    tabs: [BoxRc; 7],
     // Tab 0: Scene
     mode_card: BoxRc,
     modes: [BoxRc; 5],
@@ -284,6 +310,7 @@ struct TabLayout {
     intel_status_rc: BoxRc,
     // Tab 4: Window & Forms
     source_card: BoxRc,
+    source_presets: [BoxRc; 3],
     source_box: BoxRc,
     source_prev: BoxRc,
     source_next: BoxRc,
@@ -299,7 +326,16 @@ struct TabLayout {
     tog_topmost: BoxRc,
     tog_autohide: BoxRc,
     exit_btn: BoxRc,
-    // Tab 5: Updates
+    // Tab 5: Hotkeys
+    hk_top_card: BoxRc,
+    tog_hk_global: BoxRc,
+    tog_hk_fs: BoxRc,
+    tog_hk_safe: BoxRc,
+    hk_list_card: BoxRc,
+    hk_rows: [BoxRc; 10],
+    hk_reset_btn: BoxRc,
+    hk_hint_rc: BoxRc,
+    // Tab 6: Updates
     update_card: BoxRc,
     update_ver_rc: BoxRc,
     update_status_rc: BoxRc,
@@ -332,14 +368,15 @@ impl TabLayout {
             b: header_h + s(34),
         };
         let tab_pad = s(3);
-        let tw = (inner - tab_pad * 2) / 6;
+        let tw = (inner - tab_pad * 2) / 7;
         let tabs = [
             BoxRc { l: tab_bar.l + tab_pad, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw, b: tab_bar.b - tab_pad },
             BoxRc { l: tab_bar.l + tab_pad + tw, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 2, b: tab_bar.b - tab_pad },
             BoxRc { l: tab_bar.l + tab_pad + tw * 2, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 3, b: tab_bar.b - tab_pad },
             BoxRc { l: tab_bar.l + tab_pad + tw * 3, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 4, b: tab_bar.b - tab_pad },
             BoxRc { l: tab_bar.l + tab_pad + tw * 4, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 5, b: tab_bar.b - tab_pad },
-            BoxRc { l: tab_bar.l + tab_pad + tw * 5, t: tab_bar.t + tab_pad, r: tab_bar.r - tab_pad, b: tab_bar.b - tab_pad },
+            BoxRc { l: tab_bar.l + tab_pad + tw * 5, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 6, b: tab_bar.b - tab_pad },
+            BoxRc { l: tab_bar.l + tab_pad + tw * 6, t: tab_bar.t + tab_pad, r: tab_bar.r - tab_pad, b: tab_bar.b - tab_pad },
         ];
 
         let top = tab_bar.b + s(12);
@@ -426,16 +463,22 @@ impl TabLayout {
         let clear_key_btn = BoxRc { l: mx + kw + gap, t: key_status_rc.b + s(10), r: mx + m_inner, b: key_status_rc.b + s(42) };
         let intel_status_rc = BoxRc { l: mx, t: paste_key_btn.b + s(6), r: mx + m_inner, b: stt_card.b - s(6) };
 
-        // Tab 4: Window & Forms (Card | DynamicIsland | EdgeAura)
-        let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(150) };
-        let source_box = BoxRc { l: mx, t: source_card.t + s(34), r: mx + m_inner, b: source_card.t + s(68) };
+        // Tab 4: Window & Forms (Card | DynamicIsland | EdgeAura) + Source Presets
+        let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(184) };
+        let spy_src = source_card.t + s(30);
+        let source_presets = [
+            BoxRc { l: mx, t: spy_src, r: mx + m3w, b: spy_src + s(30) },
+            BoxRc { l: mx + m3w + gap, t: spy_src, r: mx + m3w * 2 + gap, b: spy_src + s(30) },
+            BoxRc { l: mx + (m3w + gap) * 2, t: spy_src, r: mx + m_inner, b: spy_src + s(30) },
+        ];
+        let source_box = BoxRc { l: mx, t: source_presets[0].b + s(8), r: mx + m_inner, b: source_presets[0].b + s(40) };
         let aw = s(34);
         let source_prev = BoxRc { l: source_box.l, t: source_box.t, r: source_box.l + aw, b: source_box.b };
         let source_next = BoxRc { l: source_box.r - aw, t: source_box.t, r: source_box.r, b: source_box.b };
         let tog_media = BoxRc { l: mx, t: source_box.b + s(10), r: mx + m_inner, b: source_box.b + s(38) };
         let tog_media_ctrl = BoxRc { l: mx, t: tog_media.b + s(4), r: mx + m_inner, b: tog_media.b + s(32) };
 
-        let spatial_card = BoxRc { l: pad, t: source_card.b + s(14), r: pad + inner, b: source_card.b + s(168) };
+        let spatial_card = BoxRc { l: pad, t: source_card.b + s(12), r: pad + inner, b: source_card.b + s(166) };
         let fy = spatial_card.t + s(34);
         let forms = [
             BoxRc { l: mx, t: fy, r: mx + m3w, b: fy + s(34) },
@@ -447,15 +490,32 @@ impl TabLayout {
         let tog_dock = BoxRc { l: mx, t: form_desc_rc.b + s(8), r: mx + m_inner, b: form_desc_rc.b + s(42) };
         let reset_island_btn = tog_dock;
 
-        let win_card = BoxRc { l: pad, t: spatial_card.b + s(14), r: pad + inner, b: spatial_card.b + s(148) };
-        let wy = win_card.t + s(34);
+        let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(144) };
+        let wy = win_card.t + s(32);
         let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(28) };
         let tog_topmost = BoxRc { l: mx, t: wy + s(32), r: mx + m_inner, b: wy + s(60) };
         let tog_autohide = BoxRc { l: mx, t: wy + s(64), r: mx + m_inner, b: wy + s(92) };
 
         let exit_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
-        // Tab 5: Updates from GitHub Releases
+        // Tab 5: Hotkeys (smart global bindings)
+        let hk_top_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(128) };
+        let tog_hk_global = BoxRc { l: mx, t: hk_top_card.t + s(28), r: mx + m_inner, b: hk_top_card.t + s(56) };
+        let tog_hk_fs = BoxRc { l: mx, t: tog_hk_global.b + s(4), r: mx + m_inner, b: tog_hk_global.b + s(32) };
+        let tog_hk_safe = BoxRc { l: mx, t: tog_hk_fs.b + s(4), r: mx + m_inner, b: tog_hk_fs.b + s(32) };
+
+        let hk_list_card = BoxRc { l: pad, t: hk_top_card.b + s(12), r: pad + inner, b: hk_top_card.b + s(350) };
+        let hk_y0 = hk_list_card.t + s(28);
+        let hk_rh = s(26);
+        let hk_rgap = s(4);
+        let hk_rows = std::array::from_fn(|i| {
+            let rt = hk_y0 + i as i32 * (hk_rh + hk_rgap);
+            BoxRc { l: mx, t: rt, r: mx + m_inner, b: rt + hk_rh }
+        });
+        let hk_reset_btn = BoxRc { l: pad, t: hk_list_card.b + s(12), r: pad + inner, b: hk_list_card.b + s(46) };
+        let hk_hint_rc = BoxRc { l: pad, t: hk_reset_btn.b + s(6), r: pad + inner, b: hk_reset_btn.b + s(30) };
+
+        // Tab 6: Updates from GitHub Releases
         let update_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(248) };
         let update_ver_rc = BoxRc { l: mx, t: update_card.t + s(36), r: mx + m_inner, b: update_card.t + s(64) };
         let update_status_rc = BoxRc { l: mx, t: update_ver_rc.b + s(4), r: mx + m_inner, b: update_ver_rc.b + s(28) };
@@ -513,6 +573,7 @@ impl TabLayout {
             clear_key_btn,
             intel_status_rc,
             source_card,
+            source_presets,
             source_box,
             source_prev,
             source_next,
@@ -528,6 +589,14 @@ impl TabLayout {
             tog_topmost,
             tog_autohide,
             exit_btn,
+            hk_top_card,
+            tog_hk_global,
+            tog_hk_fs,
+            tog_hk_safe,
+            hk_list_card,
+            hk_rows,
+            hk_reset_btn,
+            hk_hint_rc,
             update_card,
             update_ver_rc,
             update_status_rc,
@@ -610,10 +679,11 @@ struct SettingsState {
     active_tab: usize,
     tab_anim: f32,
     hover: HoverTarget,
-    tog_anim: [f32; 19],
+    tog_anim: [f32; 22],
     drag: DragTarget,
     last_cover_rgb: CustomColors,
     last_update_rev: u64,
+    capturing_hk: i32,
 }
 
 impl SettingsState {
@@ -638,7 +708,7 @@ impl SettingsState {
             hover: HoverTarget::None,
             tog_anim: [
                 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0,
-                1.0, 0.0, 1.0, 1.0, 1.0, 0.0,
+                1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0,
             ],
             drag: DragTarget::None,
             last_cover_rgb: CustomColors {
@@ -647,6 +717,7 @@ impl SettingsState {
                 stop_c: (52, 211, 153),
             },
             last_update_rev: 0,
+            capturing_hk: -1,
         }
     }
 }
@@ -1074,8 +1145,16 @@ unsafe fn present_settings() {
                 }
             }
             4 => {
-                // Source card
+                // Source card + filter presets
                 fill_round(buf, uw, uh, lay.source_card, CARD_BG, BORDER, sc(12));
+                let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
+                for (i, &sf) in filters.iter().enumerate() {
+                    let on = settings.source_filter == sf;
+                    let hov = cur.hover == HoverTarget::SourcePreset(i);
+                    let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
+                    let bcol = if on { ACCENT } else { BORDER };
+                    fill_round(buf, uw, uh, lay.source_presets[i], fill, bcol, sc(8));
+                }
                 let sh = cur.hover == HoverTarget::SourceBox;
                 fill_round(buf, uw, uh, lay.source_box, if sh { PILL_HOVER } else { PILL_BG }, BORDER, sc(8));
                 draw_toggle_anim(buf, uw, uh, lay.tog_media, cur.tog_anim[0], cur.dpi);
@@ -1109,6 +1188,39 @@ unsafe fn present_settings() {
 
                 let ehov = cur.hover == HoverTarget::ExitBtn;
                 fill_round(buf, uw, uh, lay.exit_btn, if ehov { EXIT_BG_HOVER } else { EXIT_BG }, EXIT_BORDER, sc(8));
+            }
+            5 => {
+                // Hotkeys tab
+                fill_round(buf, uw, uh, lay.hk_top_card, CARD_BG, BORDER, sc(12));
+                draw_toggle_anim(buf, uw, uh, lay.tog_hk_global, cur.tog_anim[19], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_hk_fs, cur.tog_anim[20], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_hk_safe, cur.tog_anim[21], cur.dpi);
+
+                fill_round(buf, uw, uh, lay.hk_list_card, CARD_BG, BORDER, sc(12));
+                for (i, &rc) in lay.hk_rows.iter().enumerate() {
+                    let cap = cur.capturing_hk == i as i32;
+                    let hov = cur.hover == HoverTarget::HotkeyRow(i);
+                    let action = HotkeyAction::ALL[i];
+                    let st_reg = ui::hotkey_status(action);
+                    let (rfill, rbord) = if cap {
+                        (ACCENT, ACCENT)
+                    } else if hov {
+                        (PILL_HOVER, BORDER_STRONG)
+                    } else if matches!(st_reg, RegStatus::Conflict | RegStatus::UnsafeBlocked) {
+                        (EXIT_BG, EXIT_BORDER)
+                    } else {
+                        (PILL_BG, BORDER)
+                    };
+                    let pill = BoxRc {
+                        l: rc.r - scale(152, cur.dpi),
+                        t: rc.t + scale(1, cur.dpi),
+                        r: rc.r,
+                        b: rc.b - scale(1, cur.dpi),
+                    };
+                    fill_round(buf, uw, uh, pill, rfill, rbord, sc(6));
+                }
+                let rhov = cur.hover == HoverTarget::HotkeyResetBtn;
+                fill_round(buf, uw, uh, lay.hk_reset_btn, if rhov { PILL_HOVER } else { PILL_BG }, if rhov { ACCENT } else { BORDER }, sc(8));
             }
             _ => {
                 // Updates tab
@@ -1209,7 +1321,7 @@ unsafe fn present_settings() {
         );
         draw_text(surf.dc, cur.font_semi, "×", lay.close_btn.to_rect(), TEXT_PRI, DT_CENTER);
 
-        let tab_names = ["Сцена", "Цвет", "Герои", "Текст", "Окно", "Обновления"];
+        let tab_names = ["Сцена", "Цвет", "Герои", "Текст", "Окно", "Клавиши", "Обнов."];
         for (i, name) in tab_names.iter().enumerate() {
             let on = cur.active_tab == i;
             draw_text(
@@ -1393,8 +1505,24 @@ unsafe fn present_settings() {
             }
             4 => {
                 draw_text(surf.dc, cur.font_small, "Источник трека", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
+                for (i, &sf) in filters.iter().enumerate() {
+                    let on = settings.source_filter == sf;
+                    draw_text(
+                        surf.dc,
+                        if on { cur.font_semi } else { cur.font_reg },
+                        sf.label(),
+                        lay.source_presets[i].to_rect(),
+                        if on { TEXT_DARK } else { TEXT_PRI },
+                        DT_CENTER | DT_END_ELLIPSIS,
+                    );
+                }
                 let src_text = if settings.preferred_source.is_empty() {
-                    "Авто (видимое окно)"
+                    match settings.source_filter {
+                        SourceFilter::Auto => "Все (авто, приоритет музыки)",
+                        SourceFilter::MusicOnly => "Все музыкальные плееры",
+                        SourceFilter::VideoOnly => "Все браузеры / видео",
+                    }
                 } else {
                     settings.preferred_source.as_str()
                 };
@@ -1431,6 +1559,41 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "Скрывать в полноэкранных играх", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
                 draw_text(surf.dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), EXIT_TEXT, DT_CENTER);
+            }
+            5 => {
+                draw_text(surf.dc, cur.font_small, "Умные глобальные клавиши", RECT { left: lay.hk_top_card.l + scale(12, cur.dpi), top: lay.hk_top_card.t + scale(8, cur.dpi), right: lay.hk_top_card.r - scale(12, cur.dpi), bottom: lay.hk_top_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Включить глобальные горячие клавиши", RECT { left: lay.tog_hk_global.l, top: lay.tog_hk_global.t, right: lay.tog_hk_global.r - scale(48, cur.dpi), bottom: lay.tog_hk_global.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Отключать в полноэкранных играх", RECT { left: lay.tog_hk_fs.l, top: lay.tog_hk_fs.t, right: lay.tog_hk_fs.r - scale(48, cur.dpi), bottom: lay.tog_hk_fs.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Только с Ctrl / Alt / Win (не мешать вводу)", RECT { left: lay.tog_hk_safe.l, top: lay.tog_hk_safe.t, right: lay.tog_hk_safe.r - scale(48, cur.dpi), bottom: lay.tog_hk_safe.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+
+                draw_text(surf.dc, cur.font_small, "Сочетания клавиш", RECT { left: lay.hk_list_card.l + scale(12, cur.dpi), top: lay.hk_list_card.t + scale(8, cur.dpi), right: lay.hk_list_card.r - scale(12, cur.dpi), bottom: lay.hk_list_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                for (i, &rc) in lay.hk_rows.iter().enumerate() {
+                    let action = HotkeyAction::ALL[i];
+                    let cap = cur.capturing_hk == i as i32;
+                    let bind = settings.hotkeys.bind(action);
+                    let st_reg = ui::hotkey_status(action);
+                    let pill_rc = RECT {
+                        left: rc.r - scale(152, cur.dpi),
+                        top: rc.t,
+                        right: rc.r,
+                        bottom: rc.b,
+                    };
+                    draw_text(surf.dc, cur.font_small, action.label(), RECT { left: rc.l, top: rc.t, right: pill_rc.left - scale(8, cur.dpi), bottom: rc.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                    let (combo_txt, combo_col) = if cap {
+                        ("Нажмите клавишу…".to_string(), TEXT_DARK)
+                    } else {
+                        match st_reg {
+                            RegStatus::Conflict => (format!("{} · занято", bind.format_label()), EXIT_TEXT),
+                            RegStatus::UnsafeBlocked => ("нужен Ctrl/Alt/Win".to_string(), EXIT_TEXT),
+                            RegStatus::Disabled if bind.is_bound() => (bind.format_label(), TEXT_MUTED),
+                            RegStatus::Unbound => ("Выкл".to_string(), TEXT_MUTED),
+                            _ => (bind.format_label(), TEXT_PRI),
+                        }
+                    };
+                    draw_text(surf.dc, cur.font_mono, &combo_txt, pill_rc, combo_col, DT_CENTER | DT_END_ELLIPSIS);
+                }
+                draw_text(surf.dc, cur.font_small, "Сбросить клавиши по умолчанию", lay.hk_reset_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_text(surf.dc, cur.font_small, "Клик — назначить · Esc — отмена · Backspace/Del — выключить", lay.hk_hint_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             _ => {
                 let snap = updater::snapshot();
@@ -1559,7 +1722,7 @@ pub fn tick_and_draw(dt: f32) {
     let upd_rev = updater::state_rev();
     if upd_rev != cur.last_update_rev {
         cur.last_update_rev = upd_rev;
-        if cur.active_tab == 5 {
+        if cur.active_tab == 6 {
             needs_paint = true;
         }
     }
@@ -1592,6 +1755,9 @@ pub fn tick_and_draw(dt: f32) {
         0.0,
         0.0,
         if settings.dock_to_player { 1.0 } else { 0.0 },
+        if settings.hotkeys.global_enabled { 1.0 } else { 0.0 },
+        if settings.hotkeys.pause_in_fullscreen { 1.0 } else { 0.0 },
+        if settings.hotkeys.require_safe_mods { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -1688,6 +1854,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 if tab.contains(x, y) {
                     let mut c = st();
                     c.active_tab = i;
+                    c.capturing_hk = -1;
                     c.dirty = true;
                     set_st(c);
                     return 0;
@@ -1858,6 +2025,15 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 4 => {
+                    let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
+                    for (i, &sf) in filters.iter().enumerate() {
+                        if lay.source_presets[i].contains(x, y) {
+                            ui::set_source_filter(sf);
+                            ui::set_preferred_source(String::new());
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
                     if lay.source_prev.contains(x, y) {
                         cycle_source(-1);
                         sync_settings_ui();
@@ -1928,6 +2104,48 @@ unsafe extern "system" fn settings_wnd_proc(
                         return 0;
                     }
                 }
+                5 => {
+                    let (settings, _) = ui::current_settings_and_sources();
+                    if lay.tog_hk_global.contains(x, y) {
+                        let mut hk = settings.hotkeys;
+                        hk.global_enabled = !hk.global_enabled;
+                        ui::set_hotkeys_config(hk);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_hk_fs.contains(x, y) {
+                        let mut hk = settings.hotkeys;
+                        hk.pause_in_fullscreen = !hk.pause_in_fullscreen;
+                        ui::set_hotkeys_config(hk);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_hk_safe.contains(x, y) {
+                        let mut hk = settings.hotkeys;
+                        hk.require_safe_mods = !hk.require_safe_mods;
+                        ui::set_hotkeys_config(hk);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    for (i, &rc) in lay.hk_rows.iter().enumerate() {
+                        if rc.contains(x, y) {
+                            let mut c = st();
+                            c.capturing_hk = if c.capturing_hk == i as i32 { -1 } else { i as i32 };
+                            c.dirty = true;
+                            set_st(c);
+                            return 0;
+                        }
+                    }
+                    if lay.hk_reset_btn.contains(x, y) {
+                        let mut c = st();
+                        c.capturing_hk = -1;
+                        c.dirty = true;
+                        set_st(c);
+                        ui::reset_hotkeys_default();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                }
                 _ => {
                     if lay.update_check_btn.contains(x, y) {
                         updater::check_for_updates();
@@ -1979,10 +2197,54 @@ unsafe extern "system" fn settings_wnd_proc(
             set_st(c);
             0
         }
-        WM_KEYDOWN => {
-            if wparam as u32 == 0x1B {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam as u32;
+            let cap_idx = st().capturing_hk;
+            if cap_idx >= 0 && (cap_idx as usize) < HotkeyAction::ALL.len() {
+                if vk == VK_ESCAPE as u32 {
+                    let mut c = st();
+                    c.capturing_hk = -1;
+                    c.dirty = true;
+                    set_st(c);
+                    return 0;
+                }
+                if is_pure_modifier_vk(vk) {
+                    return 0;
+                }
+                let mut mods = 0u32;
+                if GetKeyState(VK_CONTROL as i32) < 0 {
+                    mods |= MOD_CONTROL;
+                }
+                if GetKeyState(VK_MENU as i32) < 0 {
+                    mods |= MOD_ALT;
+                }
+                if GetKeyState(VK_SHIFT as i32) < 0 {
+                    mods |= MOD_SHIFT;
+                }
+                if GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0 {
+                    mods |= MOD_WIN;
+                }
+                let new_bind = if mods == 0 && (vk == VK_BACK as u32 || vk == VK_DELETE as u32) {
+                    HotkeyBind::unbound()
+                } else {
+                    HotkeyBind::new(mods, vk)
+                };
+                let action = HotkeyAction::ALL[cap_idx as usize];
+                let (settings, _) = ui::current_settings_and_sources();
+                let mut hk = settings.hotkeys;
+                hk.set_bind(action, new_bind);
+                let mut c = st();
+                c.capturing_hk = -1;
+                c.dirty = true;
+                set_st(c);
+                ui::set_hotkeys_config(hk);
+                sync_settings_ui();
+                return 0;
+            }
+            if vk == 0x1B {
                 let mut c = st();
                 c.visible = false;
+                c.capturing_hk = -1;
                 set_st(c);
                 ShowWindow(hwnd, SW_HIDE);
             }
@@ -1991,6 +2253,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_CLOSE => {
             let mut c = st();
             c.visible = false;
+            c.capturing_hk = -1;
             set_st(c);
             ShowWindow(hwnd, SW_HIDE);
             0
@@ -2184,6 +2447,10 @@ pub fn destroy_settings() {
     }
 }
 
+pub fn is_capturing_hotkey() -> bool {
+    st().capturing_hk >= 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2270,12 +2537,18 @@ mod tests {
         assert_eq!(hit_hover(&lay, 4, all_on, w, h, ex, ey), HoverTarget::ExitBtn);
 
         let (ucx, ucy) = center(lay.update_check_btn);
-        assert_eq!(hit_hover(&lay, 5, all_on, w, h, ucx, ucy), HoverTarget::UpdateCheckBtn);
+        assert_eq!(hit_hover(&lay, 6, all_on, w, h, ucx, ucy), HoverTarget::UpdateCheckBtn);
         let (uix, uiy) = center(lay.update_install_btn);
-        assert_eq!(hit_hover(&lay, 5, all_on, w, h, uix, uiy), HoverTarget::UpdateInstallBtn);
-        assert_eq!(hit_hover(&lay, 5, all_off, w, h, uix, uiy), HoverTarget::None);
+        assert_eq!(hit_hover(&lay, 6, all_on, w, h, uix, uiy), HoverTarget::UpdateInstallBtn);
+        assert_eq!(hit_hover(&lay, 6, all_off, w, h, uix, uiy), HoverTarget::None);
         let (uox, uoy) = center(lay.update_open_btn);
-        assert_eq!(hit_hover(&lay, 5, all_on, w, h, uox, uoy), HoverTarget::UpdateOpenPageBtn);
+        assert_eq!(hit_hover(&lay, 6, all_on, w, h, uox, uoy), HoverTarget::UpdateOpenPageBtn);
+        let (hkx, hky) = center(lay.hk_rows[0]);
+        assert_eq!(hit_hover(&lay, 5, all_on, w, h, hkx, hky), HoverTarget::HotkeyRow(0));
+        let (hrx, hry) = center(lay.hk_reset_btn);
+        assert_eq!(hit_hover(&lay, 5, all_on, w, h, hrx, hry), HoverTarget::HotkeyResetBtn);
+        let (spx, spy) = center(lay.source_presets[1]);
+        assert_eq!(hit_hover(&lay, 4, all_on, w, h, spx, spy), HoverTarget::SourcePreset(1));
     }
 
     #[test]
@@ -2366,6 +2639,9 @@ mod tests {
             let tab4 = [
                 ("close", lay.close_btn),
                 ("tab_bar", lay.tab_bar),
+                ("src_p0", lay.source_presets[0]),
+                ("src_p1", lay.source_presets[1]),
+                ("src_p2", lay.source_presets[2]),
                 ("src", lay.source_box),
                 ("tog_media", lay.tog_media),
                 ("tog_media_ctrl", lay.tog_media_ctrl),
@@ -2387,6 +2663,30 @@ mod tests {
             let tab5 = [
                 ("close", lay.close_btn),
                 ("tab_bar", lay.tab_bar),
+                ("tog_hk_global", lay.tog_hk_global),
+                ("tog_hk_fs", lay.tog_hk_fs),
+                ("tog_hk_safe", lay.tog_hk_safe),
+                ("hk0", lay.hk_rows[0]),
+                ("hk1", lay.hk_rows[1]),
+                ("hk2", lay.hk_rows[2]),
+                ("hk3", lay.hk_rows[3]),
+                ("hk4", lay.hk_rows[4]),
+                ("hk5", lay.hk_rows[5]),
+                ("hk6", lay.hk_rows[6]),
+                ("hk7", lay.hk_rows[7]),
+                ("hk8", lay.hk_rows[8]),
+                ("hk9", lay.hk_rows[9]),
+                ("hk_reset", lay.hk_reset_btn),
+                ("hk_hint", lay.hk_hint_rc),
+            ];
+            for (n, r) in tab5 {
+                assert_in_bounds(r, w, h, n);
+            }
+            assert_no_overlaps(&tab5);
+
+            let tab6 = [
+                ("close", lay.close_btn),
+                ("tab_bar", lay.tab_bar),
                 ("upd_ver", lay.update_ver_rc),
                 ("upd_status", lay.update_status_rc),
                 ("upd_notes", lay.update_notes_rc),
@@ -2395,10 +2695,10 @@ mod tests {
                 ("upd_open", lay.update_open_btn),
                 ("upd_hint", lay.update_hint_rc),
             ];
-            for (n, r) in tab5 {
+            for (n, r) in tab6 {
                 assert_in_bounds(r, w, h, n);
             }
-            assert_no_overlaps(&tab5);
+            assert_no_overlaps(&tab6);
         }
     }
 }

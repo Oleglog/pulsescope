@@ -3,6 +3,7 @@ use crate::bridge::{BridgeSnapshot, MediaBridge};
 use crate::dancer::DancerState;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::gemini_stt::{is_lyric_duplicate, GeminiStt};
+use crate::hotkeys::{HotkeyAction, HotkeyManager, HotkeysConfig, RegStatus};
 use crate::icon::create_tray_icon;
 use crate::joker::JokerState;
 use crate::lyrics::{LyricStructure, LyricsMonitor, LyricsWindow};
@@ -24,8 +25,8 @@ use crate::scenes::{
 };
 use crate::settings_ui;
 use crate::theme::{
-    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, Palette, PaletteKind, SttProvider,
-    VizMode, WindowForm,
+    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, Palette, PaletteKind, SourceFilter,
+    SttProvider, VizMode, WindowForm,
 };
 use crate::track_intel::{normalize_track_key, TrackMemoryStore};
 use crate::vad::LiveVadMonitor;
@@ -65,7 +66,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
     WM_RBUTTONUP, WM_SETCURSOR, WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -189,6 +190,7 @@ struct AppState {
     vad: LiveVadMonitor,
     volume: VolumeController,
     bridge: MediaBridge,
+    hotkey_mgr: HotkeyManager,
     volume_level: f32,
     volume_muted: bool,
     volume_hud_timer: f32,
@@ -240,6 +242,7 @@ struct AppState {
     text_scratch: Option<DibSurface>,
     visible: bool,
     fs_hidden: bool,
+    fs_active: bool,
     last_fs_check: Instant,
     hovered: bool,
     hover_anim: f32,
@@ -258,8 +261,11 @@ struct AppState {
 
 impl AppState {
     fn active_bridge(&self) -> Option<BridgeSnapshot> {
-        self.bridge
-            .active_tab(&self.media_info.app_name, &self.media_info.title)
+        self.bridge.active_tab(
+            &self.media_info.app_name,
+            &self.media_info.title,
+            self.settings.source_filter,
+        )
     }
 
     fn show_repeat_now(&self) -> bool {
@@ -379,6 +385,7 @@ impl AppState {
             vad,
             volume,
             bridge: MediaBridge::start(),
+            hotkey_mgr: HotkeyManager::new(),
             volume_level,
             volume_muted,
             volume_hud_timer: 0.0,
@@ -430,6 +437,7 @@ impl AppState {
             text_scratch: None,
             visible: true,
             fs_hidden: false,
+            fs_active: false,
             last_fs_check: now,
             hovered: false,
             hover_anim: 0.0,
@@ -750,6 +758,32 @@ pub fn set_preferred_source(source: String) {
         s.settings.preferred_source = source;
         s.save();
     });
+}
+
+pub fn set_source_filter(filter: SourceFilter) {
+    with_state(|s| {
+        s.settings.source_filter = filter;
+        s.save();
+    });
+}
+
+pub fn set_hotkeys_config(cfg: HotkeysConfig) {
+    let hwnd = main_hwnd();
+    with_state(|s| {
+        s.settings.hotkeys = cfg;
+        let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
+            || settings_ui::is_capturing_hotkey();
+        s.hotkey_mgr.sync(hwnd, &s.settings.hotkeys, suspend);
+        s.save();
+    });
+}
+
+pub fn reset_hotkeys_default() {
+    set_hotkeys_config(HotkeysConfig::default());
+}
+
+pub fn hotkey_status(action: HotkeyAction) -> RegStatus {
+    with_state(|s| s.hotkey_mgr.status(action)).unwrap_or(RegStatus::Unbound)
 }
 
 pub fn set_topmost(topmost: bool) {
@@ -1366,8 +1400,9 @@ fn cursor_hover_state(
     win_h: i32,
     show_media_controls: bool,
     show_repeat: bool,
-    is_edge: bool,
+    edge_flags: (bool, bool),
 ) -> (bool, HoverButton) {
+    let (is_edge, edge_memes_on) = edge_flags;
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
         if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
@@ -1380,6 +1415,10 @@ fn cursor_hover_state(
     }
     let dpi = DPI_CELL.with(Cell::get);
     if is_edge {
+        // Keep the transparent upper meme strip click-through when the ribbon is collapsed
+        if edge_memes_on && hover_anim <= 0.18 && pt.y < win_h - scale(26, dpi) {
+            return (false, HoverButton::None);
+        }
         if hover_anim > 0.18 {
             let scale_f = dpi.max(72) as f32 / 96.0;
             if show_media_controls && win_w >= 280 {
@@ -1609,14 +1648,25 @@ unsafe fn present_widget(hwnd: HWND) {
                 None
             },
         };
-        let xfade = state
-            .adaptive_crossfade
-            .map(|(m, a)| (m, a, &mut state.crossfade_buf));
-        render_frame_pixels_with_crossfade(pixels, w as usize, h as usize, &view, xfade);
-
-        let pal = state.settings.palette.colors_with_custom(eff_custom);
+        let edge_memes_on = is_edge && (state.settings.dancer_mode || state.settings.joker_mode);
         let uw = w as usize;
         let uh = h as usize;
+        let pal = state.settings.palette.colors_with_custom(eff_custom);
+        if edge_memes_on {
+            pixels.fill(0);
+            let min_rib = scale(24, dpi) as f32;
+            let max_rib = scale(68, dpi) as f32;
+            let rib_h = ((min_rib + (max_rib - min_rib) * state.hover_anim.clamp(0.0, 1.0))
+                .round() as usize)
+                .clamp(18, uh);
+            let row_off = (uh - rib_h) * uw;
+            render_frame_pixels_with_crossfade(&mut pixels[row_off..], uw, rib_h, &view, None);
+        } else {
+            let xfade = state
+                .adaptive_crossfade
+                .map(|(m, a)| (m, a, &mut state.crossfade_buf));
+            render_frame_pixels_with_crossfade(pixels, uw, uh, &view, xfade);
+        }
 
         let active_br = state.active_bridge();
         let src_hud_owned = if let Some(ref b) = active_br {
@@ -1631,6 +1681,27 @@ unsafe fn present_widget(hwnd: HWND) {
             is_music_player(&state.media_info.app_name) || active_br.is_some_and(|b| b.can_repeat);
 
         if is_edge {
+            if edge_memes_on {
+                let avoid = if state.hover_anim > 0.18 && state.settings.show_media_controls && w >= 280 {
+                    let m = edge_aura_media_rects(w, h, dpi, show_rep_now);
+                    Some((
+                        m.prev.0 as f32 - 20.0 * scale_f,
+                        m.volume.2 as f32 + 20.0 * scale_f,
+                    ))
+                } else {
+                    None
+                };
+                if state.settings.dancer_mode {
+                    state
+                        .dancer
+                        .draw_edge_aura(pixels, uw, uh, scale_f, pal, avoid);
+                }
+                if state.settings.joker_mode {
+                    state
+                        .joker
+                        .draw_edge_aura(pixels, uw, uh, scale_f, pal, avoid);
+                }
+            }
             if state.edge_aura_h >= scale(36, dpi) as f32 && state.hover_anim > 0.18 {
                 let alpha = ((state.hover_anim - 0.18) / 0.82).clamp(0.0, 1.0) * 0.96;
                 let has_controls = state.settings.show_media_controls && w >= 280;
@@ -2499,11 +2570,10 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, fs_on, need_fs_check, visible) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_memes, fs_hide_on, fs_hk_on, need_fs_check, visible) = with_state(|s| {
         let now = Instant::now();
-        let due = s.settings.fullscreen_autohide
-            && s.visible
-            && now.duration_since(s.last_fs_check).as_millis() >= 450;
+        let want_fs = s.settings.fullscreen_autohide || s.settings.hotkeys.pause_in_fullscreen;
+        let due = want_fs && now.duration_since(s.last_fs_check).as_millis() >= 450;
         if due {
             s.last_fs_check = now;
         }
@@ -2514,18 +2584,24 @@ fn tick_frame(hwnd: HWND) -> f32 {
             s.settings.show_media_controls,
             s.show_repeat_now(),
             s.settings.window_form == WindowForm::EdgeAura,
+            s.settings.dancer_mode || s.settings.joker_mode,
             s.settings.fullscreen_autohide,
+            s.settings.hotkeys.pause_in_fullscreen,
             due,
             s.visible,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, false, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, false, false, false, false));
 
-    if need_fs_check && fs_on && visible {
+    if need_fs_check && (fs_hide_on || fs_hk_on) {
         let is_fs = unsafe {
             is_other_app_fullscreen_on_same_monitor(hwnd, settings_ui::settings_hwnd())
         };
         let action = with_state(|s| {
+            s.fs_active = is_fs;
+            if !fs_hide_on || !visible {
+                return None;
+            }
             if is_fs && !s.fs_hidden {
                 s.fs_hidden = true;
                 Some(false)
@@ -2544,8 +2620,21 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
     }
 
-    let (hovered, hover_btn) =
-        cursor_hover_state(hwnd, prev_anim, win_w, win_h, show_mc, show_rep, is_edge);
+    with_state(|s| {
+        let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
+            || settings_ui::is_capturing_hotkey();
+        s.hotkey_mgr.sync(hwnd, &s.settings.hotkeys, suspend);
+    });
+
+    let (hovered, hover_btn) = cursor_hover_state(
+        hwnd,
+        prev_anim,
+        win_w,
+        win_h,
+        show_mc,
+        show_rep,
+        (is_edge, edge_memes),
+    );
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
 
@@ -2685,7 +2774,9 @@ fn tick_frame(hwnd: HWND) -> f32 {
         } else {
             Some(state.settings.preferred_source.as_str())
         };
-        let snap = state.media_monitor.snapshot(pref);
+        let snap = state
+            .media_monitor
+            .snapshot(pref, state.settings.source_filter);
         state.media_info = snap.current;
 
         // Track active audio source so volume slider controls that app's session (not global Windows)
@@ -2973,8 +3064,11 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 let work = mi.rcWork;
                 match state.settings.window_form {
                     WindowForm::EdgeAura => {
+                        let has_memes = state.settings.dancer_mode || state.settings.joker_mode;
                         let target_h = if state.hovered {
                             scale(68, dpi) as f32
+                        } else if has_memes {
+                            scale(56, dpi) as f32
                         } else {
                             scale(24, dpi) as f32
                         };
@@ -3036,9 +3130,10 @@ fn tick_frame(hwnd: HWND) -> f32 {
             }
         }
 
-        // Elastic bowling collision between Joker and Dancer
+        // Elastic bowling collision between Joker and Dancer (Card/Island only)
         state.collision_cd = (state.collision_cd - dt).max(0.0);
-        if state.settings.joker_mode
+        if state.settings.window_form != WindowForm::EdgeAura
+            && state.settings.joker_mode
             && state.settings.dancer_mode
             && state.collision_cd <= 0.0
             && !state.dancer.is_grabbed()
@@ -3096,6 +3191,82 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
     }
     dt
+}
+
+fn run_hotkey_action(hwnd: HWND, action: HotkeyAction) {
+    match action {
+        HotkeyAction::PlayPause => {
+            with_state(|s| {
+                let target = if s.media_info.app_name.is_empty() {
+                    None
+                } else {
+                    Some(s.media_info.app_name.clone())
+                };
+                s.media_monitor
+                    .send_command(MediaCommand::PlayPause, target);
+            });
+        }
+        HotkeyAction::PrevTrack => {
+            with_state(|s| {
+                s.repeat_seek_cd = 1.5;
+                let target = if s.media_info.app_name.is_empty() {
+                    None
+                } else {
+                    Some(s.media_info.app_name.clone())
+                };
+                s.media_monitor.send_command(MediaCommand::Prev, target);
+            });
+        }
+        HotkeyAction::NextTrack => {
+            with_state(|s| {
+                s.repeat_seek_cd = 1.5;
+                let target = if s.media_info.app_name.is_empty() {
+                    None
+                } else {
+                    Some(s.media_info.app_name.clone())
+                };
+                s.media_monitor.send_command(MediaCommand::Next, target);
+            });
+        }
+        HotkeyAction::VolumeUp => {
+            with_state(|s| {
+                s.adjust_volume(0.05);
+                s.volume_hud_timer = 1.5;
+            });
+        }
+        HotkeyAction::VolumeDown => {
+            with_state(|s| {
+                s.adjust_volume(-0.05);
+                s.volume_hud_timer = 1.5;
+            });
+        }
+        HotkeyAction::MuteToggle => {
+            with_state(|s| {
+                s.toggle_volume_mute();
+                s.volume_hud_timer = 1.5;
+            });
+        }
+        HotkeyAction::RepeatToggle => {
+            with_state(|s| {
+                s.send_cycle_repeat();
+            });
+        }
+        HotkeyAction::NextMode => {
+            let next = with_state(|s| s.settings.mode.next());
+            if let Some(m) = next {
+                set_mode(m);
+                settings_ui::sync_settings_ui();
+            }
+        }
+        HotkeyAction::ToggleVisible => {
+            toggle_visibility(hwnd);
+        }
+        HotkeyAction::CycleForm => {
+            let next = with_state(|s| s.settings.window_form.next()).unwrap_or(WindowForm::Card);
+            set_window_form(next);
+            settings_ui::sync_settings_ui();
+        }
+    }
 }
 
 fn apply_click_through(hwnd: HWND, enable: bool) {
@@ -3622,6 +3793,17 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
+            let allow_wheel = with_state(|s| {
+                if s.settings.window_form == WindowForm::EdgeAura {
+                    s.hover_btn == HoverButton::VolumeMute
+                } else {
+                    true
+                }
+            })
+            .unwrap_or(true);
+            if !allow_wheel {
+                return 0;
+            }
             let z_delta = ((wparam >> 16) as u16) as i16;
             let delta = (z_delta as f32 / WHEEL_DELTA as f32) * 0.04;
             if delta.abs() > 1e-4 {
@@ -3629,6 +3811,12 @@ unsafe extern "system" fn wnd_proc(
                     s.adjust_volume(delta);
                     s.volume_hud_timer = 1.5;
                 });
+            }
+            0
+        }
+        WM_HOTKEY => {
+            if let Some(action) = HotkeyAction::from_id(wparam as i32) {
+                run_hotkey_action(hwnd, action);
             }
             0
         }
@@ -3737,6 +3925,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            with_state(|s| s.hotkey_mgr.unregister_all(hwnd));
             settings_ui::destroy_settings();
             let pop = VOL_POPUP_HWND.with(|c| {
                 let h = c.get();

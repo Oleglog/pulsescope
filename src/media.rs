@@ -1,4 +1,4 @@
-use crate::theme::{hsv_to_rgb, rgb_to_hsv, CustomColors};
+use crate::theme::{hsv_to_rgb, rgb_to_hsv, CustomColors, SourceFilter};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -396,6 +396,7 @@ pub fn select_best_session(
     sessions: &[MediaInfo],
     preferred_app: Option<&str>,
     current_app: Option<&str>,
+    source_filter: SourceFilter,
 ) -> MediaInfo {
     if sessions.is_empty() {
         return MediaInfo::default();
@@ -412,18 +413,60 @@ pub fn select_best_session(
         }
     }
 
-    // 1. Actively playing dedicated music players ALWAYS beat browsers/video apps
+    let allowed = |s: &MediaInfo| -> bool {
+        match source_filter {
+            SourceFilter::Auto => true,
+            SourceFilter::MusicOnly => is_music_player(&s.app_name),
+            SourceFilter::VideoOnly => !is_music_player(&s.app_name),
+        }
+    };
+
+    // 1. Actively playing dedicated music players ALWAYS beat browsers/video apps (when allowed)
+    if source_filter != SourceFilter::VideoOnly {
+        if let Some(best) = sessions
+            .iter()
+            .filter(|s| allowed(s) && s.is_playing && is_music_player(&s.app_name) && s.is_visible && !s.title.trim().is_empty())
+            .min_by_key(|s| s.z_rank)
+        {
+            return best.clone();
+        }
+        if let Some(cur) = current_app {
+            if let Some(best) = sessions.iter().find(|s| {
+                allowed(s)
+                    && s.is_playing
+                    && is_music_player(&s.app_name)
+                    && !s.title.trim().is_empty()
+                    && s.app_name.eq_ignore_ascii_case(cur)
+            }) {
+                return best.clone();
+            }
+        }
+        if let Some(best) = sessions
+            .iter()
+            .find(|s| allowed(s) && s.is_playing && is_music_player(&s.app_name) && !s.title.trim().is_empty())
+        {
+            return best.clone();
+        }
+        if let Some(best) = sessions
+            .iter()
+            .find(|s| allowed(s) && s.is_playing && is_music_player(&s.app_name))
+        {
+            return best.clone();
+        }
+    }
+
+    // 2. Fallback to any other allowed actively playing source
     if let Some(best) = sessions
         .iter()
-        .filter(|s| s.is_playing && is_music_player(&s.app_name) && s.is_visible && !s.title.trim().is_empty())
+        .filter(|s| allowed(s) && s.is_playing && s.is_visible && !s.title.trim().is_empty())
         .min_by_key(|s| s.z_rank)
     {
         return best.clone();
     }
     if let Some(cur) = current_app {
         if let Some(best) = sessions.iter().find(|s| {
-            s.is_playing
-                && is_music_player(&s.app_name)
+            allowed(s)
+                && s.is_playing
                 && !s.title.trim().is_empty()
                 && s.app_name.eq_ignore_ascii_case(cur)
         }) {
@@ -432,64 +475,37 @@ pub fn select_best_session(
     }
     if let Some(best) = sessions
         .iter()
-        .find(|s| s.is_playing && is_music_player(&s.app_name) && !s.title.trim().is_empty())
+        .find(|s| allowed(s) && s.is_playing && !s.title.trim().is_empty())
     {
         return best.clone();
     }
-    if let Some(best) = sessions
-        .iter()
-        .find(|s| s.is_playing && is_music_player(&s.app_name))
-    {
+    if let Some(best) = sessions.iter().find(|s| allowed(s) && s.is_playing) {
         return best.clone();
     }
 
-    // 2. Fallback to any other actively playing source (browsers, Telegram, VLC, etc.)
-    if let Some(best) = sessions
-        .iter()
-        .filter(|s| s.is_playing && s.is_visible && !s.title.trim().is_empty())
-        .min_by_key(|s| s.z_rank)
-    {
-        return best.clone();
-    }
-    if let Some(cur) = current_app {
+    // 3. Nothing is playing: prefer paused music player with a track, then visible paused app
+    if source_filter != SourceFilter::VideoOnly {
         if let Some(best) = sessions
             .iter()
-            .find(|s| s.is_playing && !s.title.trim().is_empty() && s.app_name.eq_ignore_ascii_case(cur))
+            .filter(|s| allowed(s) && is_music_player(&s.app_name) && !s.title.trim().is_empty())
+            .min_by_key(|s| (!s.is_visible, s.z_rank))
         {
             return best.clone();
         }
     }
     if let Some(best) = sessions
         .iter()
-        .find(|s| s.is_playing && !s.title.trim().is_empty())
-    {
-        return best.clone();
-    }
-    if let Some(best) = sessions.iter().find(|s| s.is_playing) {
-        return best.clone();
-    }
-
-    // 3. Nothing is playing: prefer paused music player with a track, then visible paused app
-    if let Some(best) = sessions
-        .iter()
-        .filter(|s| is_music_player(&s.app_name) && !s.title.trim().is_empty())
-        .min_by_key(|s| (!s.is_visible, s.z_rank))
-    {
-        return best.clone();
-    }
-    if let Some(best) = sessions
-        .iter()
-        .filter(|s| s.is_visible && !s.title.trim().is_empty())
+        .filter(|s| allowed(s) && s.is_visible && !s.title.trim().is_empty())
         .min_by_key(|s| s.z_rank)
     {
         return best.clone();
     }
 
-    // 4. Windows current session or first with a title
+    // 4. Windows current session or first allowed session with a title
     if let Some(cur) = current_app {
         if let Some(best) = sessions
             .iter()
-            .find(|s| s.app_name.eq_ignore_ascii_case(cur) && !s.title.trim().is_empty())
+            .find(|s| allowed(s) && s.app_name.eq_ignore_ascii_case(cur) && !s.title.trim().is_empty())
         {
             return best.clone();
         }
@@ -497,8 +513,8 @@ pub fn select_best_session(
 
     sessions
         .iter()
-        .find(|s| !s.title.trim().is_empty())
-        .or_else(|| sessions.first())
+        .find(|s| allowed(s) && !s.title.trim().is_empty())
+        .or_else(|| sessions.iter().find(|s| allowed(s)))
         .cloned()
         .unwrap_or_default()
 }
@@ -718,7 +734,7 @@ impl MediaMonitor {
         let _ = self.cmd_tx.send((cmd, target_app));
     }
 
-    pub fn snapshot(&self, preferred_app: Option<&str>) -> MediaSnapshot {
+    pub fn snapshot(&self, preferred_app: Option<&str>, source_filter: SourceFilter) -> MediaSnapshot {
         let Ok(guard) = self.raw.lock() else {
             return MediaSnapshot::default();
         };
@@ -726,6 +742,7 @@ impl MediaMonitor {
             &guard.sessions,
             preferred_app,
             guard.windows_current_app.as_deref(),
+            source_filter,
         );
         if is_music_player(&current.app_name) {
             if let Ok(rep_guard) = self.local_repeat.lock() {
@@ -1202,31 +1219,49 @@ mod tests {
             visible_playing.clone(),
         ];
 
-        // Minimized playing music player ALWAYS beats visible playing browser
+        // Minimized playing music player ALWAYS beats visible playing browser in Auto mode
         assert_eq!(
-            select_best_session(&sessions, None, Some("Thorium")),
+            select_best_session(&sessions, None, Some("Thorium"), SourceFilter::Auto),
             hidden_playing
         );
 
-        // When music player is paused, actively playing browser takes over
+        // MusicOnly excludes browsers completely; VideoOnly excludes music players completely
+        assert_eq!(
+            select_best_session(&sessions, None, Some("Thorium"), SourceFilter::MusicOnly),
+            hidden_playing
+        );
+        assert_eq!(
+            select_best_session(&sessions, None, Some("Spotify"), SourceFilter::VideoOnly),
+            visible_playing
+        );
+        assert_eq!(
+            select_best_session(&[hidden_playing.clone()], None, None, SourceFilter::VideoOnly),
+            MediaInfo::default()
+        );
+        assert_eq!(
+            select_best_session(&[visible_playing.clone()], None, None, SourceFilter::MusicOnly),
+            MediaInfo::default()
+        );
+
+        // When music player is paused, actively playing browser takes over in Auto
         let mut paused_spotify = hidden_playing.clone();
         paused_spotify.is_playing = false;
         let fallback_sessions = vec![paused_spotify.clone(), visible_paused.clone(), visible_playing.clone()];
         assert_eq!(
-            select_best_session(&fallback_sessions, None, Some("Spotify")),
+            select_best_session(&fallback_sessions, None, Some("Spotify"), SourceFilter::Auto),
             visible_playing
         );
 
-        // When both are paused, music player beats browser
+        // When both are paused, music player beats browser in Auto
         let both_paused = vec![paused_spotify.clone(), visible_paused];
         assert_eq!(
-            select_best_session(&both_paused, None, Some("Chrome")),
+            select_best_session(&both_paused, None, Some("Chrome"), SourceFilter::Auto),
             paused_spotify
         );
 
         // Explicit user override still wins even when paused
         assert_eq!(
-            select_best_session(&fallback_sessions, Some("Spotify"), Some("Thorium")),
+            select_best_session(&fallback_sessions, Some("Spotify"), Some("Thorium"), SourceFilter::Auto),
             paused_spotify
         );
     }

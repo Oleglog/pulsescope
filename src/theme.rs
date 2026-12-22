@@ -1,3 +1,4 @@
+use crate::hotkeys::HotkeysConfig;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -285,6 +286,25 @@ impl Default for JokerSwitchConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceFilter {
+    #[default]
+    Auto,
+    MusicOnly,
+    VideoOnly,
+}
+
+impl SourceFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто",
+            Self::MusicOnly => "Музыка",
+            Self::VideoOnly => "Видео / Веб",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -323,6 +343,10 @@ pub struct AppSettings {
     pub groq_api_key: String,
     #[serde(default)]
     pub preferred_source: String,
+    #[serde(default)]
+    pub source_filter: SourceFilter,
+    #[serde(default)]
+    pub hotkeys: HotkeysConfig,
     #[serde(default = "default_true")]
     pub topmost: bool,
     #[serde(default)]
@@ -378,6 +402,8 @@ impl Default for AppSettings {
             gemini_api_key: String::new(),
             groq_api_key: String::new(),
             preferred_source: String::new(),
+            source_filter: SourceFilter::Auto,
+            hotkeys: HotkeysConfig::default(),
             topmost: true,
             mini_mode: false,
             joker_mode: false,

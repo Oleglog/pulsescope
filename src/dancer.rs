@@ -1,5 +1,6 @@
 use crate::music_ai::{MusicMood, MusicTelemetry};
 use crate::render::blend_px;
+use crate::scenes::blend_premul_px;
 use crate::theme::{lerp_rgb, DancerKind, DancerSide, Palette};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
@@ -351,6 +352,8 @@ pub struct DancerState {
     grab_vel_y: f32,
     grab_moved_px: f32,
     toss_vx_norm: f32,
+    edge_x: f32,
+    edge_dir: f32,
 }
 
 impl Default for DancerState {
@@ -398,6 +401,8 @@ impl DancerState {
             grab_vel_y: 0.0,
             grab_moved_px: 0.0,
             toss_vx_norm: 0.0,
+            edge_x: 0.16,
+            edge_dir: 1.0,
         }
     }
 
@@ -915,6 +920,20 @@ impl DancerState {
             self.tilt_rad += (target_tilt - self.tilt_rad) * k_tilt;
         }
 
+        // Smooth horizontal patrol state for compact EdgeAura ribbon mode
+        let patrol_speed = (0.018 + 0.045 * self.energy_smooth + 0.045 * self.drop_level)
+            * (1.0 - self.idle_level * 0.92);
+        if patrol_speed > 0.002 {
+            self.edge_x += self.edge_dir * patrol_speed * dt;
+            if self.edge_x > 0.92 {
+                self.edge_x = 0.92;
+                self.edge_dir = -1.0;
+            } else if self.edge_x < 0.08 {
+                self.edge_x = 0.08;
+                self.edge_dir = 1.0;
+            }
+        }
+
         // Buildup micro-jitter while crouching
         if !self.grabbed && !is_idle_now && self.buildup_level > 0.25 {
             self.jitter_phase = (self.jitter_phase + dt * 52.0).rem_euclid(TAU);
@@ -985,7 +1004,7 @@ impl DancerState {
                         desat,
                         opacity: self.swap_fade,
                     };
-                    draw_sprite_blit(buf, w, h, &prev_blit);
+                    draw_sprite_blit(buf, w, h, &prev_blit, false);
                 }
             }
         }
@@ -1009,11 +1028,94 @@ impl DancerState {
             desat,
             opacity: cur_opacity,
         };
-        draw_sprite_blit(buf, w, h, &cur_blit);
+        draw_sprite_blit(buf, w, h, &cur_blit, false);
+    }
+
+    /// Draws a compact patrolling dancer along the EdgeAura ribbon (premultiplied alpha safe).
+    pub fn draw_edge_aura(
+        &self,
+        buf: &mut [u32],
+        w: usize,
+        h: usize,
+        scale_f: f32,
+        pal: Palette,
+        avoid_span: Option<(f32, f32)>,
+    ) {
+        if w < 120 || h < 28 || buf.len() < w * h {
+            return;
+        }
+        let Some(anim) = self.resolve_anim(self.active_ref) else {
+            return;
+        };
+        let aspect = (anim.width as f32 / anim.height.max(1) as f32).max(0.25);
+        let target_h = (44.0 * scale_f).min((h as f32 - 6.0 * scale_f).max(20.0));
+        let draw_w = (target_h * aspect).min(72.0 * scale_f);
+        let draw_h = draw_w / aspect;
+        let pad_x = (draw_w * 0.5 + 16.0 * scale_f).min(w as f32 * 0.25);
+        let mut ax = pad_x + self.edge_x.clamp(0.0, 1.0) * (w as f32 - pad_x * 2.0).max(1.0);
+        if let Some((al, ar)) = avoid_span {
+            let safe_l = al - draw_w * 0.55;
+            let safe_r = ar + draw_w * 0.55;
+            if ax > safe_l && ax < safe_r {
+                ax = if (ax - safe_l).abs() <= (safe_r - ax).abs() {
+                    safe_l.max(pad_x)
+                } else {
+                    safe_r.min(w as f32 - pad_x)
+                };
+            }
+        }
+        let floor_y = h as f32 - 3.0 * scale_f;
+        let hop = (self.hop_y * 0.14 * scale_f).min(8.0 * scale_f);
+        let glow = FloorGlowParams {
+            anchor_x: ax,
+            floor_y,
+            draw_w,
+            scale_f: scale_f * 0.72,
+            hop_y: hop,
+            energy: self.energy_smooth,
+            drop: self.drop_level,
+            idle: self.idle_level,
+            impact: self.impact_flash,
+        };
+        draw_floor_glow_ex(buf, w, h, &glow, pal, true);
+
+        let (sx, sy) = self.compute_scale();
+        let desat = 0.30 * self.idle_level;
+        let flip = if self.idle_level > 0.7 {
+            self.flipped
+        } else {
+            self.edge_dir < 0.0
+        };
+        let blit = SpriteBlit {
+            anim,
+            frame_idx: self.frame_idx,
+            pivot_x: ax + self.jitter_x * 0.4 * scale_f,
+            pivot_y: floor_y - hop,
+            draw_w,
+            draw_h,
+            sx,
+            sy,
+            tilt_rad: self.tilt_rad * 0.75,
+            flipped: flip,
+            desat,
+            opacity: 0.94,
+        };
+        draw_sprite_blit(buf, w, h, &blit, true);
     }
 }
 
 fn draw_floor_glow(buf: &mut [u32], w: usize, h: usize, p: &FloorGlowParams, pal: Palette) {
+    draw_floor_glow_ex(buf, w, h, p, pal, false);
+}
+
+fn draw_floor_glow_ex(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    p: &FloorGlowParams,
+    pal: Palette,
+    premul: bool,
+) {
     let shadow_scale = (1.0 - (p.hop_y / 90.0).min(0.45)).max(0.5);
     let spot_rx = (p.draw_w * 0.56).min(w as f32 * 0.24).max(8.0);
     let spot_ry = ((8.0 + 3.5 * p.drop + 3.0 * p.impact) * p.scale_f).max(3.0);
@@ -1038,18 +1140,26 @@ fn draw_floor_glow(buf: &mut [u32], w: usize, h: usize, p: &FloorGlowParams, pal
             let d_spot = (dx / spot_rx) * (dx / spot_rx) + ndy_spot * ndy_spot;
             if d_spot < 1.0 && glow_strength > 0.005 {
                 let falloff = (1.0 - d_spot).powf(1.8);
-                blend_px(buf, w, h, x, y, glow_col, (falloff * glow_strength).min(0.68));
+                if premul {
+                    blend_premul_px(buf, w, h, x, y, glow_col, (falloff * glow_strength).min(0.55));
+                } else {
+                    blend_px(buf, w, h, x, y, glow_col, (falloff * glow_strength).min(0.68));
+                }
             }
             let d_shad = (dx / shad_rx) * (dx / shad_rx) + ndy_shad * ndy_shad;
             if d_shad < 1.0 {
                 let falloff = (1.0 - d_shad).powf(1.4);
-                blend_px(buf, w, h, x, y, (6, 8, 14), falloff * 0.42 * shadow_scale);
+                if premul {
+                    blend_premul_px(buf, w, h, x, y, (6, 8, 14), falloff * 0.34 * shadow_scale);
+                } else {
+                    blend_px(buf, w, h, x, y, (6, 8, 14), falloff * 0.42 * shadow_scale);
+                }
             }
         }
     }
 }
 
-fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>) {
+fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>, premul: bool) {
     if blit.opacity <= 0.005 || blit.anim.frames.is_empty() {
         return;
     }
@@ -1166,19 +1276,16 @@ fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>) 
             }
 
             let alpha = (a_sum / 255.0).clamp(0.0, 1.0) * blit.opacity;
-            blend_px(
-                buf,
-                w,
-                h,
-                x,
-                y,
-                (
-                    r.round().clamp(0.0, 255.0) as u8,
-                    g.round().clamp(0.0, 255.0) as u8,
-                    b.round().clamp(0.0, 255.0) as u8,
-                ),
-                alpha,
+            let col = (
+                r.round().clamp(0.0, 255.0) as u8,
+                g.round().clamp(0.0, 255.0) as u8,
+                b.round().clamp(0.0, 255.0) as u8,
             );
+            if premul {
+                blend_premul_px(buf, w, h, x, y, col, alpha);
+            } else {
+                blend_px(buf, w, h, x, y, col, alpha);
+            }
         }
     }
 }

@@ -1,4 +1,5 @@
 use crate::media::RepeatMode;
+use crate::theme::SourceFilter;
 use crate::volume::{clamp_volume, step_volume};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -101,7 +102,19 @@ impl BridgeInner {
         self.pending.retain(|id, _| self.tabs.contains_key(id));
     }
 
-    fn select_tab(&self, media_app: &str, media_title: &str) -> Option<BridgeSnapshot> {
+    fn select_tab(
+        &self,
+        media_app: &str,
+        media_title: &str,
+        source_filter: SourceFilter,
+    ) -> Option<BridgeSnapshot> {
+        let tab_allowed = |t: &TabRecord| -> bool {
+            match source_filter {
+                SourceFilter::Auto => true,
+                SourceFilter::MusicOnly => is_music_host(&t.host),
+                SourceFilter::VideoOnly => !is_music_host(&t.host),
+            }
+        };
         let is_browser = is_browser_app(media_app);
         let no_media = media_app.trim().is_empty();
         if !is_browser && !no_media {
@@ -109,7 +122,7 @@ impl BridgeInner {
             return self
                 .tabs
                 .values()
-                .filter(|t| t.updated_at.elapsed() <= STALE_TAB_TTL && t.is_playing)
+                .filter(|t| t.updated_at.elapsed() <= STALE_TAB_TTL && t.is_playing && tab_allowed(t))
                 .filter(|t| titles_match(&t.title, media_title))
                 .max_by_key(|t| t.updated_at)
                 .map(record_to_snapshot);
@@ -118,7 +131,7 @@ impl BridgeInner {
         let fresh: Vec<&TabRecord> = self
             .tabs
             .values()
-            .filter(|t| t.updated_at.elapsed() <= STALE_TAB_TTL)
+            .filter(|t| t.updated_at.elapsed() <= STALE_TAB_TTL && tab_allowed(t))
             .collect();
         if fresh.is_empty() {
             return None;
@@ -294,8 +307,16 @@ impl MediaBridge {
         Self { inner }
     }
 
-    pub fn active_tab(&self, media_app: &str, media_title: &str) -> Option<BridgeSnapshot> {
-        self.inner.lock().ok()?.select_tab(media_app, media_title)
+    pub fn active_tab(
+        &self,
+        media_app: &str,
+        media_title: &str,
+        source_filter: SourceFilter,
+    ) -> Option<BridgeSnapshot> {
+        self.inner
+            .lock()
+            .ok()?
+            .select_tab(media_app, media_title, source_filter)
     }
 
     pub fn set_volume(&self, tab_id: &str, level: f32) -> (f32, bool) {
@@ -331,6 +352,18 @@ impl MediaBridge {
             .ok()
             .is_some_and(|mut g| g.enqueue_toggle_repeat(tab_id))
     }
+}
+
+fn is_music_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h.contains("music.yandex.")
+        || h == "music.youtube.com"
+        || h.contains("open.spotify.com")
+        || h.contains("soundcloud.com")
+        || h.contains("bandcamp.com")
+        || h.contains("deezer.com")
+        || h.contains("tidal.com")
+        || h == "music.apple.com"
 }
 
 pub fn is_browser_app(app_name: &str) -> bool {
@@ -469,7 +502,10 @@ fn handle_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
     }
 
     if method == "GET" && path == "/bridge/status" {
-        let active = inner.lock().ok().and_then(|g| g.select_tab("", ""));
+        let active = inner
+            .lock()
+            .ok()
+            .and_then(|g| g.select_tab("", "", SourceFilter::Auto));
         let body = if let Some(t) = active {
             serde_json::json!({
                 "ok": true,
@@ -572,12 +608,28 @@ mod tests {
             ack_seq: 0,
         });
 
-        let picked = inner.select_tab("Chrome", "Streamer Live").expect("twitch tab");
+        let picked = inner
+            .select_tab("Chrome", "Streamer Live", SourceFilter::Auto)
+            .expect("twitch tab");
         assert_eq!(picked.site, "Twitch");
         assert!((picked.volume - 0.6).abs() < 1e-6);
 
+        // MusicOnly skips Twitch/YouTube; VideoOnly picks Twitch
+        assert!(inner
+            .select_tab("Chrome", "", SourceFilter::MusicOnly)
+            .is_none());
+        assert_eq!(
+            inner
+                .select_tab("Chrome", "", SourceFilter::VideoOnly)
+                .expect("video tab")
+                .site,
+            "Twitch"
+        );
+
         // Desktop music player should not be hijacked by an unrelated browser tab
-        assert!(inner.select_tab("Spotify", "Some Track").is_none());
+        assert!(inner
+            .select_tab("Spotify", "Some Track", SourceFilter::Auto)
+            .is_none());
     }
 
     #[test]

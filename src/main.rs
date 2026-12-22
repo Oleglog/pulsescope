@@ -5,6 +5,7 @@ mod bridge;
 mod dancer;
 mod dsp;
 mod gemini_stt;
+mod hotkeys;
 mod icon;
 mod joker;
 mod lyrics;

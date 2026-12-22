@@ -1,5 +1,6 @@
 use crate::music_ai::{MusicMood, MusicTelemetry};
 use crate::render::blend_px;
+use crate::scenes::blend_premul_px;
 use crate::theme::{lerp_rgb, JokerSwitchConfig, Palette};
 use std::env;
 use std::f32::consts::TAU;
@@ -253,6 +254,8 @@ pub struct JokerState {
     fling_timer: f32,
     fling_vx: f32,
     fling_vy: f32,
+    edge_x: f32,
+    edge_dir: f32,
 }
 
 struct JokerBounds {
@@ -381,6 +384,8 @@ impl JokerState {
             fling_timer: 0.0,
             fling_vx: 0.0,
             fling_vy: 0.0,
+            edge_x: 0.84,
+            edge_dir: -1.0,
         }
     }
 
@@ -740,6 +745,24 @@ impl JokerState {
         self.last_y_bounce += dt;
 
         self.update_face_machine(dt, t, active_audio);
+
+        // Smooth horizontal patrol state for compact EdgeAura ribbon mode
+        let idle_damp = if active_audio && !t.is_silent {
+            (1.0 - self.idle_sadness * 0.90).clamp(0.08, 1.0)
+        } else {
+            0.0
+        };
+        let patrol_speed = (0.015 + 0.038 * t.energy + 0.05 * self.drop_level) * idle_damp;
+        if patrol_speed > 0.002 {
+            self.edge_x += self.edge_dir * patrol_speed * dt;
+            if self.edge_x > 0.92 {
+                self.edge_x = 0.92;
+                self.edge_dir = -1.0;
+            } else if self.edge_x < 0.08 {
+                self.edge_x = 0.08;
+                self.edge_dir = 1.0;
+            }
+        }
 
         let is_hard_silence = !active_audio || t.is_silent;
         let is_idle_signal = is_hard_silence
@@ -1357,7 +1380,7 @@ impl JokerState {
                     flip_x: self.flip_x,
                     desaturate: 0.0,
                 };
-                draw_sprite_deformed(buf, w, h, mask, rgb_b, rgb_b, 1.0, gp);
+                draw_sprite_deformed(buf, w, h, mask, rgb_b, rgb_b, 1.0, gp, false);
             }
         }
 
@@ -1377,7 +1400,94 @@ impl JokerState {
             flip_x: self.flip_x,
             desaturate,
         };
-        draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, main_params);
+        draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, main_params, false);
+    }
+
+    /// Draws a compact floating Joker badge along the EdgeAura ribbon (premultiplied alpha safe).
+    pub fn draw_edge_aura(
+        &self,
+        buf: &mut [u32],
+        w: usize,
+        h: usize,
+        scale_f: f32,
+        pal: Palette,
+        avoid_span: Option<(f32, f32)>,
+    ) {
+        if w < 120 || h < 28 || buf.len() < w * h {
+            return;
+        }
+        let base_h = (36.0 * scale_f).min((h as f32 - 8.0 * scale_f).max(18.0));
+        let base_w = base_h * (JOKER_W as f32 / JOKER_H as f32);
+        let pad_x = (base_w * 0.6 + 18.0 * scale_f).min(w as f32 * 0.25);
+        let mut cx = pad_x + self.edge_x.clamp(0.0, 1.0) * (w as f32 - pad_x * 2.0).max(1.0);
+        if let Some((al, ar)) = avoid_span {
+            let safe_l = al - base_w * 0.7;
+            let safe_r = ar + base_w * 0.7;
+            if cx > safe_l && cx < safe_r {
+                cx = if (cx - safe_l).abs() <= (safe_r - cx).abs() {
+                    safe_l.max(pad_x)
+                } else {
+                    safe_r.min(w as f32 - pad_x)
+                };
+            }
+        }
+        let bounce = (self.beat_pulse * 4.5 + self.drop_level * 3.0) * scale_f;
+        let cy = (h as f32 - base_h * 0.56 - 4.0 * scale_f - bounce).max(base_h * 0.5);
+        let zoom = (1.0 + self.beat_pulse * 0.08 + self.drop_level * 0.10 - self.idle_sadness * 0.08)
+            .clamp(0.84, 1.24);
+
+        let glow_strength = (self.drop_level * 0.20 + self.beat_pulse * 0.12)
+            .min(0.28)
+            * (1.0 - self.idle_sadness * 0.85).clamp(0.0, 1.0);
+        if glow_strength > 0.03 {
+            let rx = base_w * zoom * 0.85;
+            let ry = base_h * zoom * 0.72;
+            let gx0 = (cx - rx).floor().max(0.0) as i32;
+            let gx1 = (cx + rx).ceil().min(w as f32 - 1.0) as i32;
+            let gy0 = (cy - ry).floor().max(0.0) as i32;
+            let gy1 = (cy + ry).ceil().min(h as f32 - 1.0) as i32;
+            for py in gy0..=gy1 {
+                let ny = (py as f32 + 0.5 - cy) / ry.max(1.0);
+                for px in gx0..=gx1 {
+                    let nx = (px as f32 + 0.5 - cx) / rx.max(1.0);
+                    let d2 = nx * nx + ny * ny;
+                    if d2 < 1.0 {
+                        let f = 1.0 - d2;
+                        blend_premul_px(buf, w, h, px, py, pal.accent, f * f * glow_strength);
+                    }
+                }
+            }
+        }
+
+        let mask = oval_alpha_mask();
+        let rgb_a = self.face_rgb(self.prev_face);
+        let rgb_b = self.face_rgb(self.current_face);
+        let mix_b = if self.prev_face == self.current_face {
+            1.0
+        } else {
+            self.face_blend.clamp(0.0, 1.0)
+        };
+        let params = DeformParams {
+            cx,
+            cy,
+            base_w,
+            base_h,
+            sx: zoom,
+            sy: zoom,
+            angle: (self.angle * 0.45).clamp(-0.28, 0.28),
+            shear_x: self.shear_x * 0.35,
+            persp_y: 0.0,
+            bulge: 0.0,
+            opacity: 0.94,
+            tint: None,
+            flip_x: self.edge_dir > 0.0,
+            desaturate: if self.switch_cfg.pause_desaturate {
+                self.idle_sadness * 0.55
+            } else {
+                0.0
+            },
+        };
+        draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, params, true);
     }
 }
 
@@ -1403,6 +1513,7 @@ fn sample_bilinear_rgb(rgb: &[u8], idx: [usize; 4], w: [f32; 4]) -> (f32, f32, f
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_sprite_deformed(
     buf: &mut [u32],
     w: usize,
@@ -1412,6 +1523,7 @@ fn draw_sprite_deformed(
     rgb_b: &[u8],
     mix_b: f32,
     p: DeformParams,
+    premul: bool,
 ) {
     let dw = (p.base_w * p.sx).max(4.0);
     let dh = (p.base_h * p.sy).max(4.0);
@@ -1538,7 +1650,11 @@ fn draw_sprite_deformed(
                 Some((tc, amount)) => lerp_rgb(raw, tc, amount),
                 None => raw,
             };
-            blend_px(buf, w, h, px, py, col, m * p.opacity);
+            if premul {
+                blend_premul_px(buf, w, h, px, py, col, m * p.opacity);
+            } else {
+                blend_px(buf, w, h, px, py, col, m * p.opacity);
+            }
         }
     }
 }
