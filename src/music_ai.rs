@@ -632,7 +632,6 @@ impl MusicAi {
             lufs_ring: [0.0; LUFS_LONG_HOPS],
             lufs_head: 0,
             lufs_count: 0,
-            last_lufs_db: -60.0,
             side_ratio: 0.0,
             prev_log_1: [0.0; LOG_BINS],
             prev_log_2: [0.0; LOG_BINS],
