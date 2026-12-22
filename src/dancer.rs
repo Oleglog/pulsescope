@@ -456,10 +456,6 @@ impl DancerState {
         };
     }
 
-    pub fn anchor_t(&self) -> f32 {
-        self.anchor_t
-    }
-
     pub fn is_grabbed(&self) -> bool {
         self.grabbed
     }
@@ -580,7 +576,12 @@ impl DancerState {
         let p = power.clamp(0.35, 1.5);
         let dx = if dir_x.abs() < 0.15 { 1.0 } else { dir_x.signum() };
         self.hop_vy = self.hop_vy.max(115.0 + 115.0 * p);
-        self.toss_vx_norm = (self.toss_vx_norm + dx * (0.55 + 0.85 * p)).clamp(-2.8, 2.8);
+        let impulse = dx * (0.55 + 0.85 * p);
+        self.toss_vx_norm = if self.toss_vx_norm * dx < 0.0 {
+            ((-self.toss_vx_norm * 0.5).abs().max(impulse.abs()) * dx).clamp(-2.8, 2.8)
+        } else {
+            (self.toss_vx_norm + impulse).clamp(-2.8, 2.8)
+        };
         self.flipped = !self.flipped;
         self.squash_pulse = 0.78;
         self.impact_flash = 1.0;

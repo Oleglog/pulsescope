@@ -83,10 +83,6 @@ impl FxState {
         }
     }
 
-    pub fn update(&mut self, dt: f32, bass: f32, energy: f32) {
-        self.update_with_ai(dt, bass, energy, VizAiFx::default());
-    }
-
     pub fn update_with_ai(&mut self, dt: f32, bass: f32, energy: f32, ai: VizAiFx) {
         let boost = 1.0 + bass * 3.8 + energy * 1.4 + ai.drop * 1.6 + ai.kick_pulse * 0.9;
         for p in &mut self.particles {
@@ -1338,7 +1334,7 @@ mod tests {
             peaks[i] = (bands[i] + 0.1).min(1.0);
         }
         let mut fx = FxState::new();
-        fx.update(0.016, 0.6, 0.5);
+        fx.update_with_ai(0.016, 0.6, 0.5, VizAiFx::default());
 
         let modes = [
             VizMode::Bars,
@@ -1399,7 +1395,7 @@ mod tests {
             peaks[i] = (bands[i] + 0.08).min(1.0);
         }
         let mut fx = FxState::new();
-        fx.update(0.016, 0.7, 0.6);
+        fx.update_with_ai(0.016, 0.7, 0.6, VizAiFx::default());
 
         for mode in [
             VizMode::Bars,

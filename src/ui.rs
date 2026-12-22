@@ -1699,7 +1699,9 @@ fn tick_frame(hwnd: HWND) -> f32 {
                         (1.0, -0.4)
                     };
                     let power = state.joker.impact_power();
-                    state.joker.on_character_collision(nx, ny, power);
+                    if !state.joker.is_grabbed() {
+                        state.joker.on_character_collision(nx, ny, power);
+                    }
                     state.dancer.on_character_collision(-nx, power);
                     state.collision_cd = 0.32;
                 }
