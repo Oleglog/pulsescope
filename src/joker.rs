@@ -241,6 +241,64 @@ pub struct JokerState {
     shake_x: f32,
     shake_y: f32,
     trail: [(f32, f32, f32); 2],
+
+    grabbed: bool,
+    grab_offset_x: f32,
+    grab_offset_y: f32,
+    grab_last_px: f32,
+    grab_last_py: f32,
+    grab_vel_x: f32,
+    grab_vel_y: f32,
+    grab_moved_px: f32,
+    fling_timer: f32,
+    fling_vx: f32,
+    fling_vy: f32,
+}
+
+struct JokerBounds {
+    min_cx: f32,
+    max_cx: f32,
+    min_cy: f32,
+    max_cy: f32,
+    base_w: f32,
+    base_h: f32,
+    pad_x: f32,
+    top_bound: f32,
+    bot_bound: f32,
+    compact: bool,
+}
+
+fn layout_bounds(w: usize, h: usize, scale_f: f32) -> JokerBounds {
+    let wf = w as f32;
+    let hf = h as f32;
+    let compact = hf < 150.0 * scale_f;
+    let base_h = if compact {
+        (hf * 0.62).clamp(44.0 * scale_f, 76.0 * scale_f)
+    } else {
+        (hf * 0.44).clamp(66.0 * scale_f, 168.0 * scale_f)
+    };
+    let base_w = base_h * (JOKER_W as f32 / JOKER_H as f32);
+
+    let pad_x = (if compact { 8.0 } else { 14.0 }) * scale_f;
+    let top_bound = (if compact { 20.0 } else { 32.0 }) * scale_f;
+    let bot_bound = (if compact { 8.0 } else { 16.0 }) * scale_f;
+
+    let min_cx = (pad_x + base_w * 0.5).min(wf * 0.5);
+    let max_cx = (wf - pad_x - base_w * 0.5).max(min_cx);
+    let min_cy = (top_bound + base_h * 0.5).min(hf * 0.5);
+    let max_cy = (hf - bot_bound - base_h * 0.5).max(min_cy);
+    JokerBounds {
+        min_cx,
+        max_cx,
+        min_cy,
+        max_cy,
+        base_w,
+        base_h,
+        pad_x,
+        top_bound,
+        bot_bound,
+        compact,
+    }
 }
 
 impl JokerState {
@@ -312,7 +370,175 @@ impl JokerState {
             shake_x: 0.0,
             shake_y: 0.0,
             trail: [(0.5, 0.54, 0.0); 2],
+            grabbed: false,
+            grab_offset_x: 0.0,
+            grab_offset_y: 0.0,
+            grab_last_px: 0.0,
+            grab_last_py: 0.0,
+            grab_vel_x: 0.0,
+            grab_vel_y: 0.0,
+            grab_moved_px: 0.0,
+            fling_timer: 0.0,
+            fling_vx: 0.0,
+            fling_vy: 0.0,
         }
+    }
+
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed
+    }
+
+    pub fn screen_center_radius(&self, w: usize, h: usize, scale_f: f32) -> (f32, f32, f32) {
+        let b = layout_bounds(w, h, scale_f);
+        let cx = b.min_cx + self.x.clamp(0.0, 1.0) * (b.max_cx - b.min_cx);
+        let cy = b.min_cy + self.y.clamp(0.0, 1.0) * (b.max_cy - b.min_cy);
+        let zoom_pull = (self.cam_zoom * 0.45).clamp(0.0, 0.65);
+        let cx = cx + (w as f32 * 0.5 - cx) * zoom_pull;
+        let cy = cy + (h as f32 * 0.52 - cy) * zoom_pull;
+        (cx, cy, b.base_w.max(b.base_h) * 0.48)
+    }
+
+    pub fn hit_test(&self, px: f32, py: f32, w: usize, h: usize, scale_f: f32) -> bool {
+        let (cx, cy, r) = self.screen_center_radius(w, h, scale_f);
+        let dx = px - cx;
+        let dy = py - cy;
+        dx * dx + dy * dy <= r * r
+    }
+
+    pub fn impact_power(&self) -> f32 {
+        let fling_speed = if self.fling_timer > 0.0 {
+            (self.fling_vx * self.fling_vx + self.fling_vy * self.fling_vy).sqrt() * 0.45
+        } else {
+            0.0
+        };
+        let grab_speed = if self.grabbed {
+            (self.grab_vel_x * self.grab_vel_x + self.grab_vel_y * self.grab_vel_y).sqrt() / 700.0
+        } else {
+            0.0
+        };
+        self.speed_smooth
+            .max(fling_speed)
+            .max(grab_speed)
+            .clamp(0.35, 1.5)
+    }
+
+    pub fn begin_grab(&mut self, px: f32, py: f32, w: usize, h: usize, scale_f: f32) {
+        let (cx, cy, _) = self.screen_center_radius(w, h, scale_f);
+        self.grabbed = true;
+        self.fling_timer = 0.0;
+        self.grab_offset_x = cx - px;
+        self.grab_offset_y = cy - py;
+        self.grab_last_px = px;
+        self.grab_last_py = py;
+        self.grab_vel_x = 0.0;
+        self.grab_vel_y = 0.0;
+        self.grab_moved_px = 0.0;
+        self.squash_vel -= 3.5;
+        self.bulge_vel += 2.5;
+    }
+
+    pub fn drag_to(&mut self, px: f32, py: f32, dt: f32, w: usize, h: usize, scale_f: f32) {
+        if !self.grabbed {
+            return;
+        }
+        let dt = dt.clamp(0.004, 0.08);
+        let dx = px - self.grab_last_px;
+        let dy = py - self.grab_last_py;
+        self.grab_last_px = px;
+        self.grab_last_py = py;
+        self.grab_moved_px += (dx * dx + dy * dy).sqrt();
+
+        let ivx = dx / dt;
+        let ivy = dy / dt;
+        self.grab_vel_x += (ivx - self.grab_vel_x) * 0.45;
+        self.grab_vel_y += (ivy - self.grab_vel_y) * 0.45;
+
+        let b = layout_bounds(w, h, scale_f);
+        let span_x = (b.max_cx - b.min_cx).max(1.0);
+        let span_y = (b.max_cy - b.min_cy).max(1.0);
+        self.x = ((px + self.grab_offset_x - b.min_cx) / span_x).clamp(0.0, 1.0);
+        self.y = ((py + self.grab_offset_y - b.min_cy) / span_y).clamp(0.0, 1.0);
+
+        self.ang_vel -= (ivx * 0.004).clamp(-14.0, 14.0);
+        self.shear_vel += (ivx * 0.0012).clamp(-6.0, 6.0);
+        let speed_px = (ivx * ivx + ivy * ivy).sqrt();
+        if speed_px > 900.0 {
+            self.squash_vel += 3.2;
+            self.bulge_vel += 2.4;
+            self.wall_bonk = self.wall_bonk.max(0.7);
+        }
+    }
+
+    pub fn end_grab(&mut self, w: usize, h: usize, scale_f: f32) {
+        if !self.grabbed {
+            return;
+        }
+        self.grabbed = false;
+        if self.grab_moved_px < 6.0 * scale_f {
+            // Quick click BONK
+            self.squash_vel += 9.5;
+            self.spin_boost += self.bob_dir * TAU;
+            self.bulge_vel += 5.5;
+            self.wall_bonk = 1.0;
+            self.bob_dir = -self.bob_dir;
+            self.flip_x = !self.flip_x;
+            return;
+        }
+        let b = layout_bounds(w, h, scale_f);
+        let span_x = (b.max_cx - b.min_cx).max(40.0);
+        let span_y = (b.max_cy - b.min_cy).max(30.0);
+        let nvx = (self.grab_vel_x / span_x).clamp(-5.5, 5.5);
+        let nvy = (self.grab_vel_y / span_y).clamp(-5.5, 5.5);
+        let mag = (nvx * nvx + nvy * nvy).sqrt();
+        if mag > 0.35 {
+            self.fling_vx = nvx;
+            self.fling_vy = nvy;
+            self.fling_timer = 1.35;
+            self.vx = nvx / mag;
+            self.vy = nvy / mag;
+            self.speed_smooth = self.speed_smooth.max(mag.min(3.2));
+            self.spin_boost += (if nvx >= 0.0 { 1.0 } else { -1.0 }) * TAU * (mag * 0.4).min(1.8);
+            self.squash_vel -= (mag * 1.4).min(5.5);
+        }
+    }
+
+    pub fn on_character_collision(&mut self, nx: f32, ny: f32, power: f32) {
+        let nlen = (nx * nx + ny * ny).sqrt().max(0.001);
+        let ux = nx / nlen;
+        let uy = ny / nlen;
+        let p = power.clamp(0.35, 1.5);
+
+        let dot_v = self.vx * ux + self.vy * uy;
+        if dot_v < 0.0 {
+            self.vx -= 2.0 * dot_v * ux;
+            self.vy -= 2.0 * dot_v * uy;
+        } else {
+            self.vx = ux;
+            self.vy = uy;
+        }
+        let vm = (self.vx * self.vx + self.vy * self.vy).sqrt().max(0.001);
+        self.vx /= vm;
+        self.vy /= vm;
+
+        if self.fling_timer > 0.0 {
+            let dot_f = self.fling_vx * ux + self.fling_vy * uy;
+            if dot_f < 0.0 {
+                self.fling_vx = (self.fling_vx - 1.9 * dot_f * ux).clamp(-5.5, 5.5);
+                self.fling_vy = (self.fling_vy - 1.9 * dot_f * uy).clamp(-5.5, 5.5);
+            } else {
+                self.fling_vx = (self.fling_vx + ux * (1.2 + p)).clamp(-5.5, 5.5);
+                self.fling_vy = (self.fling_vy + uy * (1.2 + p)).clamp(-5.5, 5.5);
+            }
+            self.fling_timer = self.fling_timer.max(0.65);
+        }
+
+        self.x = (self.x + ux * 0.03).clamp(0.0, 1.0);
+        self.y = (self.y + uy * 0.03).clamp(0.0, 1.0);
+        self.wall_bonk = 1.0;
+        self.spin_boost += self.bob_dir * TAU * (0.45 + 0.45 * p);
+        self.squash_vel += 5.0 + 3.5 * p;
+        self.bulge_vel += 4.5;
+        self.bob_dir = -self.bob_dir;
     }
 
     pub fn set_switch_config(&mut self, cfg: JokerSwitchConfig) {
@@ -772,7 +998,40 @@ impl JokerState {
         let mut hit_x = false;
         let mut hit_y = false;
 
-        if in_buildup {
+        if self.grabbed {
+            // Position is driven directly by the user cursor while grabbed.
+        } else if self.fling_timer > 0.0 {
+            self.fling_timer = (self.fling_timer - dt).max(0.0);
+            self.x += self.fling_vx * dt;
+            self.y += self.fling_vy * dt;
+            let drag = (-1.6 * dt).exp();
+            self.fling_vx *= drag;
+            self.fling_vy *= drag;
+            if self.x <= 0.0 {
+                self.x = 0.0;
+                self.fling_vx = self.fling_vx.abs() * 0.86;
+                hit_x = true;
+            } else if self.x >= 1.0 {
+                self.x = 1.0;
+                self.fling_vx = -self.fling_vx.abs() * 0.86;
+                hit_x = true;
+            }
+            if self.y <= 0.0 {
+                self.y = 0.0;
+                self.fling_vy = self.fling_vy.abs() * 0.86;
+                hit_y = true;
+            } else if self.y >= 1.0 {
+                self.y = 1.0;
+                self.fling_vy = -self.fling_vy.abs() * 0.86;
+                hit_y = true;
+            }
+            let mag = (self.fling_vx * self.fling_vx + self.fling_vy * self.fling_vy).sqrt();
+            if mag > 0.05 {
+                self.vx = self.fling_vx / mag;
+                self.vy = self.fling_vy / mag;
+                self.speed_smooth = self.speed_smooth.max(mag.min(3.5));
+            }
+        } else if in_buildup {
             let pull = if active_audio && t.pre_drop_armed {
                 1.0 - (-2.8 * dt).exp()
             } else {
@@ -846,7 +1105,7 @@ impl JokerState {
 
         self.x = self.x.clamp(0.0, 1.0);
         self.y = self.y.clamp(0.0, 1.0);
-        if is_idle_signal && self.idle_sadness > 0.05 {
+        if !self.grabbed && is_idle_signal && self.idle_sadness > 0.05 {
             self.y += (0.84 - self.y) * (1.0 - (-1.9 * dt).exp()) * self.idle_sadness;
             self.y = self.y.clamp(0.0, 1.0);
         }
@@ -989,22 +1248,10 @@ impl JokerState {
         }
         let wf = w as f32;
         let hf = h as f32;
-        let compact = hf < 150.0 * scale_f;
-        let base_h = if compact {
-            (hf * 0.62).clamp(44.0 * scale_f, 76.0 * scale_f)
-        } else {
-            (hf * 0.44).clamp(66.0 * scale_f, 168.0 * scale_f)
-        };
-        let base_w = base_h * (JOKER_W as f32 / JOKER_H as f32);
-
-        let pad_x = (if compact { 8.0 } else { 14.0 }) * scale_f;
-        let top_bound = (if compact { 20.0 } else { 32.0 }) * scale_f;
-        let bot_bound = (if compact { 8.0 } else { 16.0 }) * scale_f;
-
-        let min_cx = (pad_x + base_w * 0.5).min(wf * 0.5);
-        let max_cx = (wf - pad_x - base_w * 0.5).max(min_cx);
-        let min_cy = (top_bound + base_h * 0.5).min(hf * 0.5);
-        let max_cy = (hf - bot_bound - base_h * 0.5).max(min_cy);
+        let b = layout_bounds(w, h, scale_f);
+        let (base_w, base_h, compact) = (b.base_w, b.base_h, b.compact);
+        let (pad_x, top_bound, bot_bound) = (b.pad_x, b.top_bound, b.bot_bound);
+        let (min_cx, max_cx, min_cy, max_cy) = (b.min_cx, b.max_cx, b.min_cy, b.max_cy);
 
         let to_px = |nx: f32, ny: f32| -> (f32, f32) {
             (
@@ -1622,5 +1869,46 @@ mod tests {
         assert_eq!(count, 1);
         assert_ne!(j.face_rgb(JokerFace::Drop), JokerFace::Drop.builtin_rgb());
         assert_eq!(j.face_rgb(JokerFace::Idle), JokerFace::Idle.builtin_rgb());
+    }
+
+    #[test]
+    fn grab_shake_fling_bonk_and_collision() {
+        let mut j = JokerState::new();
+        let (cx, cy, r) = j.screen_center_radius(660, 250, 1.0);
+        assert!(j.hit_test(cx, cy, 660, 250, 1.0));
+        assert!(!j.hit_test(cx + r * 2.5, cy, 660, 250, 1.0));
+
+        // Quick click BONK
+        let prev_flip = j.flip_x;
+        j.begin_grab(cx, cy, 660, 250, 1.0);
+        assert!(j.is_grabbed());
+        j.end_grab(660, 250, 1.0);
+        assert!(!j.is_grabbed());
+        assert_eq!(j.flip_x, !prev_flip);
+        assert!(j.spin_boost.abs() > 1.0);
+
+        // Drag & fast fling
+        let start_x = j.x;
+        j.begin_grab(cx, cy, 660, 250, 1.0);
+        j.drag_to(cx + 80.0, cy - 10.0, 0.02, 660, 250, 1.0);
+        j.drag_to(cx + 160.0, cy - 20.0, 0.02, 660, 250, 1.0);
+        j.end_grab(660, 250, 1.0);
+        assert!(j.fling_timer > 0.5);
+        assert!(j.x > start_x);
+
+        let tel = MusicTelemetry {
+            music_confidence: 0.8,
+            ..Default::default()
+        };
+        let after_drag_x = j.x;
+        j.update(0.03, &tel, true);
+        assert!(j.x != after_drag_x);
+
+        // Character collision pushes Joker away along normal
+        j.fling_vx = -2.0;
+        j.on_character_collision(1.0, 0.0, 1.0);
+        assert!(j.vx > 0.0);
+        assert!(j.fling_vx > 0.0);
+        assert_eq!(j.wall_bonk, 1.0);
     }
 }

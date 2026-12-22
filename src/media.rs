@@ -1,12 +1,15 @@
+use crate::theme::{hsv_to_rgb, rgb_to_hsv, CustomColors};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Storage::Streams::{DataReader, IInputStream};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{
@@ -15,6 +18,13 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaCommand {
+    Prev,
+    PlayPause,
+    Next,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaInfo {
@@ -28,6 +38,7 @@ pub struct MediaInfo {
     pub duration_ms: u64,
     pub timeline_ts_ms: u64,
     pub process_id: Option<u32>,
+    pub cover_colors: Option<CustomColors>,
 }
 
 const FILETIME_EPOCH_OFFSET_100NS: i64 = 116_444_736_000_000_000;
@@ -132,6 +143,7 @@ impl Default for MediaInfo {
             duration_ms: 0,
             timeline_ts_ms: 0,
             process_id: None,
+            cover_colors: None,
         }
     }
 }
@@ -370,20 +382,150 @@ pub fn select_best_session(
         .unwrap_or_default()
 }
 
+pub fn extract_cover_palette(rgba: &[u8], w: u32, h: u32) -> Option<CustomColors> {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || rgba.len() < wu * hu * 4 {
+        return None;
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Bucket {
+        weight: f32,
+        sin_sum: f32,
+        cos_sum: f32,
+        sat_sum: f32,
+        val_sum: f32,
+    }
+
+    let mut buckets = [Bucket::default(); 12];
+    let step_x = (wu / 32).max(1);
+    let step_y = (hu / 32).max(1);
+
+    let mut y = 0usize;
+    while y < hu {
+        let row = y * wu * 4;
+        let mut x = 0usize;
+        while x < wu {
+            let idx = row + x * 4;
+            let a = rgba[idx + 3];
+            if a >= 128 {
+                let r = rgba[idx];
+                let g = rgba[idx + 1];
+                let b = rgba[idx + 2];
+                let (hue, sat, val) = rgb_to_hsv((r, g, b));
+                if val >= 0.14 && !(val > 0.96 && sat < 0.10) && sat >= 0.12 {
+                    let wt = sat.powf(1.4) * (0.25 + 0.75 * val);
+                    let bi = ((hue / 30.0).floor() as usize).min(11);
+                    let rad = hue.to_radians();
+                    let bk = &mut buckets[bi];
+                    bk.weight += wt;
+                    bk.sin_sum += rad.sin() * wt;
+                    bk.cos_sum += rad.cos() * wt;
+                    bk.sat_sum += sat * wt;
+                    bk.val_sum += val * wt;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    let mut ranked: Vec<(f32, f32, f32, f32)> = buckets
+        .iter()
+        .filter(|b| b.weight > 0.01)
+        .map(|b| {
+            let hue = b.sin_sum.atan2(b.cos_sum).to_degrees().rem_euclid(360.0);
+            let sat = (b.sat_sum / b.weight).clamp(0.58, 0.92);
+            let val = (b.val_sum / b.weight).clamp(0.76, 0.98);
+            (b.weight, hue, sat, val)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let Some(&(top_w, h_b, s_b, v_b)) = ranked.first() else {
+        return Some(CustomColors {
+            stop_a: (148, 163, 184),
+            stop_b: (203, 213, 225),
+            stop_c: (125, 211, 252),
+        });
+    };
+    if top_w < 0.5 {
+        return Some(CustomColors {
+            stop_a: (148, 163, 184),
+            stop_b: (203, 213, 225),
+            stop_c: (125, 211, 252),
+        });
+    }
+
+    let hue_dist = |a: f32, b: f32| -> f32 {
+        let d = (a - b).abs().rem_euclid(360.0);
+        d.min(360.0 - d)
+    };
+
+    let (h_a, s_a, v_a) = ranked
+        .iter()
+        .skip(1)
+        .find(|&&(_, h, _, _)| hue_dist(h, h_b) >= 38.0)
+        .map(|&(_, h, s, v)| (h, s, v))
+        .unwrap_or(((h_b - 42.0).rem_euclid(360.0), s_b, (v_b * 0.95).clamp(0.76, 0.98)));
+
+    let (h_c, s_c, v_c) = ranked
+        .iter()
+        .skip(1)
+        .find(|&&(_, h, _, _)| hue_dist(h, h_b) >= 38.0 && hue_dist(h, h_a) >= 38.0)
+        .map(|&(_, h, s, v)| (h, s, v))
+        .unwrap_or(((h_b + 48.0).rem_euclid(360.0), (s_b * 0.94).clamp(0.58, 0.92), v_b));
+
+    Some(CustomColors {
+        stop_a: hsv_to_rgb(h_a, s_a, v_a),
+        stop_b: hsv_to_rgb(h_b, s_b, v_b),
+        stop_c: hsv_to_rgb(h_c, s_c, v_c),
+    })
+}
+
+fn read_thumbnail_palette(
+    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<CustomColors> {
+    let thumb = props.Thumbnail().ok()?;
+    let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return None;
+    }
+    let input: IInputStream = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    let _ = reader.LoadAsync(size as u32).ok()?.get().ok()?;
+    let avail = reader.UnconsumedBufferLength().ok()? as usize;
+    if avail == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; avail];
+    reader.ReadBytes(&mut bytes).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    extract_cover_palette(img.as_raw(), img.width(), img.height())
+}
+
 pub struct MediaMonitor {
     raw: Arc<Mutex<RawPoll>>,
+    cmd_tx: mpsc::Sender<(MediaCommand, Option<String>)>,
 }
 
 impl MediaMonitor {
     pub fn start() -> Self {
         let raw = Arc::new(Mutex::new(RawPoll::default()));
         let shared = Arc::clone(&raw);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let _ = thread::Builder::new()
             .name("pulsescope-smtc".to_string())
-            .spawn(move || poll_loop(shared));
+            .spawn(move || poll_loop(shared, cmd_rx));
 
-        Self { raw }
+        Self { raw, cmd_tx }
+    }
+
+    pub fn send_command(&self, cmd: MediaCommand, target_app: Option<String>) {
+        let _ = self.cmd_tx.send((cmd, target_app));
     }
 
     pub fn snapshot(&self, preferred_app: Option<&str>) -> MediaSnapshot {
@@ -407,6 +549,7 @@ fn read_session(
     visible_ranks: &[String],
     app_pids: &HashMap<String, u32>,
     anchors: &mut HashMap<String, TimelineAnchor>,
+    cover_cache: &mut HashMap<String, Option<CustomColors>>,
 ) -> MediaInfo {
     let aumid = session
         .SourceAppUserModelId()
@@ -428,10 +571,12 @@ fn read_session(
         .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false);
 
-    let (title, artist) = session
+    let media_props = session
         .TryGetMediaPropertiesAsync()
         .ok()
-        .and_then(|op| op.get().ok())
+        .and_then(|op| op.get().ok());
+    let (title, artist) = media_props
+        .as_ref()
         .map(|props| {
             let t = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
             let a = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
@@ -461,6 +606,20 @@ fn read_session(
 
     let anchor_key = app_name.to_lowercase();
     let track_key = format!("{}||{}", artist.trim().to_lowercase(), title.trim().to_lowercase());
+    let cover_colors = if !title.trim().is_empty() || !artist.trim().is_empty() {
+        if let Some(&cached) = cover_cache.get(&track_key) {
+            cached
+        } else {
+            let extracted = media_props.as_ref().and_then(read_thumbnail_palette);
+            if cover_cache.len() > 64 {
+                cover_cache.clear();
+            }
+            cover_cache.insert(track_key.clone(), extracted);
+            extracted
+        }
+    } else {
+        None
+    };
     let (position_ms, timeline_ts_ms, next_anchor) = resolve_timeline(
         anchors.get(&anchor_key),
         &track_key,
@@ -484,10 +643,46 @@ fn read_session(
         duration_ms,
         timeline_ts_ms,
         process_id,
+        cover_colors,
     }
 }
 
-fn poll_once(anchors: &mut HashMap<String, TimelineAnchor>) -> Option<RawPoll> {
+fn execute_media_command(cmd: MediaCommand, target_app: Option<&str>) {
+    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
+        return;
+    };
+    let Ok(manager) = op.get() else {
+        return;
+    };
+    let mut target: Option<GlobalSystemMediaTransportControlsSession> = None;
+    if let Some(pref) = target_app.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(list) = manager.GetSessions() {
+            for s in list {
+                let name = s
+                    .SourceAppUserModelId()
+                    .map(|id| friendly_app_name(&id.to_string_lossy()))
+                    .unwrap_or_default();
+                if name.eq_ignore_ascii_case(pref) {
+                    target = Some(s);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(session) = target.or_else(|| manager.GetCurrentSession().ok()) else {
+        return;
+    };
+    let _ = match cmd {
+        MediaCommand::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
+        MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.get()),
+        MediaCommand::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
+    };
+}
+
+fn poll_once(
+    anchors: &mut HashMap<String, TimelineAnchor>,
+    cover_cache: &mut HashMap<String, Option<CustomColors>>,
+) -> Option<RawPoll> {
     let scan = collect_window_app_info();
 
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
@@ -504,7 +699,13 @@ fn poll_once(anchors: &mut HashMap<String, TimelineAnchor>) -> Option<RawPoll> {
     let mut sessions = Vec::new();
     if let Ok(list) = manager.GetSessions() {
         for session in list {
-            let info = read_session(&session, &scan.visible_ranks, &scan.app_pids, anchors);
+            let info = read_session(
+                &session,
+                &scan.visible_ranks,
+                &scan.app_pids,
+                anchors,
+                cover_cache,
+            );
             if !info.app_name.is_empty() || !info.title.is_empty() {
                 sessions.push(info);
             }
@@ -513,7 +714,13 @@ fn poll_once(anchors: &mut HashMap<String, TimelineAnchor>) -> Option<RawPoll> {
 
     if sessions.is_empty() {
         if let Ok(session) = manager.GetCurrentSession() {
-            let info = read_session(&session, &scan.visible_ranks, &scan.app_pids, anchors);
+            let info = read_session(
+                &session,
+                &scan.visible_ranks,
+                &scan.app_pids,
+                anchors,
+                cover_cache,
+            );
             if !info.app_name.is_empty() || !info.title.is_empty() {
                 sessions.push(info);
             }
@@ -526,18 +733,32 @@ fn poll_once(anchors: &mut HashMap<String, TimelineAnchor>) -> Option<RawPoll> {
     })
 }
 
-fn poll_loop(shared: Arc<Mutex<RawPoll>>) {
+fn poll_loop(
+    shared: Arc<Mutex<RawPoll>>,
+    cmd_rx: mpsc::Receiver<(MediaCommand, Option<String>)>,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
     let mut anchors: HashMap<String, TimelineAnchor> = HashMap::new();
+    let mut cover_cache: HashMap<String, Option<CustomColors>> = HashMap::new();
     loop {
-        let next = poll_once(&mut anchors).unwrap_or_default();
+        let next = poll_once(&mut anchors, &mut cover_cache).unwrap_or_default();
         if let Ok(mut guard) = shared.lock() {
             *guard = next;
         }
-        thread::sleep(Duration::from_millis(400));
+        match cmd_rx.recv_timeout(Duration::from_millis(400)) {
+            Ok((cmd, target_app)) => {
+                execute_media_command(cmd, target_app.as_deref());
+                while let Ok((c2, t2)) = cmd_rx.try_recv() {
+                    execute_media_command(c2, t2.as_deref());
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
@@ -681,5 +902,30 @@ mod tests {
             base_ft + 25_000 * 10_000,
         );
         assert_eq!((r_pos, r_ts), (15_000, 26_000));
+    }
+
+    #[test]
+    fn extract_cover_palette_handles_vivid_and_grayscale_images() {
+        assert_eq!(extract_cover_palette(&[], 0, 0), None);
+
+        let w = 16u32;
+        let h = 16u32;
+        let mut vivid = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if x < 10 && y < 12 {
+                    vivid.extend_from_slice(&[240, 50, 120, 255]); // vivid magenta-red
+                } else {
+                    vivid.extend_from_slice(&[35, 200, 245, 255]); // vivid cyan
+                }
+            }
+        }
+        let pal = extract_cover_palette(&vivid, w, h).expect("vivid palette");
+        assert_ne!(pal.stop_a, pal.stop_b);
+        assert_ne!(pal.stop_b, pal.stop_c);
+
+        let gray: Vec<u8> = [120u8, 120, 120, 255].repeat((w * h) as usize);
+        let gray_pal = extract_cover_palette(&gray, w, h).expect("grayscale fallback");
+        assert_eq!(gray_pal.stop_b, (203, 213, 225));
     }
 }

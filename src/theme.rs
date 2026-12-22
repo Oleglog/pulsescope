@@ -34,6 +34,7 @@ pub enum PaletteKind {
     Solar,
     Ocean,
     Prism,
+    Cover,
     Custom,
 }
 
@@ -210,6 +211,12 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub show_media: bool,
     #[serde(default = "default_true")]
+    pub show_media_controls: bool,
+    #[serde(default = "default_true")]
+    pub fullscreen_autohide: bool,
+    #[serde(default = "default_true")]
+    pub viz_music_ai: bool,
+    #[serde(default = "default_true")]
     pub show_lyrics: bool,
     #[serde(default)]
     pub show_stt: bool,
@@ -235,6 +242,8 @@ pub struct AppSettings {
     pub dancer_kind: DancerKind,
     #[serde(default)]
     pub dancer_side: DancerSide,
+    #[serde(default = "default_one")]
+    pub dancer_pos_x: f32,
     #[serde(default)]
     pub lyrics_offset_ms: i32,
     #[serde(default)]
@@ -251,6 +260,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -259,6 +272,9 @@ impl Default for AppSettings {
             custom_colors: CustomColors::default(),
             opacity_pct: default_opacity_pct(),
             show_media: true,
+            show_media_controls: true,
+            fullscreen_autohide: true,
+            viz_music_ai: true,
             show_lyrics: true,
             show_stt: false,
             stt_provider: SttProvider::Groq,
@@ -272,6 +288,7 @@ impl Default for AppSettings {
             dancer_mode: false,
             dancer_kind: DancerKind::Combo,
             dancer_side: DancerSide::Right,
+            dancer_pos_x: 1.0,
             lyrics_offset_ms: 0,
             music_ai: MusicAiConfig::default(),
             joker_switch: JokerSwitchConfig::default(),
@@ -295,6 +312,7 @@ impl AppSettings {
         };
         let mut s: Self = serde_json::from_str(&data).unwrap_or_default();
         s.opacity_pct = s.opacity_pct.clamp(35, 100);
+        s.dancer_pos_x = s.dancer_pos_x.clamp(0.0, 1.0);
         s.lyrics_offset_ms = s.lyrics_offset_ms.clamp(-3000, 3000);
         s.music_ai.latency_comp_ms = s.music_ai.latency_comp_ms.clamp(0.0, 120.0);
         s.music_ai.music_speech_gate = s.music_ai.music_speech_gate.clamp(0.05, 0.90);
@@ -340,7 +358,8 @@ impl PaletteKind {
             Self::Cyberpunk => Self::Solar,
             Self::Solar => Self::Ocean,
             Self::Ocean => Self::Prism,
-            Self::Prism => Self::Custom,
+            Self::Prism => Self::Cover,
+            Self::Cover => Self::Custom,
             Self::Custom => Self::Aurora,
         }
     }
@@ -401,6 +420,17 @@ impl PaletteKind {
                 stop_a: (255, 90, 140),
                 stop_b: (90, 210, 255),
                 stop_c: (120, 255, 170),
+            },
+            Self::Cover => Palette {
+                bg: lerp_rgb((12, 13, 19), custom.stop_a, 0.08),
+                border: lerp_rgb((58, 62, 78), custom.stop_b, 0.36),
+                text: (244, 246, 252),
+                muted: (152, 158, 178),
+                glow: custom.stop_b,
+                accent: custom.stop_b,
+                stop_a: custom.stop_a,
+                stop_b: custom.stop_b,
+                stop_c: custom.stop_c,
             },
             Self::Custom => Palette {
                 bg: (14, 15, 21),
@@ -535,7 +565,8 @@ mod tests {
         assert_eq!(VizMode::Particles.next(), VizMode::Bars);
 
         assert_eq!(PaletteKind::Aurora.next(), PaletteKind::Cyberpunk);
-        assert_eq!(PaletteKind::Prism.next(), PaletteKind::Custom);
+        assert_eq!(PaletteKind::Prism.next(), PaletteKind::Cover);
+        assert_eq!(PaletteKind::Cover.next(), PaletteKind::Custom);
         assert_eq!(PaletteKind::Custom.next(), PaletteKind::Aurora);
 
         assert_eq!(DancerKind::Combo.next(), DancerKind::Toothless);
@@ -569,6 +600,9 @@ mod tests {
             },
             opacity_pct: 77,
             show_media: false,
+            show_media_controls: false,
+            fullscreen_autohide: false,
+            viz_music_ai: false,
             show_lyrics: true,
             show_stt: true,
             stt_provider: SttProvider::Groq,
@@ -582,6 +616,7 @@ mod tests {
             dancer_mode: true,
             dancer_kind: DancerKind::Breakdance,
             dancer_side: DancerSide::Left,
+            dancer_pos_x: 0.25,
             lyrics_offset_ms: -200,
             music_ai: MusicAiConfig::default(),
             joker_switch: JokerSwitchConfig::default(),

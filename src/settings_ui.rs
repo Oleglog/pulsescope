@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 const BASE_W: i32 = 408;
-const BASE_H: i32 = 568;
+const BASE_H: i32 = 610;
 
 const BG_TOP: (u8, u8, u8) = (20, 22, 30);
 const BG_BOT: (u8, u8, u8) = (15, 16, 23);
@@ -58,6 +58,8 @@ enum HoverTarget {
     JokerReloadBtn,
     DancerKindBtn,
     DancerSideBtn,
+    DancerPackBtn,
+    DancerReloadBtn,
     RandBtn,
     OffsetBox,
     SttProvider(usize),
@@ -100,6 +102,12 @@ fn hit_hover(lay: &TabLayout, active_tab: usize, win_w: i32, win_h: i32, x: i32,
             }
             if lay.dancer_side_btn.contains(x, y) {
                 return HoverTarget::DancerSideBtn;
+            }
+            if lay.dancer_pack_btn.contains(x, y) {
+                return HoverTarget::DancerPackBtn;
+            }
+            if lay.dancer_reload_btn.contains(x, y) {
+                return HoverTarget::DancerReloadBtn;
             }
         }
         1 => {
@@ -185,8 +193,9 @@ struct TabLayout {
     // Tab 0: Effect
     mode_card: BoxRc,
     modes: [BoxRc; 4],
+    tog_viz_ai: BoxRc,
     pal_card: BoxRc,
-    pals: [BoxRc; 6],
+    pals: [BoxRc; 7],
     alpha_card: BoxRc,
     slider_rect: BoxRc,
     tog_joker: BoxRc,
@@ -195,6 +204,8 @@ struct TabLayout {
     tog_dancer: BoxRc,
     dancer_kind_btn: BoxRc,
     dancer_side_btn: BoxRc,
+    dancer_pack_btn: BoxRc,
+    dancer_reload_btn: BoxRc,
     // Tab 1: Colors
     grad_preview: BoxRc,
     swatches: [BoxRc; 3],
@@ -225,6 +236,8 @@ struct TabLayout {
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
     tog_ct: BoxRc,
+    tog_autohide: BoxRc,
+    tog_media_ctrl: BoxRc,
     exit_btn: BoxRc,
 }
 
@@ -261,74 +274,88 @@ impl TabLayout {
         let top = tab_bar.b + s(12);
 
         // Tab 0: Effect
-        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(112) };
+        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(138) };
         let m_inner = inner - s(24);
         let mw = (m_inner - gap) / 2;
         let mx = pad + s(12);
-        let my = mode_card.t + s(32);
+        let my = mode_card.t + s(28);
         let modes = [
-            BoxRc { l: mx, t: my, r: mx + mw, b: my + s(32) },
-            BoxRc { l: mx + mw + gap, t: my, r: mx + m_inner, b: my + s(32) },
-            BoxRc { l: mx, t: my + s(38), r: mx + mw, b: my + s(70) },
-            BoxRc { l: mx + mw + gap, t: my + s(38), r: mx + m_inner, b: my + s(70) },
+            BoxRc { l: mx, t: my, r: mx + mw, b: my + s(30) },
+            BoxRc { l: mx + mw + gap, t: my, r: mx + m_inner, b: my + s(30) },
+            BoxRc { l: mx, t: my + s(36), r: mx + mw, b: my + s(66) },
+            BoxRc { l: mx + mw + gap, t: my + s(36), r: mx + m_inner, b: my + s(66) },
         ];
+        let tog_viz_ai = BoxRc { l: mx, t: my + s(74), r: mx + m_inner, b: my + s(102) };
 
-        let pal_card = BoxRc { l: pad, t: mode_card.b + s(10), r: pad + inner, b: mode_card.b + s(126) };
+        let pal_card = BoxRc { l: pad, t: mode_card.b + s(8), r: pad + inner, b: mode_card.b + s(154) };
         let pw = (m_inner - gap * 2) / 3;
-        let py = pal_card.t + s(32);
+        let py = pal_card.t + s(28);
         let pals = [
-            BoxRc { l: mx, t: py, r: mx + pw, b: py + s(32) },
-            BoxRc { l: mx + pw + gap, t: py, r: mx + pw * 2 + gap, b: py + s(32) },
-            BoxRc { l: mx + (pw + gap) * 2, t: py, r: mx + m_inner, b: py + s(32) },
-            BoxRc { l: mx, t: py + s(40), r: mx + pw, b: py + s(72) },
-            BoxRc { l: mx + pw + gap, t: py + s(40), r: mx + pw * 2 + gap, b: py + s(72) },
-            BoxRc { l: mx + (pw + gap) * 2, t: py + s(40), r: mx + m_inner, b: py + s(72) },
+            BoxRc { l: mx, t: py, r: mx + pw, b: py + s(30) },
+            BoxRc { l: mx + pw + gap, t: py, r: mx + pw * 2 + gap, b: py + s(30) },
+            BoxRc { l: mx + (pw + gap) * 2, t: py, r: mx + m_inner, b: py + s(30) },
+            BoxRc { l: mx, t: py + s(36), r: mx + pw, b: py + s(66) },
+            BoxRc { l: mx + pw + gap, t: py + s(36), r: mx + pw * 2 + gap, b: py + s(66) },
+            BoxRc { l: mx + (pw + gap) * 2, t: py + s(36), r: mx + m_inner, b: py + s(66) },
+            BoxRc { l: mx, t: py + s(72), r: mx + m_inner, b: py + s(106) },
         ];
 
-        let alpha_card = BoxRc { l: pad, t: pal_card.b + s(10), r: pad + inner, b: h - pad };
+        let alpha_card = BoxRc { l: pad, t: pal_card.b + s(8), r: pad + inner, b: h - pad };
         let slider_rect = BoxRc {
             l: mx,
-            t: alpha_card.t + s(32),
+            t: alpha_card.t + s(28),
             r: mx + m_inner,
-            b: alpha_card.t + s(56),
+            b: alpha_card.t + s(48),
         };
         let tog_joker = BoxRc {
             l: mx,
-            t: slider_rect.b + s(10),
+            t: slider_rect.b + s(6),
             r: mx + m_inner,
-            b: slider_rect.b + s(40),
+            b: slider_rect.b + s(32),
         };
         let hw = (m_inner - gap) / 2;
         let joker_pack_btn = BoxRc {
             l: mx,
-            t: tog_joker.b + s(6),
+            t: tog_joker.b + s(4),
             r: mx + hw,
-            b: tog_joker.b + s(34),
+            b: tog_joker.b + s(28),
         };
         let joker_reload_btn = BoxRc {
             l: mx + hw + gap,
-            t: tog_joker.b + s(6),
+            t: tog_joker.b + s(4),
             r: mx + m_inner,
-            b: tog_joker.b + s(34),
+            b: tog_joker.b + s(28),
         };
         let tog_dancer = BoxRc {
             l: mx,
-            t: joker_pack_btn.b + s(8),
+            t: joker_pack_btn.b + s(6),
             r: mx + m_inner,
-            b: joker_pack_btn.b + s(36),
+            b: joker_pack_btn.b + s(32),
         };
         let dkw = (m_inner - gap) * 64 / 100;
         let dancer_kind_btn = BoxRc {
             l: mx,
-            t: tog_dancer.b + s(6),
+            t: tog_dancer.b + s(4),
             r: mx + dkw,
-            b: tog_dancer.b + s(34),
+            b: tog_dancer.b + s(28),
         };
         let dancer_side_btn = BoxRc {
             l: mx + dkw + gap,
-            t: tog_dancer.b + s(6),
+            t: tog_dancer.b + s(4),
             r: mx + m_inner,
-            b: tog_dancer.b + s(34),
+            b: tog_dancer.b + s(28),
+        };
+        let dancer_pack_btn = BoxRc {
+            l: mx,
+            t: dancer_kind_btn.b + s(4),
+            r: mx + hw,
+            b: dancer_kind_btn.b + s(28),
+        };
+        let dancer_reload_btn = BoxRc {
+            l: mx + hw + gap,
+            t: dancer_kind_btn.b + s(4),
+            r: mx + m_inner,
+            b: dancer_kind_btn.b + s(28),
         };
 
         // Tab 1: Colors
@@ -375,11 +402,13 @@ impl TabLayout {
         let source_next = BoxRc { l: source_box.r - aw, t: source_box.t, r: source_box.r, b: source_box.b };
         let tog_media = BoxRc { l: mx, t: source_box.b + s(10), r: mx + m_inner, b: source_box.b + s(38) };
 
-        let win_card = BoxRc { l: pad, t: source_card.b + s(10), r: pad + inner, b: source_card.b + s(144) };
+        let win_card = BoxRc { l: pad, t: source_card.b + s(10), r: pad + inner, b: source_card.b + s(212) };
         let wy = win_card.t + s(32);
         let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(30) };
         let tog_topmost = BoxRc { l: mx, t: wy + s(34), r: mx + m_inner, b: wy + s(64) };
         let tog_ct = BoxRc { l: mx, t: wy + s(68), r: mx + m_inner, b: wy + s(98) };
+        let tog_autohide = BoxRc { l: mx, t: wy + s(102), r: mx + m_inner, b: wy + s(132) };
+        let tog_media_ctrl = BoxRc { l: mx, t: wy + s(136), r: mx + m_inner, b: wy + s(166) };
 
         let exit_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
@@ -391,6 +420,7 @@ impl TabLayout {
             tabs,
             mode_card,
             modes,
+            tog_viz_ai,
             pal_card,
             pals,
             alpha_card,
@@ -401,6 +431,8 @@ impl TabLayout {
             tog_dancer,
             dancer_kind_btn,
             dancer_side_btn,
+            dancer_pack_btn,
+            dancer_reload_btn,
             grad_preview,
             swatches,
             sv_rect,
@@ -428,6 +460,8 @@ impl TabLayout {
             tog_mini,
             tog_topmost,
             tog_ct,
+            tog_autohide,
+            tog_media_ctrl,
             exit_btn,
         }
     }
@@ -506,7 +540,7 @@ struct SettingsState {
     sat: f32,
     val: f32,
     hover: HoverTarget,
-    tog_anim: [f32; 10],
+    tog_anim: [f32; 13],
     drag: DragTarget,
 }
 
@@ -533,7 +567,7 @@ impl SettingsState {
             sat: 0.77,
             val: 0.97,
             hover: HoverTarget::None,
-            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            tog_anim: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             drag: DragTarget::None,
         }
     }
@@ -849,6 +883,7 @@ unsafe fn present_settings() {
             PaletteKind::Ocean,
             PaletteKind::Prism,
             PaletteKind::Custom,
+            PaletteKind::Cover,
         ];
         let mode_vals = [VizMode::Bars, VizMode::Mirror, VizMode::Radial, VizMode::Particles];
 
@@ -863,9 +898,11 @@ unsafe fn present_settings() {
                     let bcol = if on { ACCENT } else { BORDER };
                     fill_round(buf, uw, uh, lay.modes[i], fill, bcol, sc(8));
                 }
+                draw_toggle_anim(buf, uw, uh, lay.tog_viz_ai, cur.tog_anim[10], cur.dpi);
 
                 // Palette card with live mini gradient strips inside each pill
                 fill_round(buf, uw, uh, lay.pal_card, CARD_BG, BORDER, sc(12));
+                let cov_cols = ui::current_cover_colors();
                 for (i, &p) in pal_vals.iter().enumerate() {
                     let on = settings.palette == p;
                     let hov = cur.hover == HoverTarget::Palette(i);
@@ -878,7 +915,12 @@ unsafe fn present_settings() {
                         r: lay.pals[i].r - scale(8, cur.dpi),
                         b: lay.pals[i].b - scale(3, cur.dpi),
                     };
-                    fill_gradient_bar(buf, uw, uh, strip, p, settings.custom_colors, sc(2));
+                    let grad_cols = if p == PaletteKind::Cover {
+                        cov_cols
+                    } else {
+                        settings.custom_colors
+                    };
+                    fill_gradient_bar(buf, uw, uh, strip, p, grad_cols, sc(2));
                 }
 
                 // Opacity card
@@ -909,6 +951,10 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.dancer_kind_btn, if dk_hov { PILL_HOVER } else { PILL_BG }, if dk_hov { ACCENT } else { BORDER }, sc(8));
                 let ds_hov = cur.hover == HoverTarget::DancerSideBtn;
                 fill_round(buf, uw, uh, lay.dancer_side_btn, if ds_hov { PILL_HOVER } else { PILL_BG }, if ds_hov { ACCENT } else { BORDER }, sc(8));
+                let dp_hov = cur.hover == HoverTarget::DancerPackBtn;
+                fill_round(buf, uw, uh, lay.dancer_pack_btn, if dp_hov { PILL_HOVER } else { PILL_BG }, if dp_hov { ACCENT } else { BORDER }, sc(8));
+                let dr_hov = cur.hover == HoverTarget::DancerReloadBtn;
+                fill_round(buf, uw, uh, lay.dancer_reload_btn, if dr_hov { PILL_HOVER } else { PILL_BG }, if dr_hov { ACCENT } else { BORDER }, sc(8));
             }
             1 => {
                 // Live 3-stop gradient preview bar
@@ -1000,6 +1046,8 @@ unsafe fn present_settings() {
                 draw_toggle_anim(buf, uw, uh, lay.tog_mini, cur.tog_anim[1], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_topmost, cur.tog_anim[2], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_ct, cur.tog_anim[3], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_autohide, cur.tog_anim[11], cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_media_ctrl, cur.tog_anim[12], cur.dpi);
 
                 let ehov = cur.hover == HoverTarget::ExitBtn;
                 fill_round(buf, uw, uh, lay.exit_btn, if ehov { (98, 36, 44) } else { EXIT_BG }, EXIT_BORDER, sc(10));
@@ -1050,15 +1098,16 @@ unsafe fn present_settings() {
 
         match cur.active_tab {
             0 => {
-                draw_text(surf.dc, cur.font_small, "РЕЖИМ ВИЗУАЛИЗАЦИИ", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(8, cur.dpi), right: lay.mode_card.r - scale(12, cur.dpi), bottom: lay.mode_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "РЕЖИМ ВИЗУАЛИЗАЦИИ", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(6, cur.dpi), right: lay.mode_card.r - scale(12, cur.dpi), bottom: lay.mode_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 let mnames = ["Спектр", "Волна", "Пульс", "Искры"];
                 for (i, name) in mnames.iter().enumerate() {
                     let on = settings.mode == mode_vals[i];
                     draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, lay.modes[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
                 }
+                draw_text(surf.dc, cur.font_small, "Реакция графиков на дроп/бит", RECT { left: lay.tog_viz_ai.l, top: lay.tog_viz_ai.t, right: lay.tog_viz_ai.r - scale(48, cur.dpi), bottom: lay.tog_viz_ai.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "ЦВЕТОВАЯ ПАЛИТРА", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(8, cur.dpi), right: lay.pal_card.r - scale(12, cur.dpi), bottom: lay.pal_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                let pnames = ["Аврора", "Киберпанк", "Солнце", "Океан", "Радуга", "Своя"];
+                draw_text(surf.dc, cur.font_small, "ЦВЕТОВАЯ ПАЛИТРА", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(6, cur.dpi), right: lay.pal_card.r - scale(12, cur.dpi), bottom: lay.pal_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                let pnames = ["Аврора", "Киберпанк", "Солнце", "Океан", "Радуга", "Своя", "Обложка трека"];
                 for (i, name) in pnames.iter().enumerate() {
                     let on = settings.palette == pal_vals[i];
                     let mut r = lay.pals[i].to_rect();
@@ -1066,8 +1115,8 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, r, if on { ACCENT } else { TEXT_PRI }, DT_CENTER);
                 }
 
-                draw_text(surf.dc, cur.font_small, "ПРОЗРАЧНОСТЬ", RECT { left: lay.alpha_card.l + scale(12, cur.dpi), top: lay.alpha_card.t + scale(8, cur.dpi), right: lay.alpha_card.r - scale(64, cur.dpi), bottom: lay.alpha_card.t + scale(28, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                draw_text(surf.dc, cur.font_semi, &format!("{}%", settings.opacity_pct), RECT { left: lay.alpha_card.r - scale(64, cur.dpi), top: lay.alpha_card.t + scale(8, cur.dpi), right: lay.alpha_card.r - scale(12, cur.dpi), bottom: lay.alpha_card.t + scale(28, cur.dpi) }, ACCENT, DT_RIGHT);
+                draw_text(surf.dc, cur.font_small, "ПРОЗРАЧНОСТЬ", RECT { left: lay.alpha_card.l + scale(12, cur.dpi), top: lay.alpha_card.t + scale(6, cur.dpi), right: lay.alpha_card.r - scale(64, cur.dpi), bottom: lay.alpha_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_semi, &format!("{}%", settings.opacity_pct), RECT { left: lay.alpha_card.r - scale(64, cur.dpi), top: lay.alpha_card.t + scale(6, cur.dpi), right: lay.alpha_card.r - scale(12, cur.dpi), bottom: lay.alpha_card.t + scale(24, cur.dpi) }, ACCENT, DT_RIGHT);
                 draw_text(surf.dc, cur.font_reg, "Джокер (реакция на бит) [J]", RECT { left: lay.tog_joker.l, top: lay.tog_joker.t, right: lay.tog_joker.r - scale(48, cur.dpi), bottom: lay.tog_joker.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Папка мем-пака", lay.joker_pack_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 let pack_cnt = ui::joker_pack_count();
@@ -1089,6 +1138,14 @@ unsafe fn present_settings() {
                 };
                 draw_text(surf.dc, cur.font_small, dancer_lbl, lay.dancer_kind_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, side_lbl, lay.dancer_side_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Папка танцора", lay.dancer_pack_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                let d_cnt = ui::dancer_pack_count();
+                let d_reload_lbl = if d_cnt == 0 {
+                    "Обновить".to_string()
+                } else {
+                    format!("Обновить ({d_cnt}/3)")
+                };
+                draw_text(surf.dc, cur.font_small, &d_reload_lbl, lay.dancer_reload_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
             }
             1 => {
                 let stops = [
@@ -1162,6 +1219,8 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_reg, "Мини-режим (фикс. размер) [F]", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Поверх всех окон [T]", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Сквозные клики", RECT { left: lay.tog_ct.l, top: lay.tog_ct.t, right: lay.tog_ct.r - scale(48, cur.dpi), bottom: lay.tog_ct.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Скрывать в полноэкранных играх", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_reg, "Кнопки плеера при наведении", RECT { left: lay.tog_media_ctrl.l, top: lay.tog_media_ctrl.t, right: lay.tog_media_ctrl.r - scale(48, cur.dpi), bottom: lay.tog_media_ctrl.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
                 draw_text(surf.dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), TEXT_PRI, DT_CENTER);
             }
@@ -1224,6 +1283,9 @@ pub fn tick_and_draw(dt: f32) {
         if settings.music_ai.silero_vad { 1.0 } else { 0.0 },
         if settings.music_ai.ai_track_profile { 1.0 } else { 0.0 },
         if settings.dancer_mode { 1.0 } else { 0.0 },
+        if settings.viz_music_ai { 1.0 } else { 0.0 },
+        if settings.fullscreen_autohide { 1.0 } else { 0.0 },
+        if settings.show_media_controls { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -1335,6 +1397,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         PaletteKind::Ocean,
                         PaletteKind::Prism,
                         PaletteKind::Custom,
+                        PaletteKind::Cover,
                     ];
                     for (i, &p) in pal_vals.iter().enumerate() {
                         if lay.pals[i].contains(x, y) {
@@ -1342,6 +1405,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             sync_settings_ui();
                             return 0;
                         }
+                    }
+                    let (settings, _) = ui::current_settings_and_sources();
+                    if lay.tog_viz_ai.contains(x, y) {
+                        ui::set_viz_music_ai(!settings.viz_music_ai);
+                        sync_settings_ui();
+                        return 0;
                     }
                     if lay.slider_rect.contains(x, y) {
                         let mut c = st();
@@ -1351,7 +1420,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         update_drag(&lay, x, y, false);
                         return 0;
                     }
-                    let (settings, _) = ui::current_settings_and_sources();
                     if lay.tog_joker.contains(x, y) {
                         ui::set_joker_mode(!settings.joker_mode);
                         sync_settings_ui();
@@ -1378,6 +1446,15 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     if lay.dancer_side_btn.contains(x, y) {
                         ui::toggle_dancer_side();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.dancer_pack_btn.contains(x, y) {
+                        ui::open_dancer_pack_folder();
+                        return 0;
+                    }
+                    if lay.dancer_reload_btn.contains(x, y) {
+                        let _ = ui::reload_dancer_pack();
                         sync_settings_ui();
                         return 0;
                     }
@@ -1506,6 +1583,16 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     if lay.tog_ct.contains(x, y) {
                         ui::set_click_through(!settings.click_through);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_autohide.contains(x, y) {
+                        ui::set_fullscreen_autohide(!settings.fullscreen_autohide);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.tog_media_ctrl.contains(x, y) {
+                        ui::set_show_media_controls(!settings.show_media_controls);
                         sync_settings_ui();
                         return 0;
                     }
@@ -1691,6 +1778,9 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.music_ai.silero_vad { 1.0 } else { 0.0 },
             if settings.music_ai.ai_track_profile { 1.0 } else { 0.0 },
             if settings.dancer_mode { 1.0 } else { 0.0 },
+            if settings.viz_music_ai { 1.0 } else { 0.0 },
+            if settings.fullscreen_autohide { 1.0 } else { 0.0 },
+            if settings.show_media_controls { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
     });
@@ -1699,6 +1789,10 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
 }
 
 const WS_EX_LAYERED_FLAG: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED;
+
+pub fn settings_hwnd() -> HWND {
+    st().hwnd
+}
 
 pub fn sync_settings_ui() {
     let mut cur = st();
@@ -1791,6 +1885,12 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, w, h, dkx, dky), HoverTarget::DancerKindBtn);
         let (dsx, dsy) = center(lay.dancer_side_btn);
         assert_eq!(hit_hover(&lay, 0, w, h, dsx, dsy), HoverTarget::DancerSideBtn);
+        let (dpx, dpy) = center(lay.dancer_pack_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, dpx, dpy), HoverTarget::DancerPackBtn);
+        let (drx, dry) = center(lay.dancer_reload_btn);
+        assert_eq!(hit_hover(&lay, 0, w, h, drx, dry), HoverTarget::DancerReloadBtn);
+        let (p6x, p6y) = center(lay.pals[6]);
+        assert_eq!(hit_hover(&lay, 0, w, h, p6x, p6y), HoverTarget::Palette(6));
         let (rx, ry) = center(lay.rand_btn);
         assert_eq!(hit_hover(&lay, 1, w, h, rx, ry), HoverTarget::RandBtn);
         let (ox, oy) = center(lay.offset_box);
@@ -1823,12 +1923,14 @@ mod tests {
                 ("mode1", lay.modes[1]),
                 ("mode2", lay.modes[2]),
                 ("mode3", lay.modes[3]),
+                ("tog_viz_ai", lay.tog_viz_ai),
                 ("pal0", lay.pals[0]),
                 ("pal1", lay.pals[1]),
                 ("pal2", lay.pals[2]),
                 ("pal3", lay.pals[3]),
                 ("pal4", lay.pals[4]),
                 ("pal5", lay.pals[5]),
+                ("pal6", lay.pals[6]),
                 ("slider", lay.slider_rect),
                 ("tog_joker", lay.tog_joker),
                 ("joker_pack", lay.joker_pack_btn),
@@ -1836,6 +1938,8 @@ mod tests {
                 ("tog_dancer", lay.tog_dancer),
                 ("dancer_kind", lay.dancer_kind_btn),
                 ("dancer_side", lay.dancer_side_btn),
+                ("dancer_pack", lay.dancer_pack_btn),
+                ("dancer_reload", lay.dancer_reload_btn),
             ];
             for (n, r) in tab0 {
                 assert_in_bounds(r, w, h, n);
@@ -1885,6 +1989,8 @@ mod tests {
                 ("tog_mini", lay.tog_mini),
                 ("tog_top", lay.tog_topmost),
                 ("tog_ct", lay.tog_ct),
+                ("tog_autohide", lay.tog_autohide),
+                ("tog_media_ctrl", lay.tog_media_ctrl),
                 ("exit", lay.exit_btn),
             ];
             for (n, r) in tab3 {

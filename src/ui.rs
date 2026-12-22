@@ -5,14 +5,17 @@ use crate::gemini_stt::{is_lyric_duplicate, GeminiStt};
 use crate::icon::create_tray_icon;
 use crate::joker::JokerState;
 use crate::lyrics::{LyricStructure, LyricsMonitor, LyricsWindow};
-use crate::media::{MediaInfo, MediaMonitor};
-use crate::music_ai::MusicAi;
+use crate::media::{MediaCommand, MediaInfo, MediaMonitor};
+use crate::music_ai::{MusicAi, MusicMood};
 use crate::render::{
     apply_rounded_alpha_premul_with_text_rows, composite_karaoke_mask, composite_text_mask,
-    draw_bottom_scrim, gear_button_rect, mini_button_rect, render_frame_pixels, FrameView, FxState,
+    draw_bottom_scrim, gear_button_rect, media_next_rect, media_play_rect, media_prev_rect,
+    mini_button_rect, render_frame_pixels, FrameView, FxState, HoverButton, VizAiFx,
 };
 use crate::settings_ui;
-use crate::theme::{lerp_rgb, rgb, AppSettings, CustomColors, PaletteKind, SttProvider, VizMode};
+use crate::theme::{
+    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, PaletteKind, SttProvider, VizMode,
+};
 use crate::track_intel::{normalize_track_key, AiTrackProfiler, TrackMemoryStore};
 use crate::vad::LiveVadMonitor;
 use std::cell::{Cell, RefCell};
@@ -24,11 +27,12 @@ use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RE
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-    DrawTextW, Ellipse, GetDC, GetStockObject, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HBITMAP, HDC, HFONT, NULL_PEN,
+    DrawTextW, Ellipse, GetDC, GetMonitorInfoW, GetStockObject, MonitorFromWindow, ReleaseDC,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD,
+    FW_SEMIBOLD, HBITMAP, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_PEN,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
@@ -40,17 +44,18 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, WaitMessage, GWL_EXSTYLE, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    DispatchMessageW, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
+    GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+    LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, UpdateLayeredWindow, WaitMessage, GWL_EXSTYLE, HICON, HMENU, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
@@ -85,6 +90,8 @@ enum ResizeEdge {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragAction {
     None,
+    GrabJoker,
+    GrabDancer,
     Move { grab_x: i32, grab_y: i32, start_x: i32, start_y: i32 },
     Resize {
         edge: ResizeEdge,
@@ -175,6 +182,10 @@ struct AppState {
     joker: JokerState,
     dancer: DancerState,
     joker_pack_count: usize,
+    dancer_pack_count: usize,
+    cover_f32: [[f32; 3]; 3],
+    viz_ai_fx: VizAiFx,
+    collision_cd: f32,
     samples: [f32; FFT_SIZE],
     settings: AppSettings,
     settings_path: PathBuf,
@@ -186,11 +197,13 @@ struct AppState {
     surface: Option<DibSurface>,
     text_scratch: Option<DibSurface>,
     visible: bool,
+    fs_hidden: bool,
+    last_fs_check: Instant,
     hovered: bool,
     hover_anim: f32,
-    gear_hovered: bool,
-    mini_hovered: bool,
+    hover_btn: HoverButton,
     drag: DragAction,
+    last_drag_tick: Instant,
     active_audio: bool,
     last_tick: Instant,
     tray_icon: HICON,
@@ -204,7 +217,9 @@ impl AppState {
     fn new() -> Self {
         let settings_path = AppSettings::default_path();
         let settings = AppSettings::load_from_path(&settings_path);
-        let mir_active = settings.joker_mode || settings.dancer_mode;
+        let mir_active = settings.joker_mode || settings.dancer_mode || settings.viz_music_ai;
+        let vad_active =
+            (settings.joker_mode || settings.dancer_mode) && settings.music_ai.silero_vad;
         let audio = AudioCapture::start_loopback();
         audio.set_stt_enabled(settings.show_stt);
         audio.set_mir_enabled(mir_active);
@@ -217,7 +232,7 @@ impl AppState {
             settings.music_ai.silero_vad,
         );
         let vad = LiveVadMonitor::start();
-        vad.set_enabled(mir_active && settings.music_ai.silero_vad);
+        vad.set_enabled(vad_active);
         let track_memory = TrackMemoryStore::load_default();
         let ai_profiler = AiTrackProfiler::start();
         ai_profiler.configure(
@@ -233,7 +248,14 @@ impl AppState {
         let joker_pack_count = joker.reload_custom_pack();
         let mut dancer = DancerState::new();
         dancer.set_kind(settings.dancer_kind);
-        dancer.set_side(settings.dancer_side);
+        dancer.set_anchor_t(settings.dancer_pos_x);
+        let dancer_pack_count = dancer.reload_custom_pack();
+        let def_cov = CustomColors::default();
+        let cover_f32 = [
+            [def_cov.stop_a.0 as f32, def_cov.stop_a.1 as f32, def_cov.stop_a.2 as f32],
+            [def_cov.stop_b.0 as f32, def_cov.stop_b.1 as f32, def_cov.stop_b.2 as f32],
+            [def_cov.stop_c.0 as f32, def_cov.stop_c.1 as f32, def_cov.stop_c.2 as f32],
+        ];
         let now = Instant::now();
         Self {
             audio,
@@ -262,6 +284,10 @@ impl AppState {
             joker,
             dancer,
             joker_pack_count,
+            dancer_pack_count,
+            cover_f32,
+            viz_ai_fx: VizAiFx::default(),
+            collision_cd: 0.0,
             samples: [0.0; FFT_SIZE],
             settings,
             settings_path,
@@ -273,13 +299,15 @@ impl AppState {
             surface: None,
             text_scratch: None,
             visible: true,
+            fs_hidden: false,
+            last_fs_check: now,
             hovered: false,
             hover_anim: 0.0,
-            gear_hovered: false,
-            mini_hovered: false,
+            hover_btn: HoverButton::None,
             drag: DragAction::None,
+            last_drag_tick: now,
             active_audio: false,
-            last_tick: Instant::now(),
+            last_tick: now,
             tray_icon: ptr::null_mut(),
             font_title: ptr::null_mut(),
             font_lyric_active: ptr::null_mut(),
@@ -290,6 +318,21 @@ impl AppState {
 
     fn save(&self) {
         let _ = self.settings.save_to_path(&self.settings_path);
+    }
+
+    fn cover_colors_smooth(&self) -> CustomColors {
+        let to_rgb = |c: [f32; 3]| -> (u8, u8, u8) {
+            (
+                c[0].round().clamp(0.0, 255.0) as u8,
+                c[1].round().clamp(0.0, 255.0) as u8,
+                c[2].round().clamp(0.0, 255.0) as u8,
+            )
+        };
+        CustomColors {
+            stop_a: to_rgb(self.cover_f32[0]),
+            stop_b: to_rgb(self.cover_f32[1]),
+            stop_c: to_rgb(self.cover_f32[2]),
+        }
     }
 }
 
@@ -477,9 +520,10 @@ pub fn set_stt_api_key(key: String) {
 }
 
 fn sync_mir_state(s: &mut AppState) {
-    let mir_active = s.settings.joker_mode || s.settings.dancer_mode;
+    let mir_active = s.settings.joker_mode || s.settings.dancer_mode || s.settings.viz_music_ai;
+    let vad_active = (s.settings.joker_mode || s.settings.dancer_mode) && s.settings.music_ai.silero_vad;
     s.audio.set_mir_enabled(mir_active);
-    s.vad.set_enabled(mir_active && s.settings.music_ai.silero_vad);
+    s.vad.set_enabled(vad_active);
     if !mir_active {
         s.audio.set_mir_target_pid(None);
         s.music_ai.reset_track();
@@ -603,9 +647,75 @@ pub fn cycle_dancer_kind() {
 pub fn toggle_dancer_side() {
     with_state(|s| {
         s.settings.dancer_side = s.settings.dancer_side.toggle();
+        s.settings.dancer_pos_x = match s.settings.dancer_side {
+            DancerSide::Right => 1.0,
+            DancerSide::Left => 0.0,
+        };
         s.dancer.set_side(s.settings.dancer_side);
         s.save();
     });
+}
+
+pub fn set_viz_music_ai(enabled: bool) {
+    with_state(|s| {
+        s.settings.viz_music_ai = enabled;
+        if !enabled {
+            s.viz_ai_fx = VizAiFx::default();
+        }
+        sync_mir_state(s);
+        s.save();
+    });
+}
+
+pub fn set_show_media_controls(enabled: bool) {
+    with_state(|s| {
+        s.settings.show_media_controls = enabled;
+        s.save();
+    });
+}
+
+pub fn set_fullscreen_autohide(enabled: bool) {
+    let restore = with_state(|s| {
+        s.settings.fullscreen_autohide = enabled;
+        let should_restore = !enabled && s.fs_hidden && s.visible;
+        if should_restore {
+            s.fs_hidden = false;
+        }
+        s.save();
+        should_restore
+    })
+    .unwrap_or(false);
+    if restore {
+        let hwnd = main_hwnd();
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+}
+
+pub fn open_dancer_pack_folder() {
+    if let Ok(dir) = crate::dancer::ensure_dancer_pack_dir_with_readme() {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+}
+
+pub fn reload_dancer_pack() -> usize {
+    with_state(|s| {
+        let count = s.dancer.reload_custom_pack();
+        s.dancer_pack_count = count;
+        count
+    })
+    .unwrap_or(0)
+}
+
+pub fn dancer_pack_count() -> usize {
+    with_state(|s| s.dancer_pack_count).unwrap_or(0)
+}
+
+pub fn current_cover_colors() -> CustomColors {
+    with_state(|s| s.cover_colors_smooth()).unwrap_or_default()
 }
 
 pub fn open_joker_pack_folder() {
@@ -733,23 +843,99 @@ fn hit_test_resize_edge(cx: i32, cy: i32, w: i32, h: i32, dpi: i32, mini: bool) 
     ResizeEdge::None
 }
 
-fn cursor_hover_state(hwnd: HWND, hover_anim: f32, win_w: i32, win_h: i32) -> (bool, bool, bool) {
+fn rect_covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> bool {
+    let (wl, wt, wr, wb) = win;
+    let (ml, mt, mr, mb) = mon;
+    wl <= ml + 2 && wt <= mt + 2 && wr >= mr - 2 && wb >= mb - 2
+}
+
+unsafe fn is_other_app_fullscreen_on_same_monitor(my_hwnd: HWND, settings_hwnd: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null()
+        || fg == my_hwnd
+        || fg == settings_hwnd
+        || fg == GetDesktopWindow()
+        || fg == GetShellWindow()
+        || IsIconic(fg) != 0
+        || IsWindowVisible(fg) == 0
+    {
+        return false;
+    }
+
+    let mut cls_buf = [0u16; 64];
+    let len = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+    if len > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return false;
+        }
+    }
+
+    let my_mon = MonitorFromWindow(my_hwnd, MONITOR_DEFAULTTONEAREST);
+    let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if my_mon.is_null() || fg_mon.is_null() || my_mon != fg_mon {
+        return false;
+    }
+
+    let mut wrc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if GetWindowRect(fg, &mut wrc) == 0 {
+        return false;
+    }
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(my_mon, &mut mi) == 0 {
+        return false;
+    }
+    let mr = mi.rcMonitor;
+    rect_covers_monitor(
+        (wrc.left, wrc.top, wrc.right, wrc.bottom),
+        (mr.left, mr.top, mr.right, mr.bottom),
+    )
+}
+
+fn rect_hit(rc: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    x >= rc.0 && x <= rc.2 && y >= rc.1 && y <= rc.3
+}
+
+fn cursor_hover_state(
+    hwnd: HWND,
+    hover_anim: f32,
+    win_w: i32,
+    win_h: i32,
+    show_media_controls: bool,
+) -> (bool, HoverButton) {
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
         if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
-            return (false, false, false);
+            return (false, HoverButton::None);
         }
     }
     let hovered = pt.x >= 0 && pt.x < win_w && pt.y >= 0 && pt.y < win_h;
     if !hovered {
-        return (false, false, false);
+        return (false, HoverButton::None);
     }
     let dpi = DPI_CELL.with(Cell::get);
-    let (gl, gt, gr, gb) = gear_button_rect(win_w, dpi, hover_anim);
-    let on_gear = pt.x >= gl && pt.x <= gr && pt.y >= gt && pt.y <= gb;
-    let (ml, mt, mr, mb) = mini_button_rect(win_w, dpi, hover_anim);
-    let on_mini = pt.x >= ml && pt.x <= mr && pt.y >= mt && pt.y <= mb;
-    (true, on_gear, on_mini)
+    if rect_hit(gear_button_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+        return (true, HoverButton::Gear);
+    }
+    if rect_hit(mini_button_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+        return (true, HoverButton::Mini);
+    }
+    if show_media_controls && win_w >= scale(250, dpi) {
+        if rect_hit(media_next_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+            return (true, HoverButton::MediaNext);
+        }
+        if rect_hit(media_play_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+            return (true, HoverButton::MediaPlay);
+        }
+        if rect_hit(media_prev_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+            return (true, HoverButton::MediaPrev);
+        }
+    }
+    (true, HoverButton::None)
 }
 
 unsafe fn rasterize_centered_mask(
@@ -845,6 +1031,11 @@ unsafe fn present_widget(hwnd: HWND) {
             return;
         };
 
+        let eff_custom = if state.settings.palette == PaletteKind::Cover {
+            state.cover_colors_smooth()
+        } else {
+            state.settings.custom_colors
+        };
         let pixels = std::slice::from_raw_parts_mut(surf.bits, (w as usize) * (h as usize));
         let view = FrameView {
             bands: &state.analyzer.bands,
@@ -852,13 +1043,15 @@ unsafe fn present_widget(hwnd: HWND) {
             bass: state.analyzer.bass,
             mode: state.settings.mode,
             palette: state.settings.palette,
-            custom_colors: state.settings.custom_colors,
+            custom_colors: eff_custom,
             phase: state.analyzer.phase(),
             dpi,
             hover_anim: state.hover_anim,
-            gear_hovered: state.gear_hovered,
-            mini_hovered: state.mini_hovered,
+            hover_btn: state.hover_btn,
+            show_media_controls: state.settings.show_media_controls,
+            is_playing: state.media_info.is_playing,
             mini_mode: state.settings.mini_mode,
+            ai_fx: state.viz_ai_fx,
             fx: &state.fx,
             joker: if state.settings.joker_mode {
                 Some(&state.joker)
@@ -873,10 +1066,7 @@ unsafe fn present_widget(hwnd: HWND) {
         };
         render_frame_pixels(pixels, w as usize, h as usize, &view);
 
-        let pal = state
-            .settings
-            .palette
-            .colors_with_custom(state.settings.custom_colors);
+        let pal = state.settings.palette.colors_with_custom(eff_custom);
         let uw = w as usize;
         let uh = h as usize;
 
@@ -1094,8 +1284,12 @@ unsafe fn present_widget(hwnd: HWND) {
         if drew_media {
             SetBkMode(surf.dc, TRANSPARENT as i32);
 
-            let (mini_left, _, _, _) = mini_button_rect(w, dpi, state.hover_anim);
-            let right_edge = (mini_left - scale(8, dpi)).min(w - scale(14, dpi));
+            let left_anchor = if state.settings.show_media_controls && w >= scale(250, dpi) {
+                media_prev_rect(w, dpi, state.hover_anim).0
+            } else {
+                mini_button_rect(w, dpi, state.hover_anim).0
+            };
+            let right_edge = (left_anchor - scale(8, dpi)).min(w - scale(14, dpi));
 
             let dot_r = scale(4, dpi).max(3);
             let dot_x = scale(18, dpi);
@@ -1164,21 +1358,64 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND) -> f32 {
-    let (prev_anim, win_w, win_h) = with_state(|s| (s.hover_anim, s.win_w, s.win_h)).unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT));
-    let (hovered, gear_hovered, mini_hovered) = cursor_hover_state(hwnd, prev_anim, win_w, win_h);
+    let (prev_anim, win_w, win_h, show_mc, fs_on, need_fs_check, visible) = with_state(|s| {
+        let now = Instant::now();
+        let due = s.settings.fullscreen_autohide
+            && s.visible
+            && now.duration_since(s.last_fs_check).as_millis() >= 450;
+        if due {
+            s.last_fs_check = now;
+        }
+        (
+            s.hover_anim,
+            s.win_w,
+            s.win_h,
+            s.settings.show_media_controls,
+            s.settings.fullscreen_autohide,
+            due,
+            s.visible,
+        )
+    })
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false));
+
+    if need_fs_check && fs_on && visible {
+        let is_fs = unsafe {
+            is_other_app_fullscreen_on_same_monitor(hwnd, settings_ui::settings_hwnd())
+        };
+        let action = with_state(|s| {
+            if is_fs && !s.fs_hidden {
+                s.fs_hidden = true;
+                Some(false)
+            } else if !is_fs && s.fs_hidden {
+                s.fs_hidden = false;
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .flatten();
+        if let Some(show) = action {
+            unsafe {
+                ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    }
+
+    let (hovered, hover_btn) = cursor_hover_state(hwnd, prev_anim, win_w, win_h, show_mc);
+    let dpi = DPI_CELL.with(Cell::get);
+    let scale_f = dpi.max(72) as f32 / 96.0;
 
     let (dt, should_draw) = with_state(|state| {
         let now = Instant::now();
         let dt = now.duration_since(state.last_tick).as_secs_f32().clamp(0.001, 0.08);
         state.last_tick = now;
 
-        if !state.visible {
+        if !state.visible || state.fs_hidden {
             return (dt, false);
         }
 
         state.hovered = hovered;
-        state.gear_hovered = gear_hovered;
-        state.mini_hovered = mini_hovered;
+        state.hover_btn = hover_btn;
 
         let target_anim = if hovered { 1.0 } else { 0.0 };
         let k = 1.0 - (-16.0 * dt).exp();
@@ -1195,7 +1432,25 @@ fn tick_frame(hwnd: HWND) -> f32 {
         let snap = state.media_monitor.snapshot(pref);
         state.media_info = snap.current;
 
-        let mir_active = state.settings.joker_mode || state.settings.dancer_mode;
+        // Smoothly blend album-cover palette colors in floating-point space
+        let target_cov = state.media_info.cover_colors.unwrap_or_default();
+        let target_arr = [
+            [target_cov.stop_a.0 as f32, target_cov.stop_a.1 as f32, target_cov.stop_a.2 as f32],
+            [target_cov.stop_b.0 as f32, target_cov.stop_b.1 as f32, target_cov.stop_b.2 as f32],
+            [target_cov.stop_c.0 as f32, target_cov.stop_c.1 as f32, target_cov.stop_c.2 as f32],
+        ];
+        let k_cov = 1.0 - (-3.5 * dt).exp();
+        for (dst, src) in state.cover_f32.iter_mut().zip(target_arr.iter()) {
+            dst[0] += (src[0] - dst[0]) * k_cov;
+            dst[1] += (src[1] - dst[1]) * k_cov;
+            dst[2] += (src[2] - dst[2]) * k_cov;
+        }
+
+        let mir_active = state.settings.joker_mode
+            || state.settings.dancer_mode
+            || state.settings.viz_music_ai;
+        let vad_active = (state.settings.joker_mode || state.settings.dancer_mode)
+            && state.settings.music_ai.silero_vad;
         let fetch_lyrics = state.settings.show_lyrics
             || (mir_active
                 && (state.settings.music_ai.lrclib_structure
@@ -1283,7 +1538,6 @@ fn tick_frame(hwnd: HWND) -> f32 {
         state.available_sources = names;
 
         state.analyzer.update(&state.samples, sr, dt, active);
-        state.fx.update(dt, state.analyzer.bass, state.analyzer.energy);
         if mir_active {
             let track_key = normalize_track_key(&state.media_info.artist, &state.media_info.title);
             let pos_ms = state.media_info.estimated_position_ms();
@@ -1334,7 +1588,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             let (mir_chunk, mir_sr, isolated) = state.audio.drain_mir_audio();
             if !mir_chunk.is_empty() {
                 state.music_ai.push_samples(&mir_chunk, mir_sr);
-                if state.settings.music_ai.silero_vad {
+                if vad_active {
                     state.vad.push_samples(&mir_chunk, mir_sr);
                 }
             }
@@ -1350,7 +1604,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 &track_key,
                 pos_ms,
                 lyric_opt,
-                state.vad.speech_prob(),
+                if vad_active { state.vad.speech_prob() } else { 0.0 },
                 &state.settings.music_ai,
             );
             state.music_ai.set_guidance(guidance);
@@ -1384,13 +1638,75 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 state.track_memory_dirty = false;
                 state.last_mem_save = now;
             }
+
+            if state.settings.viz_music_ai {
+                let target_build = if telemetry.mood == MusicMood::Buildup || telemetry.pre_drop_armed {
+                    telemetry.buildup_charge.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let target_drop = if telemetry.mood == MusicMood::Drop {
+                    telemetry.drop_intensity.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                state.viz_ai_fx.buildup += (target_build - state.viz_ai_fx.buildup) * (1.0 - (-8.0 * dt).exp());
+                state.viz_ai_fx.drop += (target_drop - state.viz_ai_fx.drop) * (1.0 - (-10.0 * dt).exp());
+                state.viz_ai_fx.kick_pulse *= (-11.0 * dt).exp();
+                state.viz_ai_fx.drop_flash *= (-4.5 * dt).exp();
+                if telemetry.kick_hit {
+                    state.viz_ai_fx.kick_pulse = state.viz_ai_fx.kick_pulse.max(telemetry.kick_strength.clamp(0.3, 1.0));
+                }
+                if telemetry.drop_erupted {
+                    state.viz_ai_fx.drop_flash = 1.0;
+                }
+                if telemetry.chord_change > 0.15 {
+                    state.viz_ai_fx.chord_shift += telemetry.chord_change * 1.4;
+                }
+            } else {
+                state.viz_ai_fx = VizAiFx::default();
+            }
+
             if state.settings.joker_mode {
                 state.joker.update(dt, &telemetry, active);
             }
             if state.settings.dancer_mode {
                 state.dancer.update(dt, &telemetry, active);
             }
+        } else {
+            state.viz_ai_fx = VizAiFx::default();
         }
+
+        // Elastic bowling collision between Joker and Dancer
+        state.collision_cd = (state.collision_cd - dt).max(0.0);
+        if state.settings.joker_mode
+            && state.settings.dancer_mode
+            && state.collision_cd <= 0.0
+            && !state.dancer.is_grabbed()
+        {
+            let uw = state.win_w.max(1) as usize;
+            let uh = state.win_h.max(1) as usize;
+            let (jx, jy, jr) = state.joker.screen_center_radius(uw, uh, scale_f);
+            if let Some((dx_c, dy_c, dw, dh, _, _)) = state.dancer.screen_bounds(uw, uh, scale_f) {
+                let dr = dw.max(dh) * 0.45;
+                let diff_x = jx - dx_c;
+                let diff_y = jy - dy_c;
+                let dist = (diff_x * diff_x + diff_y * diff_y).sqrt();
+                if dist < (jr + dr) * 0.72 {
+                    let (nx, ny) = if dist > 1.0 {
+                        (diff_x / dist, diff_y / dist)
+                    } else {
+                        (1.0, -0.4)
+                    };
+                    let power = state.joker.impact_power();
+                    state.joker.on_character_collision(nx, ny, power);
+                    state.dancer.on_character_collision(-nx, power);
+                    state.collision_cd = 0.32;
+                }
+            }
+        }
+
+        state.fx.update_with_ai(dt, state.analyzer.bass, state.analyzer.energy, state.viz_ai_fx);
         (dt, true)
     })
     .unwrap_or((0.016, false));
@@ -1437,20 +1753,48 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_SETCURSOR => {
-            let (mini, ct, anim, w, h) = with_state(|s| (s.settings.mini_mode, s.settings.click_through, s.hover_anim, s.win_w, s.win_h)).unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT));
+            let (mini, ct, anim, w, h, show_mc, j_on, d_on) = with_state(|s| {
+                (
+                    s.settings.mini_mode,
+                    s.settings.click_through,
+                    s.hover_anim,
+                    s.win_w,
+                    s.win_h,
+                    s.settings.show_media_controls,
+                    s.settings.joker_mode,
+                    s.settings.dancer_mode,
+                )
+            })
+            .unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false));
             if ct {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             let mut pt = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
                 let dpi = DPI_CELL.with(Cell::get);
-                let (gl, gt, gr, gb) = gear_button_rect(w, dpi, anim);
-                let (ml, mt, mr, mb) = mini_button_rect(w, dpi, anim);
-                let on_btn = anim > 0.25 && ((pt.x >= gl && pt.x <= gr && pt.y >= gt && pt.y <= gb) || (pt.x >= ml && pt.x <= mr && pt.y >= mt && pt.y <= mb));
-                let cur_id = if on_btn {
+                let scale_f = dpi.max(72) as f32 / 96.0;
+                let on_btn = anim > 0.25
+                    && (rect_hit(gear_button_rect(w, dpi, anim), pt.x, pt.y)
+                        || rect_hit(mini_button_rect(w, dpi, anim), pt.x, pt.y)
+                        || (show_mc
+                            && w >= scale(250, dpi)
+                            && (rect_hit(media_next_rect(w, dpi, anim), pt.x, pt.y)
+                                || rect_hit(media_play_rect(w, dpi, anim), pt.x, pt.y)
+                                || rect_hit(media_prev_rect(w, dpi, anim), pt.x, pt.y))));
+                let edge = hit_test_resize_edge(pt.x, pt.y, w, h, dpi, mini);
+                let on_char = edge == ResizeEdge::None
+                    && (j_on || d_on)
+                    && with_state(|s| {
+                        let uw = w.max(1) as usize;
+                        let uh = h.max(1) as usize;
+                        (d_on && s.dancer.hit_test(pt.x as f32, pt.y as f32, uw, uh, scale_f))
+                            || (j_on && s.joker.hit_test(pt.x as f32, pt.y as f32, uw, uh, scale_f))
+                    })
+                    .unwrap_or(false);
+                let cur_id = if on_btn || on_char {
                     IDC_HAND
                 } else {
-                    match hit_test_resize_edge(pt.x, pt.y, w, h, dpi, mini) {
+                    match edge {
                         ResizeEdge::TopLeft | ResizeEdge::BottomRight => IDC_SIZENWSE,
                         ResizeEdge::TopRight | ResizeEdge::BottomLeft => IDC_SIZENESW,
                         ResizeEdge::Left | ResizeEdge::Right => IDC_SIZEWE,
@@ -1464,7 +1808,19 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
-            let (ct, mini, anim, w, h, wx, wy) = with_state(|s| (s.settings.click_through, s.settings.mini_mode, s.hover_anim, s.win_w, s.win_h, s.win_x, s.win_y)).unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0));
+            let (ct, mini, anim, w, h, wx, wy, show_mc) = with_state(|s| {
+                (
+                    s.settings.click_through,
+                    s.settings.mini_mode,
+                    s.hover_anim,
+                    s.win_w,
+                    s.win_h,
+                    s.win_x,
+                    s.win_y,
+                    s.settings.show_media_controls,
+                )
+            })
+            .unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true));
             if ct {
                 return 0;
             }
@@ -1473,18 +1829,39 @@ unsafe extern "system" fn wnd_proc(
             let mut cpt = pt;
             ScreenToClient(hwnd, &mut cpt);
             let dpi = DPI_CELL.with(Cell::get);
+            let scale_f = dpi.max(72) as f32 / 96.0;
 
             if anim > 0.25 {
-                let (gl, gt, gr, gb) = gear_button_rect(w, dpi, anim);
-                if cpt.x >= gl && cpt.x <= gr && cpt.y >= gt && cpt.y <= gb {
+                if rect_hit(gear_button_rect(w, dpi, anim), cpt.x, cpt.y) {
                     settings_ui::open_settings(hwnd);
                     return 0;
                 }
-                let (ml, mt, mr, mb) = mini_button_rect(w, dpi, anim);
-                if cpt.x >= ml && cpt.x <= mr && cpt.y >= mt && cpt.y <= mb {
+                if rect_hit(mini_button_rect(w, dpi, anim), cpt.x, cpt.y) {
                     set_mini_mode(!mini);
                     settings_ui::sync_settings_ui();
                     return 0;
+                }
+                if show_mc && w >= scale(250, dpi) {
+                    let cmd = if rect_hit(media_prev_rect(w, dpi, anim), cpt.x, cpt.y) {
+                        Some(MediaCommand::Prev)
+                    } else if rect_hit(media_play_rect(w, dpi, anim), cpt.x, cpt.y) {
+                        Some(MediaCommand::PlayPause)
+                    } else if rect_hit(media_next_rect(w, dpi, anim), cpt.x, cpt.y) {
+                        Some(MediaCommand::Next)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = cmd {
+                        with_state(|s| {
+                            let target = if s.media_info.app_name.is_empty() {
+                                None
+                            } else {
+                                Some(s.media_info.app_name.clone())
+                            };
+                            s.media_monitor.send_command(c, target);
+                        });
+                        return 0;
+                    }
                 }
             }
 
@@ -1500,12 +1877,30 @@ unsafe extern "system" fn wnd_proc(
                     start_h: h,
                 }
             } else {
-                DragAction::Move {
+                let char_hit = with_state(|s| {
+                    let uw = w.max(1) as usize;
+                    let uh = h.max(1) as usize;
+                    let fx = cpt.x as f32;
+                    let fy = cpt.y as f32;
+                    if s.settings.dancer_mode && s.dancer.hit_test(fx, fy, uw, uh, scale_f) {
+                        s.dancer.begin_grab(fx, fy);
+                        s.last_drag_tick = Instant::now();
+                        Some(DragAction::GrabDancer)
+                    } else if s.settings.joker_mode && s.joker.hit_test(fx, fy, uw, uh, scale_f) {
+                        s.joker.begin_grab(fx, fy, uw, uh, scale_f);
+                        s.last_drag_tick = Instant::now();
+                        Some(DragAction::GrabJoker)
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+                char_hit.unwrap_or(DragAction::Move {
                     grab_x: pt.x,
                     grab_y: pt.y,
                     start_x: wx,
                     start_y: wy,
-                }
+                })
             };
             with_state(|s| s.drag = action);
             SetCapture(hwnd);
@@ -1519,56 +1914,139 @@ unsafe extern "system" fn wnd_proc(
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let dpi = DPI_CELL.with(Cell::get);
+            let scale_f = dpi.max(72) as f32 / 96.0;
             let min_w = scale(MIN_WIDTH, dpi);
             let min_h = scale(MIN_HEIGHT, dpi);
 
-            with_state(|s| match drag {
+            match drag {
+                DragAction::GrabDancer => {
+                    let mut cpt = pt;
+                    ScreenToClient(hwnd, &mut cpt);
+                    with_state(|s| {
+                        let now = Instant::now();
+                        let dt = now.duration_since(s.last_drag_tick).as_secs_f32().clamp(0.004, 0.08);
+                        s.last_drag_tick = now;
+                        let uw = s.win_w.max(1) as usize;
+                        let uh = s.win_h.max(1) as usize;
+                        s.dancer.drag_to(cpt.x as f32, cpt.y as f32, dt, uw, uh, scale_f);
+                    });
+                }
+                DragAction::GrabJoker => {
+                    let mut cpt = pt;
+                    ScreenToClient(hwnd, &mut cpt);
+                    with_state(|s| {
+                        let now = Instant::now();
+                        let dt = now.duration_since(s.last_drag_tick).as_secs_f32().clamp(0.004, 0.08);
+                        s.last_drag_tick = now;
+                        let uw = s.win_w.max(1) as usize;
+                        let uh = s.win_h.max(1) as usize;
+                        s.joker.drag_to(cpt.x as f32, cpt.y as f32, dt, uw, uh, scale_f);
+                    });
+                }
                 DragAction::Move { grab_x, grab_y, start_x, start_y } => {
-                    s.win_x = start_x + (pt.x - grab_x);
-                    s.win_y = start_y + (pt.y - grab_y);
+                    with_state(|s| {
+                        s.win_x = start_x + (pt.x - grab_x);
+                        s.win_y = start_y + (pt.y - grab_y);
+                    });
                 }
                 DragAction::Resize { edge, grab_x, grab_y, start_x, start_y, start_w, start_h } => {
-                    let dx = pt.x - grab_x;
-                    let dy = pt.y - grab_y;
-                    let (mut nx, mut ny, mut nw, mut nh) = (start_x, start_y, start_w, start_h);
-                    if matches!(edge, ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft) {
-                        nw = (start_w - dx).max(min_w);
-                        nx = start_x + (start_w - nw);
-                    }
-                    if matches!(edge, ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight) {
-                        nw = (start_w + dx).max(min_w);
-                    }
-                    if matches!(edge, ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight) {
-                        nh = (start_h - dy).max(min_h);
-                        ny = start_y + (start_h - nh);
-                    }
-                    if matches!(edge, ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight) {
-                        nh = (start_h + dy).max(min_h);
-                    }
-                    s.win_x = nx;
-                    s.win_y = ny;
-                    s.win_w = nw;
-                    s.win_h = nh;
-                    s.normal_size = (nw, nh);
+                    with_state(|s| {
+                        let dx = pt.x - grab_x;
+                        let dy = pt.y - grab_y;
+                        let (mut nx, mut ny, mut nw, mut nh) = (start_x, start_y, start_w, start_h);
+                        if matches!(edge, ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft) {
+                            nw = (start_w - dx).max(min_w);
+                            nx = start_x + (start_w - nw);
+                        }
+                        if matches!(edge, ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight) {
+                            nw = (start_w + dx).max(min_w);
+                        }
+                        if matches!(edge, ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight) {
+                            nh = (start_h - dy).max(min_h);
+                            ny = start_y + (start_h - nh);
+                        }
+                        if matches!(edge, ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight) {
+                            nh = (start_h + dy).max(min_h);
+                        }
+                        s.win_x = nx;
+                        s.win_y = ny;
+                        s.win_w = nw;
+                        s.win_h = nh;
+                        s.normal_size = (nw, nh);
+                    });
                 }
                 DragAction::None => {}
-            });
+            }
             0
         }
         WM_LBUTTONUP => {
-            let was_dragging = with_state(|s| {
-                let active = s.drag != DragAction::None;
+            let dpi = DPI_CELL.with(Cell::get);
+            let scale_f = dpi.max(72) as f32 / 96.0;
+            let (was_dragging, sync_settings) = with_state(|s| {
+                let prev = s.drag;
                 s.drag = DragAction::None;
-                active
+                let uw = s.win_w.max(1) as usize;
+                let uh = s.win_h.max(1) as usize;
+                let mut need_sync = false;
+                match prev {
+                    DragAction::GrabJoker => {
+                        s.joker.end_grab(uw, uh, scale_f);
+                    }
+                    DragAction::GrabDancer => {
+                        let pos = s.dancer.end_grab(uw, uh, scale_f);
+                        s.settings.dancer_pos_x = pos;
+                        s.settings.dancer_side = if pos >= 0.5 {
+                            DancerSide::Right
+                        } else {
+                            DancerSide::Left
+                        };
+                        s.save();
+                        need_sync = true;
+                    }
+                    _ => {}
+                }
+                (prev != DragAction::None, need_sync)
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
             if was_dragging {
                 ReleaseCapture();
+            }
+            if sync_settings {
+                settings_ui::sync_settings_ui();
             }
             0
         }
         WM_CAPTURECHANGED => {
-            with_state(|s| s.drag = DragAction::None);
+            let dpi = DPI_CELL.with(Cell::get);
+            let scale_f = dpi.max(72) as f32 / 96.0;
+            let need_sync = with_state(|s| {
+                let prev = s.drag;
+                s.drag = DragAction::None;
+                let uw = s.win_w.max(1) as usize;
+                let uh = s.win_h.max(1) as usize;
+                match prev {
+                    DragAction::GrabJoker => {
+                        s.joker.end_grab(uw, uh, scale_f);
+                        false
+                    }
+                    DragAction::GrabDancer => {
+                        let pos = s.dancer.end_grab(uw, uh, scale_f);
+                        s.settings.dancer_pos_x = pos;
+                        s.settings.dancer_side = if pos >= 0.5 {
+                            DancerSide::Right
+                        } else {
+                            DancerSide::Left
+                        };
+                        s.save();
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            .unwrap_or(false);
+            if need_sync {
+                settings_ui::sync_settings_ui();
+            }
             0
         }
         WM_LBUTTONDBLCLK => {
@@ -1836,14 +2314,29 @@ pub fn run() {
             let dt = tick_frame(hwnd);
             settings_ui::tick_and_draw(dt);
 
-            let is_vis = with_state(|s| s.visible).unwrap_or(false);
-            if is_vis {
+            let (is_vis, is_fs_hidden) = with_state(|s| (s.visible, s.fs_hidden)).unwrap_or((false, false));
+            if is_vis && !is_fs_hidden {
                 let _ = DwmFlush();
+            } else if is_vis && is_fs_hidden {
+                std::thread::sleep(std::time::Duration::from_millis(250));
             } else {
                 WaitMessage();
             }
         }
 
         timeEndPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_rect_coverage_check() {
+        assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
+        assert!(rect_covers_monitor((-1, -1, 1921, 1081), (0, 0, 1920, 1080)));
+        assert!(!rect_covers_monitor((100, 100, 1500, 900), (0, 0, 1920, 1080)));
+        assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
     }
 }
