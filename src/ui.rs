@@ -62,13 +62,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, WaitMessage, GWL_EXSTYLE, HICON, HMENU,
     HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
+    IDC_SIZEWE, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
     WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONUP, WM_SETCURSOR, WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
@@ -217,6 +217,7 @@ struct AppState {
     last_mir_pos_ms: u64,
     last_media_rev: u64,
     last_click_through: Option<bool>,
+    last_no_activate: Option<bool>,
     last_present: Instant,
     force_redraw: bool,
     idle_settled: bool,
@@ -431,6 +432,7 @@ impl AppState {
             last_mir_pos_ms: 0,
             last_media_rev: u64::MAX,
             last_click_through: None,
+            last_no_activate: None,
             last_present: past_now,
             force_redraw: true,
             idle_settled: false,
@@ -1103,17 +1105,22 @@ fn rect_covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> 
     wl <= ml + 2 && wt <= mt + 2 && wr >= mr - 2 && wb >= mb - 2
 }
 
-unsafe fn is_other_app_fullscreen_on_same_monitor(my_hwnd: HWND, settings_hwnd: HWND) -> bool {
+unsafe fn is_other_app_fullscreen_on_same_monitor(
+    my_hwnd: HWND,
+    settings_hwnd: HWND,
+    popup_hwnd: HWND,
+) -> Option<bool> {
     let fg = GetForegroundWindow();
-    if fg.is_null()
-        || fg == my_hwnd
-        || fg == settings_hwnd
-        || fg == GetDesktopWindow()
+    // Preserve previous fullscreen state while interacting with PulseScope's own windows
+    if fg.is_null() || fg == my_hwnd || fg == settings_hwnd || fg == popup_hwnd {
+        return None;
+    }
+    if fg == GetDesktopWindow()
         || fg == GetShellWindow()
         || IsIconic(fg) != 0
         || IsWindowVisible(fg) == 0
     {
-        return false;
+        return Some(false);
     }
 
     let mut cls_buf = [0u16; 64];
@@ -1124,30 +1131,30 @@ unsafe fn is_other_app_fullscreen_on_same_monitor(my_hwnd: HWND, settings_hwnd: 
             cls.as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
         ) {
-            return false;
+            return Some(false);
         }
     }
 
     let my_mon = MonitorFromWindow(my_hwnd, MONITOR_DEFAULTTONEAREST);
     let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     if my_mon.is_null() || fg_mon.is_null() || my_mon != fg_mon {
-        return false;
+        return Some(false);
     }
 
     let mut wrc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     if GetWindowRect(fg, &mut wrc) == 0 {
-        return false;
+        return Some(false);
     }
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoW(my_mon, &mut mi) == 0 {
-        return false;
+        return Some(false);
     }
     let mr = mi.rcMonitor;
-    rect_covers_monitor(
+    Some(rect_covers_monitor(
         (wrc.left, wrc.top, wrc.right, wrc.bottom),
         (mr.left, mr.top, mr.right, mr.bottom),
-    )
+    ))
 }
 
 fn rect_hit(rc: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
@@ -1323,6 +1330,7 @@ unsafe extern "system" fn vol_popup_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
         WM_SETCURSOR => {
             SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
             1
@@ -2730,32 +2738,38 @@ fn tick_frame(hwnd: HWND) -> f32 {
     .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, EdgeLayoutPreset::Center, 24, false, false, false));
 
     if need_fs_check {
-        let is_fs = unsafe {
-            is_other_app_fullscreen_on_same_monitor(hwnd, settings_ui::settings_hwnd())
+        let fs_opt = unsafe {
+            is_other_app_fullscreen_on_same_monitor(
+                hwnd,
+                settings_ui::settings_hwnd(),
+                VOL_POPUP_HWND.with(Cell::get),
+            )
         };
-        let action = with_state(|s| {
-            s.fs_active = is_fs;
-            if !fs_hide_on || !visible {
-                return None;
-            }
-            if is_fs && !s.fs_hidden {
-                s.fs_hidden = true;
-                sync_mir_state(s);
-                Some(false)
-            } else if !is_fs && s.fs_hidden {
-                s.fs_hidden = false;
-                s.force_redraw = true;
-                s.idle_settled = false;
-                sync_mir_state(s);
-                Some(true)
-            } else {
-                None
-            }
-        })
-        .flatten();
-        if let Some(show) = action {
-            unsafe {
-                ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        if let Some(is_fs) = fs_opt {
+            let action = with_state(|s| {
+                s.fs_active = is_fs;
+                if !fs_hide_on || !visible {
+                    return None;
+                }
+                if is_fs && !s.fs_hidden {
+                    s.fs_hidden = true;
+                    sync_mir_state(s);
+                    Some(false)
+                } else if !is_fs && s.fs_hidden {
+                    s.fs_hidden = false;
+                    s.force_redraw = true;
+                    s.idle_settled = false;
+                    sync_mir_state(s);
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(show) = action {
+                unsafe {
+                    ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                }
             }
         }
     }
@@ -2910,7 +2924,8 @@ fn tick_frame(hwnd: HWND) -> f32 {
             && !(state.fs_active && hovered)
             && hover_btn == HoverButton::None
             && !on_edge_seek;
-        apply_click_through(hwnd, want_ct, &mut state.last_click_through);
+        apply_ex_style(hwnd, WS_EX_TRANSPARENT, want_ct, &mut state.last_click_through);
+        apply_ex_style(hwnd, WS_EX_NOACTIVATE, is_edge_now, &mut state.last_no_activate);
 
         state.timeline_hover += (tl_hov_target - state.timeline_hover) * (1.0 - (-11.0 * dt).exp());
         if tl_hx.is_some() {
@@ -3544,19 +3559,19 @@ fn run_hotkey_action(hwnd: HWND, action: HotkeyAction) {
     }
 }
 
-fn apply_click_through(hwnd: HWND, enable: bool, cache: &mut Option<bool>) {
+fn apply_ex_style(hwnd: HWND, flag: u32, enable: bool, cache: &mut Option<bool>) {
     if *cache == Some(enable) {
         return;
     }
     *cache = Some(enable);
     unsafe {
         let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let has = (cur & (WS_EX_TRANSPARENT as isize)) != 0;
+        let has = (cur & (flag as isize)) != 0;
         if enable != has {
             let next = if enable {
-                cur | (WS_EX_TRANSPARENT as isize)
+                cur | (flag as isize)
             } else {
-                cur & !(WS_EX_TRANSPARENT as isize)
+                cur & !(flag as isize)
             };
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
         }
@@ -3601,6 +3616,13 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_MOUSEACTIVATE => {
+            if with_state(|s| s.settings.window_form == WindowForm::EdgeAura).unwrap_or(false) {
+                MA_NOACTIVATE as isize
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_SETCURSOR => {
             let (mini, anim, w, h, show_mc, show_rep, j_on, d_on, form, edge_layout, has_dur) = with_state(|s| {
                 (
@@ -4283,7 +4305,7 @@ pub fn run() {
         };
         RegisterClassW(&pwc);
         let pop_hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
             pop_class.as_ptr(),
             ptr::null(),
             WS_POPUP,
