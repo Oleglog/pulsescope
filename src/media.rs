@@ -686,10 +686,11 @@ fn read_thumbnail_palette(
     extract_cover_palette(img.as_raw(), img.width(), img.height())
 }
 
+type PendingNativeRepeat = Arc<Mutex<Option<(String, RepeatMode, Instant)>>>;
+
 pub struct MediaMonitor {
     raw: Arc<Mutex<RawPoll>>,
     local_repeat: Arc<Mutex<Option<String>>>,
-    pending_native_repeat: Arc<Mutex<Option<(String, RepeatMode, Instant)>>>,
     cmd_tx: mpsc::Sender<(MediaCommand, Option<String>)>,
 }
 
@@ -697,20 +698,18 @@ impl MediaMonitor {
     pub fn start() -> Self {
         let raw = Arc::new(Mutex::new(RawPoll::default()));
         let local_repeat = Arc::new(Mutex::new(None));
-        let pending_native_repeat = Arc::new(Mutex::new(None));
+        let pending_native_repeat: PendingNativeRepeat = Arc::new(Mutex::new(None));
         let shared = Arc::clone(&raw);
         let shared_rep = Arc::clone(&local_repeat);
-        let shared_pending = Arc::clone(&pending_native_repeat);
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let _ = thread::Builder::new()
             .name("pulsescope-smtc".to_string())
-            .spawn(move || poll_loop(shared, shared_rep, shared_pending, cmd_rx));
+            .spawn(move || poll_loop(shared, shared_rep, pending_native_repeat, cmd_rx));
 
         Self {
             raw,
             local_repeat,
-            pending_native_repeat,
             cmd_tx,
         }
     }
@@ -886,7 +885,7 @@ fn execute_media_command(
     cmd: MediaCommand,
     target_app: Option<&str>,
     local_repeat: &Arc<Mutex<Option<String>>>,
-    pending_native: &Arc<Mutex<Option<(String, RepeatMode, Instant)>>>,
+    pending_native: &PendingNativeRepeat,
 ) {
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return;
@@ -1081,7 +1080,7 @@ fn poll_once(
 fn reconcile_pending_native_repeat(
     sessions: &[MediaInfo],
     local_repeat: &Arc<Mutex<Option<String>>>,
-    pending_native: &Arc<Mutex<Option<(String, RepeatMode, Instant)>>>,
+    pending_native: &PendingNativeRepeat,
 ) {
     let check = {
         let Ok(guard) = pending_native.lock() else {
@@ -1118,7 +1117,7 @@ fn reconcile_pending_native_repeat(
 fn poll_loop(
     shared: Arc<Mutex<RawPoll>>,
     local_repeat: Arc<Mutex<Option<String>>>,
-    pending_native: Arc<Mutex<Option<(String, RepeatMode, Instant)>>>,
+    pending_native: PendingNativeRepeat,
     cmd_rx: mpsc::Receiver<(MediaCommand, Option<String>)>,
 ) {
     unsafe {

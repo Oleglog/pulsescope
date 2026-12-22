@@ -117,7 +117,7 @@
         btn.classList.contains("m-repeat_one") ||
         btn.classList.contains("m-repeat_all") ||
         btn.classList.contains("is-active");
-      if (label.includes("one") || label.includes("один") || label.includes("трек") && active) {
+      if (label.includes("one") || label.includes("один") || (label.includes("трек") && active)) {
         return { canRepeat: true, mode: "one" };
       }
       if (active || label.includes("disable repeat") || label.includes("выключить повтор")) {
