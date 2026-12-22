@@ -246,6 +246,7 @@ struct AppState {
     font_lyric_active: HFONT,
     font_lyric_side: HFONT,
     font_stt: HFONT,
+    font_mono: HFONT,
 }
 
 impl AppState {
@@ -381,6 +382,7 @@ impl AppState {
             font_lyric_active: ptr::null_mut(),
             font_lyric_side: ptr::null_mut(),
             font_stt: ptr::null_mut(),
+            font_mono: ptr::null_mut(),
         }
     }
 
@@ -678,6 +680,14 @@ pub fn generate_track_poster_now() -> String {
             s.settings.custom_colors
         };
         let pal = s.settings.palette.colors_with_custom(eff_custom);
+        let poster_cover = match s.settings.palette {
+            PaletteKind::Cover | PaletteKind::Custom => eff_custom,
+            _ => CustomColors {
+                stop_a: pal.stop_a,
+                stop_b: pal.stop_b,
+                stop_c: pal.stop_c,
+            },
+        };
         let genre = entry
             .and_then(|e| e.ai_profile.as_ref())
             .map(|a| a.genre.clone())
@@ -700,7 +710,7 @@ pub fn generate_track_poster_now() -> String {
             bpm,
             peak_db,
             duration_ms,
-            cover: eff_custom,
+            cover: poster_cover,
             palette: pal,
             timeline,
         }
@@ -1113,7 +1123,11 @@ pub fn request_exit() {
 }
 
 fn create_font(px_height: i32, weight: i32, dpi: i32, quality: u32) -> HFONT {
-    let face = to_wide("Segoe UI Variable Text");
+    create_font_face("Segoe UI Variable Text", px_height, weight, dpi, quality)
+}
+
+fn create_font_face(face_name: &str, px_height: i32, weight: i32, dpi: i32, quality: u32) -> HFONT {
+    let face = to_wide(face_name);
     unsafe {
         CreateFontW(
             -scale(px_height, dpi),
@@ -1861,7 +1875,7 @@ unsafe fn present_widget(hwnd: HWND) {
                     };
                     let cx = tl_l as f32 + frac * tw_f;
                     let urgency = (1.0 - eta / 3.8).clamp(0.0, 1.0);
-                    let col = lerp_rgb(pal.stop_b, (255, 232, 160), urgency);
+                    let col = lerp_rgb((229, 192, 123), (246, 222, 176), urgency);
                     Some((format!("DROP {:.1}с", eta.max(0.0)), cx, col, true))
                 } else if state.timeline_hover > 0.35 && dur > 0 {
                     if let Some(hx) = state.timeline_hover_x.filter(|&x| x >= tl_l && x <= tl_r) {
@@ -1884,7 +1898,7 @@ unsafe fn present_widget(hwnd: HWND) {
                         } else {
                             format!("{} / {}", format_mm_ss(hover_ms), format_mm_ss(dur))
                         };
-                        let col = if near_drop { (255, 232, 168) } else { pal.text };
+                        let col = if near_drop { (246, 222, 176) } else { pal.text };
                         Some((lbl, hx as f32, col, false))
                     } else {
                         None
@@ -1896,7 +1910,7 @@ unsafe fn present_widget(hwnd: HWND) {
                 if let Some((text, target_cx, accent_col, is_drop)) = badge_info {
                     let (ml, mw_t) = rasterize_centered_mask(
                         scratch,
-                        state.font_stt,
+                        state.font_mono,
                         &text,
                         scale(10, dpi),
                         (w - scale(20, dpi)).max(40),
@@ -1919,9 +1933,9 @@ unsafe fn present_widget(hwnd: HWND) {
                     let py1 = (pill_cy + p_hh + 1.5).ceil().min(h as f32 - 1.0) as i32;
                     let px0 = (pill_cx - p_hw - 1.5).floor().max(0.0) as i32;
                     let px1 = (pill_cx + p_hw + 1.5).ceil().min(w as f32 - 1.0) as i32;
-                    let bg_col = if is_drop { lerp_rgb(pal.bg, pal.stop_b, 0.25) } else { pal.bg };
-                    let bdr_col = if is_drop { accent_col } else { pal.border };
-                    let bg_a = if is_drop { 0.88 } else { 0.82 * state.timeline_hover.clamp(0.0, 1.0) };
+                    let bg_col = if is_drop { (24, 21, 15) } else { (14, 14, 17) };
+                    let bdr_col = if is_drop { (229, 192, 123) } else { (59, 59, 66) };
+                    let bg_a = if is_drop { 0.94 } else { 0.88 * state.timeline_hover.clamp(0.0, 1.0) };
                     for yy in py0..=py1 {
                         for xx in px0..=px1 {
                             let d = sd_round_rect(xx as f32 + 0.5, yy as f32 + 0.5, pill_cx, pill_cy, p_hw, p_hh, p_hh);
@@ -3080,7 +3094,7 @@ unsafe extern "system" fn wnd_proc(
                     settings_ui::sync_settings_ui();
                 }
                 0x43 => {
-                    let p = with_state(|s| s.settings.palette.next()).unwrap_or(PaletteKind::Aurora);
+                    let p = with_state(|s| s.settings.palette.next()).unwrap_or(PaletteKind::Mono);
                     set_palette(p);
                     settings_ui::sync_settings_ui();
                 }
@@ -3204,12 +3218,14 @@ unsafe extern "system" fn wnd_proc(
                     s.font_lyric_active,
                     s.font_lyric_side,
                     s.font_stt,
+                    s.font_mono,
                 ];
                 s.tray_icon = ptr::null_mut();
                 s.font_title = ptr::null_mut();
                 s.font_lyric_active = ptr::null_mut();
                 s.font_lyric_side = ptr::null_mut();
                 s.font_stt = ptr::null_mut();
+                s.font_mono = ptr::null_mut();
                 (icon, fonts)
             });
             if let Some((icon, fonts)) = res {
@@ -3301,6 +3317,7 @@ pub fn run() {
         let font_lyric_active = create_font(22, FW_BOLD as i32, dpi, ANTIALIASED_QUALITY as u32);
         let font_lyric_side = create_font(15, FW_SEMIBOLD as i32, dpi, ANTIALIASED_QUALITY as u32);
         let font_stt = create_font(13, FW_SEMIBOLD as i32, dpi, ANTIALIASED_QUALITY as u32);
+        let font_mono = create_font_face("Cascadia Mono", 11, FW_SEMIBOLD as i32, dpi, ANTIALIASED_QUALITY as u32);
         let tray_icon = create_tray_icon();
 
         with_state(|s| {
@@ -3314,6 +3331,7 @@ pub fn run() {
             s.font_lyric_active = font_lyric_active;
             s.font_lyric_side = font_lyric_side;
             s.font_stt = font_stt;
+            s.font_mono = font_mono;
         });
 
         apply_topmost(hwnd, initial_topmost);

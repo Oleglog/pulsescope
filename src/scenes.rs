@@ -915,7 +915,7 @@ pub fn draw_anticipation_timeline(
             let target_x = (play_x + (eta * 1000.0 / dur) * tw).clamp(l as f32, r as f32);
             let fx0 = play_x.min(target_x) as i32;
             let fx1 = play_x.max(target_x) as i32;
-            let fuse_col = lerp_rgb(pal.stop_b, (255, 232, 160), urgency);
+            let fuse_col = lerp_rgb((229, 192, 123), (246, 222, 176), urgency);
             let cy_i = cy.round() as i32;
             for x in fx0..=fx1 {
                 add_px(buf, w, h, x, cy_i, fuse_col, 0.55 + urgency * 0.45);
@@ -933,12 +933,12 @@ pub fn draw_anticipation_timeline(
         let upcoming = (0..=3_800).contains(&diff_ms);
         let dr = (if upcoming { 4.2 } else { 2.6 + exp * 1.1 }) * scale_f;
         let dcol = if upcoming {
-            (255, 232, 168)
+            (246, 222, 176)
         } else {
-            lerp_rgb(pal.stop_c, (255, 255, 255), 0.32)
+            lerp_rgb(pal.stop_c, (244, 244, 245), 0.32)
         };
         if upcoming {
-            draw_diamond_aa(buf, (w, h), (dx, cy), dr + 2.5 * scale_f, pal.stop_b, 0.34);
+            draw_diamond_aa(buf, (w, h), (dx, cy), dr + 2.5 * scale_f, (229, 192, 123), 0.34);
         }
         draw_diamond_aa(buf, (w, h), (dx, cy), dr, dcol, if upcoming { 0.96 } else { 0.62 + exp * 0.25 });
     }
@@ -1154,20 +1154,20 @@ pub fn draw_skin_overlay(
                 let vu = ((ctx.ai.lufs_db + 42.0) / 38.0).clamp(0.0, 1.0);
                 let n_ang = -PI * 0.82 + vu * (PI * 0.64);
                 let tip = (dcx + n_ang.cos() * (r - 2.0 * ctx.scale_f), dcy + n_ang.sin() * (r - 2.0 * ctx.scale_f));
-                draw_line_aa(buf, (w, h), (dcx, dcy), tip, (251, 146, 60), 0.98, false);
-                draw_line_aa(buf, (w, h), (dcx + 1.0, dcy), (tip.0 + 1.0, tip.1), (255, 196, 120), 0.45, true);
+                draw_line_aa(buf, (w, h), (dcx, dcy), tip, (244, 244, 245), 0.98, false);
+                draw_line_aa(buf, (w, h), (dcx + 1.0, dcy), (tip.0 + 1.0, tip.1), (255, 255, 255), 0.35, true);
                 // Pivot cap + peak LED dot
                 for oy in -3i32..=3 {
                     for ox in -3i32..=3 {
                         if ox * ox + oy * oy <= 9 {
-                            blend_px(buf, w, h, dcx.round() as i32 + ox, dcy.round() as i32 + oy, (206, 212, 224), 0.92);
+                            blend_px(buf, w, h, dcx.round() as i32 + ox, dcy.round() as i32 + oy, (212, 212, 216), 0.94);
                         }
                     }
                 }
                 let led_on = (ctx.ai.kick_pulse * 0.7 + ctx.ai.drop * 0.8).clamp(0.0, 1.0);
                 let led_x = box_r - (10.0 * ctx.scale_f).round() as i32;
                 let led_y = box_t + (8.0 * ctx.scale_f).round() as i32;
-                let led_col = lerp_rgb((66, 28, 28), (255, 72, 66), led_on);
+                let led_col = lerp_rgb((64, 28, 30), (240, 113, 120), led_on);
                 for oy in -2i32..=2 {
                     for ox in -2i32..=2 {
                         if ox * ox + oy * oy <= 4 {

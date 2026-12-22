@@ -953,11 +953,13 @@ fn draw_particles(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, sca
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_hover_button_bg(
     buf: &mut [u32],
     dims: (usize, usize),
     rc: (i32, i32, i32, i32),
     hovered: bool,
+    inverted: bool,
     anim: f32,
     pal: Palette,
     scale_f: f32,
@@ -968,10 +970,19 @@ fn draw_hover_button_bg(
     let cy = (top + bottom) as f32 * 0.5;
     let hw = (right - left) as f32 * 0.5;
     let hh = (bottom - top) as f32 * 0.5;
-    let radius = 8.0 * scale_f;
-    let fill = if hovered { (56, 62, 80) } else { (26, 30, 42) };
-    let border = if hovered { pal.accent } else { pal.border };
-    let icon_col = if hovered { (255, 255, 255) } else { pal.text };
+    let radius = 7.0 * scale_f;
+    let (fill, border, icon_col, bg_alpha) = if inverted {
+        (
+            if hovered { (255, 255, 255) } else { (244, 244, 245) },
+            if hovered { (255, 255, 255) } else { (244, 244, 245) },
+            (9, 9, 11),
+            0.96,
+        )
+    } else if hovered {
+        ((38, 38, 43), (88, 88, 96), (255, 255, 255), 0.94)
+    } else {
+        ((20, 20, 23), (39, 39, 43), pal.text, 0.84)
+    };
 
     for y in (top - 2)..=(bottom + 2) {
         let fy = y as f32 + 0.5;
@@ -979,7 +990,6 @@ fn draw_hover_button_bg(
             let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, radius);
             if d < 1.0 {
                 let cov = (0.7 - d).clamp(0.0, 1.0) * anim;
-                let bg_alpha = if hovered { 0.94 } else { 0.84 };
                 blend_px(buf, w, h, x, y, fill, cov * bg_alpha);
                 if d.abs() < 1.0 {
                     blend_px(buf, w, h, x, y, border, (1.0 - d.abs()).clamp(0.0, 1.0) * anim * 0.9);
@@ -1004,6 +1014,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         (w, h),
         gr,
         view.hover_btn == HoverButton::Gear,
+        false,
         anim,
         pal,
         scale_f,
@@ -1035,6 +1046,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         (w, h),
         mr,
         view.hover_btn == HoverButton::Mini,
+        view.mini_mode,
         anim,
         pal,
         scale_f,
@@ -1066,6 +1078,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
             (w, h),
             nr,
             view.hover_btn == HoverButton::MediaNext,
+            false,
             anim,
             pal,
             scale_f,
@@ -1078,6 +1091,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
             (w, h),
             pr,
             view.hover_btn == HoverButton::MediaPlay,
+            view.is_playing,
             anim,
             pal,
             scale_f,
@@ -1090,6 +1104,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
             (w, h),
             vr,
             view.hover_btn == HoverButton::MediaPrev,
+            false,
             anim,
             pal,
             scale_f,
@@ -1585,6 +1600,8 @@ mod tests {
             VizMode::Chladni,
         ];
         let pals = [
+            PaletteKind::Mono,
+            PaletteKind::Titanium,
             PaletteKind::Aurora,
             PaletteKind::Cyberpunk,
             PaletteKind::Solar,

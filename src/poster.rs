@@ -78,14 +78,33 @@ fn format_duration(ms: u64) -> String {
     format!("{}:{:02}", sec / 60, sec % 60)
 }
 
+fn is_mono_color(c: (u8, u8, u8)) -> bool {
+    let hi = c.0.max(c.1).max(c.2) as i32;
+    let lo = c.0.min(c.1).min(c.2) as i32;
+    (hi - lo) <= 24
+}
+
+fn is_mono_poster(cover: CustomColors) -> bool {
+    is_mono_color(cover.stop_a) && is_mono_color(cover.stop_b) && is_mono_color(cover.stop_c)
+}
+
 /// Pure CPU artwork rendering for the generative vinyl soundprint poster.
 pub fn render_poster_canvas(spec: &PosterSpec) -> Vec<u32> {
     let w = POSTER_W;
     let h = POSTER_H;
     let mut buf = vec![pack_px(10, 12, 18); w * h];
 
-    let bg_top = lerp_rgb((9, 10, 15), spec.cover.stop_a, 0.14);
-    let bg_bot = lerp_rgb((6, 7, 11), spec.cover.stop_c, 0.10);
+    let mono_poster = is_mono_poster(spec.cover);
+    let bg_top = if mono_poster {
+        (9, 9, 11)
+    } else {
+        lerp_rgb((9, 10, 15), spec.cover.stop_a, 0.14)
+    };
+    let bg_bot = if mono_poster {
+        (9, 9, 11)
+    } else {
+        lerp_rgb((6, 7, 11), spec.cover.stop_c, 0.10)
+    };
     let cx = w as f32 * 0.5;
     let disc_cy = 486.0f32;
     let max_glow_r = 460.0f32;
@@ -153,8 +172,12 @@ pub fn render_poster_canvas(spec: &PosterSpec) -> Vec<u32> {
             }
             if r <= label_r {
                 let lr = (r - hole_r) / (label_r - hole_r);
-                let col = sample_grad(spec.cover, (t * 0.75 + lr * 0.25).rem_euclid(1.0));
-                let shaded = lerp_rgb((16, 18, 28), col, 0.78 - lr * 0.22);
+                let shaded = if mono_poster {
+                    lerp_rgb((244, 244, 245), (218, 218, 224), lr * 0.65)
+                } else {
+                    let col = sample_grad(spec.cover, (t * 0.75 + lr * 0.25).rem_euclid(1.0));
+                    lerp_rgb((16, 18, 28), col, 0.78 - lr * 0.22)
+                };
                 blend_px(&mut buf, w, h, x as i32, y as i32, shaded, 0.98);
                 if (r - label_r).abs() < 1.5 {
                     blend_px(&mut buf, w, h, x as i32, y as i32, (250, 252, 255), 0.7);
@@ -335,6 +358,7 @@ unsafe fn draw_gdi_line(dc: HDC, font: HFONT, text: &str, rc: RECT, col: (u8, u8
 
 fn render_poster_with_text(spec: &PosterSpec) -> Vec<u32> {
     let mut pixels = render_poster_canvas(spec);
+    let mono_poster = is_mono_poster(spec.cover);
     unsafe {
         let screen_dc = GetDC(ptr::null_mut());
         if screen_dc.is_null() {
@@ -376,8 +400,12 @@ fn render_poster_with_text(spec: &PosterSpec) -> Vec<u32> {
             } else {
                 spec.artist.trim()
             };
-            let muted = lerp_rgb((170, 178, 198), spec.cover.stop_b, 0.28);
-            let bright = (246, 248, 255);
+            let muted = if mono_poster {
+                (180, 180, 188)
+            } else {
+                lerp_rgb((170, 178, 198), spec.cover.stop_b, 0.28)
+            };
+            let bright = (244, 244, 245);
 
             draw_gdi_line(
                 dc,

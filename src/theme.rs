@@ -167,6 +167,8 @@ impl WindowForm {
 #[serde(rename_all = "lowercase")]
 pub enum PaletteKind {
     #[default]
+    Mono,
+    Titanium,
     Aurora,
     Cyberpunk,
     Solar,
@@ -439,7 +441,7 @@ impl Default for AppSettings {
             adaptive_pool: AdaptivePool::All,
             island_pos: None,
             active_theme_pack: String::new(),
-            palette: PaletteKind::Aurora,
+            palette: PaletteKind::Mono,
             custom_colors: CustomColors::default(),
             opacity_pct: default_opacity_pct(),
             show_media: true,
@@ -525,18 +527,42 @@ impl AppSettings {
 impl PaletteKind {
     pub fn next(self) -> Self {
         match self {
+            Self::Mono => Self::Titanium,
+            Self::Titanium => Self::Aurora,
             Self::Aurora => Self::Cyberpunk,
             Self::Cyberpunk => Self::Solar,
             Self::Solar => Self::Ocean,
             Self::Ocean => Self::Prism,
             Self::Prism => Self::Cover,
             Self::Cover => Self::Custom,
-            Self::Custom => Self::Aurora,
+            Self::Custom => Self::Mono,
         }
     }
 
     pub fn colors_with_custom(self, custom: CustomColors) -> Palette {
         match self {
+            Self::Mono => Palette {
+                bg: (9, 9, 11),
+                border: (39, 39, 43),
+                text: (244, 244, 245),
+                muted: (142, 142, 150),
+                glow: (220, 220, 226),
+                accent: (244, 244, 245),
+                stop_a: (110, 110, 118),
+                stop_b: (220, 220, 226),
+                stop_c: (250, 250, 252),
+            },
+            Self::Titanium => Palette {
+                bg: (9, 10, 12),
+                border: (42, 46, 54),
+                text: (244, 247, 252),
+                muted: (146, 154, 168),
+                glow: (190, 200, 214),
+                accent: (228, 234, 244),
+                stop_a: (96, 106, 120),
+                stop_b: (190, 200, 214),
+                stop_c: (244, 247, 252),
+            },
             Self::Aurora => Palette {
                 bg: (11, 14, 22),
                 border: (54, 70, 98),
@@ -647,7 +673,7 @@ impl PaletteKind {
 #[inline]
 pub fn shade_color(base: (u8, u8, u8), v: f32) -> (u8, u8, u8) {
     let vk = v.clamp(0.0, 1.0);
-    let dark_base = lerp_rgb((18, 22, 32), base, 0.62 + vk * 0.38);
+    let dark_base = lerp_rgb((18, 18, 21), base, 0.62 + vk * 0.38);
     if vk > 0.65 {
         lerp_rgb(dark_base, (255, 255, 255), (vk - 0.65) * 0.55)
     } else {
@@ -750,10 +776,12 @@ mod tests {
         let legacy: WindowForm = serde_json::from_str("\"ghost\"").unwrap();
         assert_eq!(legacy, WindowForm::Card);
 
+        assert_eq!(PaletteKind::Mono.next(), PaletteKind::Titanium);
+        assert_eq!(PaletteKind::Titanium.next(), PaletteKind::Aurora);
         assert_eq!(PaletteKind::Aurora.next(), PaletteKind::Cyberpunk);
         assert_eq!(PaletteKind::Prism.next(), PaletteKind::Cover);
         assert_eq!(PaletteKind::Cover.next(), PaletteKind::Custom);
-        assert_eq!(PaletteKind::Custom.next(), PaletteKind::Aurora);
+        assert_eq!(PaletteKind::Custom.next(), PaletteKind::Mono);
 
         assert_eq!(DancerKind::Combo.next(), DancerKind::Toothless);
         assert_eq!(DancerKind::Toothless.next(), DancerKind::Breakdance);

@@ -34,18 +34,21 @@ const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 const BASE_W: i32 = 440;
 const BASE_H: i32 = 656;
 
-const BG_TOP: (u8, u8, u8) = (20, 22, 30);
-const BG_BOT: (u8, u8, u8) = (15, 16, 23);
-const CARD_BG: (u8, u8, u8) = (28, 31, 42);
-const PILL_BG: (u8, u8, u8) = (38, 41, 56);
-const PILL_HOVER: (u8, u8, u8) = (50, 54, 72);
-const BORDER: (u8, u8, u8) = (56, 62, 82);
-const ACCENT: (u8, u8, u8) = (96, 205, 255);
-const TEXT_PRI: (u8, u8, u8) = (242, 245, 252);
-const TEXT_MUTED: (u8, u8, u8) = (152, 160, 182);
-const TEXT_DARK: (u8, u8, u8) = (10, 14, 22);
-const EXIT_BG: (u8, u8, u8) = (68, 28, 36);
-const EXIT_BORDER: (u8, u8, u8) = (146, 56, 68);
+const BG_TOP: (u8, u8, u8) = (9, 9, 11);
+const BG_BOT: (u8, u8, u8) = (9, 9, 11);
+const CARD_BG: (u8, u8, u8) = (20, 20, 23);
+const PILL_BG: (u8, u8, u8) = (28, 28, 32);
+const PILL_HOVER: (u8, u8, u8) = (38, 38, 43);
+const BORDER: (u8, u8, u8) = (39, 39, 43);
+const BORDER_STRONG: (u8, u8, u8) = (59, 59, 66);
+const ACCENT: (u8, u8, u8) = (244, 244, 245);
+const TEXT_PRI: (u8, u8, u8) = (244, 244, 245);
+const TEXT_MUTED: (u8, u8, u8) = (142, 142, 150);
+const TEXT_DARK: (u8, u8, u8) = (9, 9, 11);
+const EXIT_BG: (u8, u8, u8) = (34, 18, 20);
+const EXIT_BG_HOVER: (u8, u8, u8) = (56, 24, 28);
+const EXIT_BORDER: (u8, u8, u8) = (240, 113, 120);
+const EXIT_TEXT: (u8, u8, u8) = (245, 159, 164);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HoverTarget {
@@ -278,7 +281,7 @@ struct TabLayout {
     poster_btn: BoxRc,
     // Tab 1: Colors
     pal_card: BoxRc,
-    pals: [BoxRc; 7],
+    pals: [BoxRc; 9],
     grad_preview: BoxRc,
     swatches: [BoxRc; 3],
     sv_rect: BoxRc,
@@ -435,7 +438,9 @@ impl TabLayout {
             BoxRc { l: mx, t: py + s(34), r: mx + m3w, b: py + s(62) },
             BoxRc { l: mx + m3w + gap, t: py + s(34), r: mx + m3w * 2 + gap, b: py + s(62) },
             BoxRc { l: mx + (m3w + gap) * 2, t: py + s(34), r: mx + m_inner, b: py + s(62) },
-            BoxRc { l: mx, t: py + s(68), r: mx + m_inner, b: py + s(100) },
+            BoxRc { l: mx, t: py + s(68), r: mx + m3w, b: py + s(96) },
+            BoxRc { l: mx + m3w + gap, t: py + s(68), r: mx + m3w * 2 + gap, b: py + s(96) },
+            BoxRc { l: mx + (m3w + gap) * 2, t: py + s(68), r: mx + m_inner, b: py + s(96) },
         ];
         let grad_preview = BoxRc { l: pad, t: pal_card.b + s(10), r: pad + inner, b: pal_card.b + s(36) };
         let sw_w = (inner - gap * 2) / 3;
@@ -679,6 +684,7 @@ struct SettingsState {
     font_semi: HFONT,
     font_title: HFONT,
     font_small: HFONT,
+    font_mono: HFONT,
     active_tab: usize,
     tab_anim: f32,
     active_swatch: usize,
@@ -706,6 +712,7 @@ impl SettingsState {
             font_semi: ptr::null_mut(),
             font_title: ptr::null_mut(),
             font_small: ptr::null_mut(),
+            font_mono: ptr::null_mut(),
             active_tab: 0,
             tab_anim: 0.0,
             active_swatch: 1,
@@ -800,20 +807,31 @@ fn fill_gradient_bar(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, pal: Palett
 }
 
 fn draw_toggle_anim(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, anim: f32, dpi: i32) {
-    let tw = scale(42, dpi);
-    let th = scale(22, dpi);
+    let tw = scale(34, dpi);
+    let th = scale(18, dpi);
     let top = rc.t + (rc.h() - th) / 2;
     let pill = BoxRc { l: rc.r - tw, t: top, r: rc.r, b: top + th };
     let a = anim.clamp(0.0, 1.0);
-    let fill = lerp_rgb((50, 54, 70), ACCENT, a);
-    let border = lerp_rgb(BORDER, ACCENT, a);
+    let fill = lerp_rgb(PILL_HOVER, ACCENT, a);
+    let border = lerp_rgb(BORDER_STRONG, ACCENT, a);
     fill_round(buf, w, h, pill, fill, border, th as f32 * 0.5);
     let kr = th as f32 * 0.5 - scale(3, dpi) as f32;
     let x0 = pill.l as f32 + th as f32 * 0.5;
     let x1 = pill.r as f32 - th as f32 * 0.5;
     let kcx = x0 + (x1 - x0) * a;
-    let kcol = lerp_rgb(TEXT_PRI, TEXT_DARK, a);
+    let kcol = lerp_rgb(TEXT_MUTED, TEXT_DARK, a);
     fill_circle(buf, w, h, (kcx, (pill.t + pill.b) as f32 * 0.5), kr, kcol, kcol);
+}
+
+fn draw_kbd_badge_bg(buf: &mut [u32], dims: (usize, usize), card: BoxRc, label_w: i32, dpi: i32) -> BoxRc {
+    let bh = scale(18, dpi);
+    let pad_x = scale(6, dpi);
+    let bw = (label_w + pad_x * 2).max(scale(20, dpi));
+    let r = card.r - scale(12, dpi);
+    let t = card.t + scale(6, dpi);
+    let rc = BoxRc { l: r - bw, t, r, b: t + bh };
+    fill_round(buf, dims.0, dims.1, rc, PILL_BG, BORDER_STRONG, scale(5, dpi) as f32);
+    rc
 }
 
 fn draw_text(hdc: HDC, font: HFONT, text: &str, rc: RECT, color: (u8, u8, u8), flags: u32) {
@@ -1026,13 +1044,15 @@ unsafe fn present_settings() {
         fill_round(buf, uw, uh, active_pill, ACCENT, ACCENT, sc(8));
 
         let pal_vals = [
+            PaletteKind::Mono,
+            PaletteKind::Titanium,
             PaletteKind::Aurora,
             PaletteKind::Cyberpunk,
             PaletteKind::Solar,
             PaletteKind::Ocean,
             PaletteKind::Prism,
-            PaletteKind::Custom,
             PaletteKind::Cover,
+            PaletteKind::Custom,
         ];
         let mode_vals = [
             VizMode::Bars,
@@ -1123,7 +1143,8 @@ unsafe fn present_settings() {
                 let tr_hov = cur.hover == HoverTarget::ThemeReloadBtn;
                 fill_round(buf, uw, uh, lay.theme_reload_btn, if tr_hov { PILL_HOVER } else { PILL_BG }, if tr_hov { ACCENT } else { BORDER }, sc(8));
                 let pst_hov = cur.hover == HoverTarget::PosterBtn;
-                fill_round(buf, uw, uh, lay.poster_btn, if pst_hov { (44, 72, 98) } else { (32, 48, 68) }, ACCENT, sc(9));
+                let pst_fill = if pst_hov { (255, 255, 255) } else { ACCENT };
+                fill_round(buf, uw, uh, lay.poster_btn, pst_fill, pst_fill, sc(8));
             }
             1 => {
                 // Palette card
@@ -1132,7 +1153,7 @@ unsafe fn present_settings() {
                 for (i, &p) in pal_vals.iter().enumerate() {
                     let on = settings.palette == p;
                     let hov = cur.hover == HoverTarget::Palette(i);
-                    let fill = if on { (52, 62, 86) } else if hov { PILL_HOVER } else { PILL_BG };
+                    let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
                     let bcol = if on { ACCENT } else { BORDER };
                     fill_round(buf, uw, uh, lay.pals[i], fill, bcol, sc(8));
                     let strip = BoxRc {
@@ -1250,7 +1271,7 @@ unsafe fn present_settings() {
                     let phov = cur.hover == HoverTarget::PasteKeyBtn;
                     fill_round(buf, uw, uh, lay.paste_key_btn, if phov { PILL_HOVER } else { PILL_BG }, if phov { ACCENT } else { BORDER }, sc(9));
                     let chov = cur.hover == HoverTarget::ClearKeyBtn;
-                    fill_round(buf, uw, uh, lay.clear_key_btn, if chov { (98, 36, 44) } else { EXIT_BG }, EXIT_BORDER, sc(9));
+                    fill_round(buf, uw, uh, lay.clear_key_btn, if chov { EXIT_BG_HOVER } else { EXIT_BG }, EXIT_BORDER, sc(8));
                 }
             }
             _ => {
@@ -1293,26 +1314,58 @@ unsafe fn present_settings() {
                 draw_toggle_anim(buf, uw, uh, lay.tog_autohide, cur.tog_anim[11], cur.dpi);
 
                 let ehov = cur.hover == HoverTarget::ExitBtn;
-                fill_round(buf, uw, uh, lay.exit_btn, if ehov { (98, 36, 44) } else { EXIT_BG }, EXIT_BORDER, sc(10));
+                fill_round(buf, uw, uh, lay.exit_btn, if ehov { EXIT_BG_HOVER } else { EXIT_BG }, EXIT_BORDER, sc(8));
             }
         }
 
-        // Crisp outer 18px border
-        let wr = sc(18).min((w.min(h) as f32) * 0.45);
+        // Crisp outer 16px monochrome border
+        let wr = sc(16).min((w.min(h) as f32) * 0.45);
         let band = wr.ceil() as i32 + 2;
         for y in 0..h {
             if y > band && y < h - band {
-                blend_px(buf, uw, uh, 0, y, BORDER, 0.85);
-                blend_px(buf, uw, uh, w - 1, y, BORDER, 0.85);
+                blend_px(buf, uw, uh, 0, y, BORDER_STRONG, 0.72);
+                blend_px(buf, uw, uh, w - 1, y, BORDER_STRONG, 0.72);
                 continue;
             }
             for x in 0..w {
                 let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, w as f32 * 0.5, h as f32 * 0.5, w as f32 * 0.5 - 0.8, h as f32 * 0.5 - 0.8, wr);
                 if d.abs() < 1.1 {
-                    blend_px(buf, uw, uh, x, y, lerp_rgb(BORDER, ACCENT, 0.14), (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.9);
+                    blend_px(buf, uw, uh, x, y, BORDER_STRONG, (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.78);
                 }
             }
         }
+
+        // Draw kbd badge pill backgrounds before GDI text pass
+        let kbd_mode = if cur.active_tab == 0 {
+            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.mode_card, scale(22, cur.dpi), cur.dpi))
+        } else {
+            None
+        };
+        let kbd_skin = if cur.active_tab == 0 {
+            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.skin_card, scale(8, cur.dpi), cur.dpi))
+        } else {
+            None
+        };
+        let kbd_pal = if cur.active_tab == 1 {
+            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.pal_card, scale(8, cur.dpi), cur.dpi))
+        } else {
+            None
+        };
+        let kbd_joker = if cur.active_tab == 2 {
+            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.joker_card, scale(8, cur.dpi), cur.dpi))
+        } else {
+            None
+        };
+        let kbd_dancer = if cur.active_tab == 2 {
+            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.dancer_card, scale(8, cur.dpi), cur.dpi))
+        } else {
+            None
+        };
+        let kbd_form = if cur.active_tab == 4 {
+            Some(draw_kbd_badge_bg(buf, (uw, uh), lay.spatial_card, scale(10, cur.dpi), cur.dpi))
+        } else {
+            None
+        };
 
         // ClearType text
         SetBkMode(surf.dc, TRANSPARENT as i32);
@@ -1320,8 +1373,16 @@ unsafe fn present_settings() {
             surf.dc,
             cur.font_title,
             "PulseScope",
-            RECT { left: lay.pad, top: scale(8, cur.dpi), right: lay.close_btn.l - 8, bottom: lay.header_h },
+            RECT { left: lay.pad, top: scale(8, cur.dpi), right: lay.pad + scale(92, cur.dpi), bottom: lay.header_h },
             TEXT_PRI,
+            DT_LEFT,
+        );
+        draw_text(
+            surf.dc,
+            cur.font_mono,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            RECT { left: lay.pad + scale(86, cur.dpi), top: scale(10, cur.dpi), right: lay.close_btn.l - 8, bottom: lay.header_h },
+            TEXT_MUTED,
             DT_LEFT,
         );
         draw_text(surf.dc, cur.font_semi, "×", lay.close_btn.to_rect(), TEXT_PRI, DT_CENTER);
@@ -1341,17 +1402,20 @@ unsafe fn present_settings() {
 
         match cur.active_tab {
             0 => {
-                draw_text(surf.dc, cur.font_small, "РЕЖИМ ВИЗУАЛИЗАЦИИ [1–7]", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(6, cur.dpi), right: lay.mode_card.r - scale(12, cur.dpi), bottom: lay.mode_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Режим визуализации", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(6, cur.dpi), right: lay.mode_card.r - scale(56, cur.dpi), bottom: lay.mode_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                if let Some(rc) = kbd_mode {
+                    draw_text(surf.dc, cur.font_mono, "1–7", rc.to_rect(), TEXT_MUTED, DT_CENTER);
+                }
                 for (i, &m) in mode_vals.iter().enumerate() {
                     let on = settings.mode == m;
                     draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, m.label(), lay.modes[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
                 }
                 draw_text(surf.dc, cur.font_small, settings.mode.desc(), lay.mode_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "АВТО-РЕЖИМ И РЕАКЦИЯ", RECT { left: lay.ai_card.l + scale(12, cur.dpi), top: lay.ai_card.t + scale(6, cur.dpi), right: lay.ai_card.r - scale(12, cur.dpi), bottom: lay.ai_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Авто-режим и реакция", RECT { left: lay.ai_card.l + scale(12, cur.dpi), top: lay.ai_card.t + scale(6, cur.dpi), right: lay.ai_card.r - scale(12, cur.dpi), bottom: lay.ai_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Авто-режим сцен по настроению", RECT { left: lay.tog_adaptive.l, top: lay.tog_adaptive.t, right: lay.tog_adaptive.r - scale(48, cur.dpi), bottom: lay.tog_adaptive.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 let ad_status = ui::adaptive_status_label();
-                draw_text(surf.dc, cur.font_small, &ad_status, lay.adaptive_sub_rc.to_rect(), if settings.adaptive_mood { ACCENT } else { TEXT_MUTED }, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_mono, &ad_status, lay.adaptive_sub_rc.to_rect(), if settings.adaptive_mood { ACCENT } else { TEXT_MUTED }, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.adaptive_mood {
                     for (i, &pl) in pool_vals.iter().enumerate() {
                         let on = settings.adaptive_pool == pl;
@@ -1364,30 +1428,36 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "Атмосфера и микропогода", RECT { left: lay.tog_atmosphere.l, top: lay.tog_atmosphere.t, right: lay.tog_atmosphere.r - scale(48, cur.dpi), bottom: lay.tog_atmosphere.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "ИИ-профиль трека (1 запрос/трек)", RECT { left: lay.tog_ai_profile.l, top: lay.tog_ai_profile.t, right: lay.tog_ai_profile.r - scale(48, cur.dpi), bottom: lay.tog_ai_profile.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "ФАКТУРА ОКНА (СКИН) [S]", RECT { left: lay.skin_card.l + scale(12, cur.dpi), top: lay.skin_card.t + scale(6, cur.dpi), right: lay.skin_card.r - scale(12, cur.dpi), bottom: lay.skin_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Дизайн-язык (скин)", RECT { left: lay.skin_card.l + scale(12, cur.dpi), top: lay.skin_card.t + scale(6, cur.dpi), right: lay.skin_card.r - scale(44, cur.dpi), bottom: lay.skin_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                if let Some(rc) = kbd_skin {
+                    draw_text(surf.dc, cur.font_mono, "S", rc.to_rect(), TEXT_MUTED, DT_CENTER);
+                }
                 for (i, &sk) in skin_vals.iter().enumerate() {
                     let on = settings.skin == sk;
                     draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, sk.label(), lay.skins[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
                 }
                 draw_text(surf.dc, cur.font_small, settings.skin.desc(), lay.skin_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "ПРОЗРАЧНОСТЬ · ПРЕСЕТЫ · ПОСТЕР", RECT { left: lay.extras_card.l + scale(12, cur.dpi), top: lay.extras_card.t + scale(6, cur.dpi), right: lay.extras_card.r - scale(64, cur.dpi), bottom: lay.extras_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_semi, &format!("{}%", settings.opacity_pct), RECT { left: lay.extras_card.r - scale(64, cur.dpi), top: lay.extras_card.t + scale(6, cur.dpi), right: lay.extras_card.r - scale(12, cur.dpi), bottom: lay.extras_card.t + scale(24, cur.dpi) }, ACCENT, DT_RIGHT);
+                draw_text(surf.dc, cur.font_small, "Прозрачность · пресеты · постер", RECT { left: lay.extras_card.l + scale(12, cur.dpi), top: lay.extras_card.t + scale(6, cur.dpi), right: lay.extras_card.r - scale(64, cur.dpi), bottom: lay.extras_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_mono, &format!("{}%", settings.opacity_pct), RECT { left: lay.extras_card.r - scale(64, cur.dpi), top: lay.extras_card.t + scale(6, cur.dpi), right: lay.extras_card.r - scale(12, cur.dpi), bottom: lay.extras_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_RIGHT);
                 let theme_lbl = ui::theme_pack_status();
                 draw_text(surf.dc, cur.font_small, &theme_lbl, lay.theme_cycle_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Папка", lay.theme_pack_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 draw_text(surf.dc, cur.font_small, "Обновить", lay.theme_reload_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 let poster_lbl = ui::poster_status_label();
-                draw_text(surf.dc, cur.font_semi, &poster_lbl, lay.poster_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_semi, &poster_lbl, lay.poster_btn.to_rect(), TEXT_DARK, DT_CENTER | DT_END_ELLIPSIS);
             }
             1 => {
-                draw_text(surf.dc, cur.font_small, "ЦВЕТОВАЯ ПАЛИТРА [C]", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(6, cur.dpi), right: lay.pal_card.r - scale(12, cur.dpi), bottom: lay.pal_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
-                let pnames = ["Аврора", "Киберпанк", "Солнце", "Океан", "Радуга", "Своя", "Обложка трека"];
+                draw_text(surf.dc, cur.font_small, "Цветовая палитра", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(6, cur.dpi), right: lay.pal_card.r - scale(44, cur.dpi), bottom: lay.pal_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                if let Some(rc) = kbd_pal {
+                    draw_text(surf.dc, cur.font_mono, "C", rc.to_rect(), TEXT_MUTED, DT_CENTER);
+                }
+                let pnames = ["Моно", "Титан", "Аврора", "Киберпанк", "Солнце", "Океан", "Радуга", "Обложка", "Своя"];
                 for (i, name) in pnames.iter().enumerate() {
                     let on = settings.palette == pal_vals[i];
                     let mut r = lay.pals[i].to_rect();
                     r.bottom -= scale(5, cur.dpi);
-                    draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, r, if on { ACCENT } else { TEXT_PRI }, DT_CENTER);
+                    draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, name, r, if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
                 }
                 let stops = [
                     ("Старт", settings.custom_colors.stop_a),
@@ -1398,12 +1468,15 @@ unsafe fn present_settings() {
                     let lum = c.0 as u32 * 299 + c.1 as u32 * 587 + c.2 as u32 * 114;
                     let fg = if lum > 140_000 { TEXT_DARK } else { TEXT_PRI };
                     let txt = format!("{lbl} #{:02X}{:02X}{:02X}", c.0, c.1, c.2);
-                    draw_text(surf.dc, cur.font_small, &txt, lay.swatches[i].to_rect(), fg, DT_CENTER);
+                    draw_text(surf.dc, cur.font_mono, &txt, lay.swatches[i].to_rect(), fg, DT_CENTER);
                 }
                 draw_text(surf.dc, cur.font_semi, "Случайная палитра", lay.rand_btn.to_rect(), TEXT_PRI, DT_CENTER);
             }
             2 => {
-                draw_text(surf.dc, cur.font_small, "ДЖОКЕР [J]", RECT { left: lay.joker_card.l + scale(12, cur.dpi), top: lay.joker_card.t + scale(7, cur.dpi), right: lay.joker_card.r - scale(12, cur.dpi), bottom: lay.joker_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Джокер", RECT { left: lay.joker_card.l + scale(12, cur.dpi), top: lay.joker_card.t + scale(7, cur.dpi), right: lay.joker_card.r - scale(44, cur.dpi), bottom: lay.joker_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                if let Some(rc) = kbd_joker {
+                    draw_text(surf.dc, cur.font_mono, "J", rc.to_rect(), TEXT_MUTED, DT_CENTER);
+                }
                 draw_text(surf.dc, cur.font_reg, "Показать Джокера", RECT { left: lay.tog_joker.l, top: lay.tog_joker.t, right: lay.tog_joker.r - scale(48, cur.dpi), bottom: lay.tog_joker.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Танцует в такт, ловит дроп, можно таскать и кидать", lay.joker_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.joker_mode {
@@ -1419,7 +1492,10 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, cur.font_small, "Включите, чтобы настроить свой мем-пак", RECT { left: lay.joker_pack_btn.l, top: lay.joker_pack_btn.t, right: lay.joker_reload_btn.r, bottom: lay.joker_pack_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
-                draw_text(surf.dc, cur.font_small, "ТАНЦОР В УГЛУ [G]", RECT { left: lay.dancer_card.l + scale(12, cur.dpi), top: lay.dancer_card.t + scale(7, cur.dpi), right: lay.dancer_card.r - scale(12, cur.dpi), bottom: lay.dancer_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Танцор в углу", RECT { left: lay.dancer_card.l + scale(12, cur.dpi), top: lay.dancer_card.t + scale(7, cur.dpi), right: lay.dancer_card.r - scale(44, cur.dpi), bottom: lay.dancer_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                if let Some(rc) = kbd_dancer {
+                    draw_text(surf.dc, cur.font_mono, "G", rc.to_rect(), TEXT_MUTED, DT_CENTER);
+                }
                 draw_text(surf.dc, cur.font_reg, "Показать Танцора", RECT { left: lay.tog_dancer.l, top: lay.tog_dancer.t, right: lay.tog_dancer.r - scale(48, cur.dpi), bottom: lay.tog_dancer.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Синхронизация с битом и упругий отскок от Джокера", lay.dancer_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.dancer_mode {
@@ -1446,12 +1522,12 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, cur.font_small, "Включите, чтобы выбрать персонажа и пак GIF/WebP", RECT { left: lay.dancer_kind_btn.l, top: lay.dancer_kind_btn.t, right: lay.dancer_side_btn.r, bottom: lay.dancer_kind_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
-                draw_text(surf.dc, cur.font_small, "ПОДСКАЗКА", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(8, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Подсказка", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(8, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(26, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Тяните мышкой Джокера или Танцора прямо в виджете.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(32, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(52, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Быстрый бросок Джокера запускает рикошет и столкновения.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(54, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(74, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
             }
             3 => {
-                draw_text(surf.dc, cur.font_small, "ТЕКСТЫ ПЕСЕН (LRCLIB · БЕЗ КЛЮЧА)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Тексты песен (LRCLIB · без ключа)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Текст треков (синхронно)", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.t, right: lay.tog_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_lyrics.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Автопоиск текста песни без API-ключа", lay.lyrics_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.show_lyrics {
@@ -1463,12 +1539,12 @@ unsafe fn present_settings() {
                     } else {
                         format!("Сдвиг: {:+.1} с (клик — сброс)", settings.lyrics_offset_ms as f32 / 1000.0)
                     };
-                    draw_text(surf.dc, cur.font_small, &off_label, RECT { left: lay.offset_minus.r, top: lay.offset_box.t, right: lay.offset_plus.l, bottom: lay.offset_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_mono, &off_label, RECT { left: lay.offset_minus.r, top: lay.offset_box.t, right: lay.offset_plus.l, bottom: lay.offset_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                 } else {
                     draw_text(surf.dc, cur.font_small, "Включите для настроек живых слов и сдвига", RECT { left: lay.tog_living_lyrics.l, top: lay.tog_living_lyrics.t, right: lay.tog_living_lyrics.r, bottom: lay.tog_living_lyrics.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
-                draw_text(surf.dc, cur.font_small, "РЕЧЬ И СУБТИТРЫ", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(7, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Речь и субтитры", RECT { left: lay.stt_card.l + scale(12, cur.dpi), top: lay.stt_card.t + scale(7, cur.dpi), right: lay.stt_card.r - scale(12, cur.dpi), bottom: lay.stt_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Капсула речи (подкаст/звонок)", RECT { left: lay.tog_speech_capsule.l, top: lay.tog_speech_capsule.t, right: lay.tog_speech_capsule.r - scale(48, cur.dpi), bottom: lay.tog_speech_capsule.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Умное отличие речи от музыки (VAD)", RECT { left: lay.tog_silero_vad.l, top: lay.tog_silero_vad.t, right: lay.tog_silero_vad.r - scale(48, cur.dpi), bottom: lay.tog_silero_vad.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_reg, "Субтитры речи (STT)", RECT { left: lay.tog_stt.l, top: lay.tog_stt.t, right: lay.tog_stt.r - scale(48, cur.dpi), bottom: lay.tog_stt.b }, TEXT_PRI, DT_LEFT);
@@ -1495,7 +1571,7 @@ unsafe fn present_settings() {
                     );
                     draw_text(surf.dc, cur.font_small, &status, RECT { left: lay.key_status_rc.l + scale(10, cur.dpi), top: lay.key_status_rc.t, right: lay.key_status_rc.r - scale(10, cur.dpi), bottom: lay.key_status_rc.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                     draw_text(surf.dc, cur.font_semi, "Вставить ключ", lay.paste_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
-                    draw_text(surf.dc, cur.font_semi, "Очистить", lay.clear_key_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                    draw_text(surf.dc, cur.font_semi, "Очистить", lay.clear_key_btn.to_rect(), EXIT_TEXT, DT_CENTER);
                 } else {
                     draw_text(surf.dc, cur.font_small, "Включите STT, чтобы выбрать провайдера и ключ", RECT { left: lay.stt_providers[0].l, top: lay.stt_providers[0].t, right: lay.stt_providers[1].r, bottom: lay.stt_providers[0].b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
@@ -1503,7 +1579,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, &hint, lay.intel_status_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             _ => {
-                draw_text(surf.dc, cur.font_small, "ИСТОЧНИК ТРЕКА", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(6, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Источник трека (SMTC)", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(6, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 let src_text = if settings.preferred_source.is_empty() {
                     "Авто (видимое окно)"
                 } else {
@@ -1515,7 +1591,10 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_reg, "Показывать название трека", RECT { left: lay.tog_media.l, top: lay.tog_media.t, right: lay.tog_media.r - scale(48, cur.dpi), bottom: lay.tog_media.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Кнопки плеера при наведении", RECT { left: lay.tog_media_ctrl.l, top: lay.tog_media_ctrl.t, right: lay.tog_media_ctrl.r - scale(48, cur.dpi), bottom: lay.tog_media_ctrl.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "ФОРМА ОКНА [W]", RECT { left: lay.spatial_card.l + scale(12, cur.dpi), top: lay.spatial_card.t + scale(6, cur.dpi), right: lay.spatial_card.r - scale(12, cur.dpi), bottom: lay.spatial_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Форма окна", RECT { left: lay.spatial_card.l + scale(12, cur.dpi), top: lay.spatial_card.t + scale(6, cur.dpi), right: lay.spatial_card.r - scale(44, cur.dpi), bottom: lay.spatial_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                if let Some(rc) = kbd_form {
+                    draw_text(surf.dc, cur.font_mono, "W", rc.to_rect(), TEXT_MUTED, DT_CENTER);
+                }
                 for (i, &fm) in form_vals.iter().enumerate() {
                     let on = settings.window_form == fm;
                     draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, fm.label(), lay.forms[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
@@ -1533,22 +1612,22 @@ unsafe fn present_settings() {
                     }
                 }
 
-                draw_text(surf.dc, cur.font_small, "ТАЙМЛАЙН И ДРОПЫ", RECT { left: lay.timeline_card.l + scale(12, cur.dpi), top: lay.timeline_card.t + scale(6, cur.dpi), right: lay.timeline_card.r - scale(12, cur.dpi), bottom: lay.timeline_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Таймлайн и дропы", RECT { left: lay.timeline_card.l + scale(12, cur.dpi), top: lay.timeline_card.t + scale(6, cur.dpi), right: lay.timeline_card.r - scale(12, cur.dpi), bottom: lay.timeline_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Карта трека и отсчёт до дропа", RECT { left: lay.tog_timeline.l, top: lay.tog_timeline.t, right: lay.tog_timeline.r - scale(48, cur.dpi), bottom: lay.tog_timeline.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Метки дропов копятся после первого прослушивания", lay.timeline_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "ПОВЕДЕНИЕ ОКНА", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(6, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Поведение окна", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(6, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер) [F]", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Поверх всех окон [T]", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Сквозные клики", RECT { left: lay.tog_ct.l, top: lay.tog_ct.t, right: lay.tog_ct.r - scale(48, cur.dpi), bottom: lay.tog_ct.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Скрывать в полноэкранных играх", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_text(surf.dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), EXIT_TEXT, DT_CENTER);
             }
         }
 
         // Smooth premultiplied alpha mask for silky-smooth rounded corners
-        apply_rounded_alpha_premul(buf, uw, uh, sc(18));
+        apply_rounded_alpha_premul(buf, uw, uh, sc(16));
 
         let pt_dst = POINT { x: cur.win_x, y: cur.win_y };
         let size = SIZE { cx: w, cy: h };
@@ -1811,13 +1890,15 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 1 => {
                     let pal_vals = [
+                        PaletteKind::Mono,
+                        PaletteKind::Titanium,
                         PaletteKind::Aurora,
                         PaletteKind::Cyberpunk,
                         PaletteKind::Solar,
                         PaletteKind::Ocean,
                         PaletteKind::Prism,
-                        PaletteKind::Custom,
                         PaletteKind::Cover,
+                        PaletteKind::Custom,
                     ];
                     for (i, &p) in pal_vals.iter().enumerate() {
                         if lay.pals[i].contains(x, y) {
@@ -2113,7 +2194,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             });
             let cur = st();
-            for f in [cur.font_reg, cur.font_semi, cur.font_title, cur.font_small] {
+            for f in [cur.font_reg, cur.font_semi, cur.font_title, cur.font_small, cur.font_mono] {
                 if !f.is_null() {
                     DeleteObject(f);
                 }
@@ -2126,7 +2207,11 @@ unsafe extern "system" fn settings_wnd_proc(
 }
 
 fn create_font(px: i32, weight: i32, dpi: i32) -> HFONT {
-    let face = to_wide("Segoe UI Variable Text");
+    create_font_face("Segoe UI Variable Text", px, weight, dpi)
+}
+
+fn create_font_face(face_name: &str, px: i32, weight: i32, dpi: i32) -> HFONT {
+    let face = to_wide(face_name);
     unsafe {
         CreateFontW(
             -scale(px, dpi),
@@ -2197,7 +2282,8 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
     let font_reg = create_font(12, FW_NORMAL as i32, dpi);
     let font_semi = create_font(12, FW_SEMIBOLD as i32, dpi);
     let font_title = create_font(14, FW_SEMIBOLD as i32, dpi);
-    let font_small = create_font(10, FW_SEMIBOLD as i32, dpi);
+    let font_small = create_font(11, FW_NORMAL as i32, dpi);
+    let font_mono = create_font_face("Cascadia Mono", 11, FW_SEMIBOLD as i32, dpi);
 
     let (settings, _) = ui::current_settings_and_sources();
     set_st(SettingsState {
@@ -2214,6 +2300,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
         font_semi,
         font_title,
         font_small,
+        font_mono,
         active_tab: 0,
         tab_anim: 0.0,
         active_swatch: 1,
@@ -2361,8 +2448,8 @@ mod tests {
         let (psx, psy) = center(lay.poster_btn);
         assert_eq!(hit_hover(&lay, 0, all_on, w, h, psx, psy), HoverTarget::PosterBtn);
 
-        let (p6x, p6y) = center(lay.pals[6]);
-        assert_eq!(hit_hover(&lay, 1, all_on, w, h, p6x, p6y), HoverTarget::Palette(6));
+        let (p8x, p8y) = center(lay.pals[8]);
+        assert_eq!(hit_hover(&lay, 1, all_on, w, h, p8x, p8y), HoverTarget::Palette(8));
         let (rx, ry) = center(lay.rand_btn);
         assert_eq!(hit_hover(&lay, 1, all_on, w, h, rx, ry), HoverTarget::RandBtn);
 
@@ -2441,6 +2528,8 @@ mod tests {
                 ("pal4", lay.pals[4]),
                 ("pal5", lay.pals[5]),
                 ("pal6", lay.pals[6]),
+                ("pal7", lay.pals[7]),
+                ("pal8", lay.pals[8]),
                 ("grad", lay.grad_preview),
                 ("sw0", lay.swatches[0]),
                 ("sw1", lay.swatches[1]),
