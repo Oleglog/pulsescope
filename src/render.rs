@@ -901,12 +901,12 @@ pub fn draw_edge_aura_mode_pill_bg(
     buf: &mut [u32],
     dims: (usize, usize),
     rc: BtnRect,
-    hovered: bool,
-    auto_on: bool,
+    flags: (bool, bool),
     anim: f32,
     pal: Palette,
     scale_f: f32,
 ) -> (i32, i32, i32) {
+    let (hovered, auto_on) = flags;
     let (w, h) = dims;
     let cx = (rc.0 + rc.2) as f32 * 0.5;
     let cy = (rc.1 + rc.3) as f32 * 0.5;
@@ -1040,8 +1040,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             buf,
             (w, h),
             mr,
-            view.hover_btn == HoverButton::EdgeMode,
-            view.mode_auto,
+            (view.hover_btn == HoverButton::EdgeMode, view.mode_auto),
             anim,
             pal,
             scale_f,
