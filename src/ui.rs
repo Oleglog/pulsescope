@@ -1604,7 +1604,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 &track_key,
                 pos_ms,
                 lyric_opt,
-                if vad_active { state.vad.speech_prob() } else { 0.0 },
+                if vad_active { state.vad.speech_prob() } else { None },
                 &state.settings.music_ai,
             );
             state.music_ai.set_guidance(guidance);

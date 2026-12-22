@@ -259,6 +259,36 @@ fn decode_custom_anim(path: &Path) -> Option<SpriteAnim> {
     frames_to_sprite_anim(vec![Frame::new(rgba)], Some(MAX_CUSTOM_DIM))
 }
 
+fn resolve_anim_from(custom: &[Option<SpriteAnim>; 3], r: SpriteRef) -> Option<&SpriteAnim> {
+    match r {
+        SpriteRef::Builtin(b) => builtin_anim(b),
+        SpriteRef::Custom(idx) => custom.get(idx).and_then(|s| s.as_ref()),
+    }
+}
+
+fn segment_bounds_for(
+    active_ref: SpriteRef,
+    drop_active: bool,
+    frame_idx: usize,
+    len: usize,
+) -> (usize, usize, bool) {
+    if len == 0 {
+        return (0, 0, false);
+    }
+    if active_ref == SpriteRef::Builtin(ActiveSprite::Breakdance) {
+        let last = len - 1;
+        if drop_active {
+            let spin_start = BREAKDANCE_SPIN_START.min(last);
+            let in_entry = frame_idx < spin_start;
+            (spin_start, len, in_entry)
+        } else {
+            (0, BREAKDANCE_GROOVE_END.min(len).max(1), false)
+        }
+    } else {
+        (0, len, false)
+    }
+}
+
 fn toothless_anim() -> Option<&'static SpriteAnim> {
     TOOTHLESS_ANIM
         .get_or_init(|| decode_gif(TOOTHLESS_GIF, None, usize::MAX))
@@ -366,10 +396,7 @@ impl DancerState {
     }
 
     fn resolve_anim(&self, r: SpriteRef) -> Option<&SpriteAnim> {
-        match r {
-            SpriteRef::Builtin(b) => builtin_anim(b),
-            SpriteRef::Custom(idx) => self.custom_slots.get(idx).and_then(|s| s.as_ref()),
-        }
+        resolve_anim_from(&self.custom_slots, r)
     }
 
     pub fn reload_custom_pack(&mut self) -> usize {
@@ -608,24 +635,6 @@ impl DancerState {
         }
     }
 
-    fn segment_bounds(&self, len: usize) -> (usize, usize, bool) {
-        if len == 0 {
-            return (0, 0, false);
-        }
-        if self.active_ref == SpriteRef::Builtin(ActiveSprite::Breakdance) {
-            let last = len - 1;
-            if self.drop_active {
-                let spin_start = BREAKDANCE_SPIN_START.min(last);
-                let in_entry = self.frame_idx < spin_start;
-                (spin_start, len, in_entry)
-            } else {
-                (0, BREAKDANCE_GROOVE_END.min(len).max(1), false)
-            }
-        } else {
-            (0, len, false)
-        }
-    }
-
     pub fn update(&mut self, dt: f32, tel: &MusicTelemetry, active_audio: bool) {
         let dt = dt.clamp(0.0, 0.08);
         if dt <= 0.0 {
@@ -719,10 +728,11 @@ impl DancerState {
         if self.idle_level > 0.65 && !is_custom_idle && !self.grabbed {
             self.frame_idx = 0;
             self.frame_accum = 0.0;
-        } else if let Some(anim) = self.resolve_anim(self.active_ref) {
+        } else if let Some(anim) = resolve_anim_from(&self.custom_slots, self.active_ref) {
             let len = anim.frames.len();
             if len > 1 {
-                let (loop_start, loop_end, in_entry) = self.segment_bounds(len);
+                let (loop_start, loop_end, in_entry) =
+                    segment_bounds_for(self.active_ref, self.drop_active, self.frame_idx, len);
                 let seg_len = loop_end.saturating_sub(loop_start);
                 let bpm_ratio = (tel.bpm / 120.0).clamp(0.68, 1.65);
                 let fallback_speed = if self.drop_active {
