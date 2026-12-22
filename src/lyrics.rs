@@ -1019,7 +1019,7 @@ fn compute_word_states(
     let mut active_idx = 0usize;
     let mut pulse = 0.0f32;
     let fp = fallback_progress.clamp(0.0, 1.0);
-    for (tok, w) in tokens.into_iter().zip(weights.into_iter()) {
+    for (tok, w) in tokens.into_iter().zip(weights) {
         let s = acc / total_w;
         acc += w;
         let e = acc / total_w;

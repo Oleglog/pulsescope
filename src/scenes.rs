@@ -3,7 +3,7 @@ use crate::render::{add_px, blend_px, pack_px, sd_round_rect, FxState, VizAiFx};
 use crate::scene_pack::SceneReactivity;
 use crate::theme::{lerp_rgb, shade_color, CustomColors, DesignSkin, Palette, PaletteKind};
 use crate::track_intel::TimelineSnapshot;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 pub struct SceneDrawCtx<'a> {
     pub bands: &'a [f32; NUM_BANDS],
@@ -360,8 +360,8 @@ pub fn draw_chladni(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>)
         let mut prev: Option<(f32, f32)> = None;
         let stride = (ctx.stereo.len() / 220).max(1);
         for (i, &(l, r)) in ctx.stereo.iter().step_by(stride).enumerate() {
-            let side_v = (l - r) * 0.7071;
-            let mid_v = (l + r) * 0.7071;
+            let side_v = (l - r) * FRAC_1_SQRT_2;
+            let mid_v = (l + r) * FRAC_1_SQRT_2;
             let px = (cx + side_v * gain).clamp(cx - half, cx + half);
             let py = (cy - mid_v * gain).clamp(cy - half, cy + half);
             if let Some(p0) = prev {
