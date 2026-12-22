@@ -689,6 +689,7 @@ fn read_thumbnail_palette(
 pub struct MediaMonitor {
     raw: Arc<Mutex<RawPoll>>,
     local_repeat: Arc<Mutex<Option<String>>>,
+    pending_native_repeat: Arc<Mutex<Option<(String, RepeatMode, Instant)>>>,
     cmd_tx: mpsc::Sender<(MediaCommand, Option<String>)>,
 }
 
@@ -696,17 +697,20 @@ impl MediaMonitor {
     pub fn start() -> Self {
         let raw = Arc::new(Mutex::new(RawPoll::default()));
         let local_repeat = Arc::new(Mutex::new(None));
+        let pending_native_repeat = Arc::new(Mutex::new(None));
         let shared = Arc::clone(&raw);
         let shared_rep = Arc::clone(&local_repeat);
+        let shared_pending = Arc::clone(&pending_native_repeat);
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let _ = thread::Builder::new()
             .name("pulsescope-smtc".to_string())
-            .spawn(move || poll_loop(shared, shared_rep, cmd_rx));
+            .spawn(move || poll_loop(shared, shared_rep, shared_pending, cmd_rx));
 
         Self {
             raw,
             local_repeat,
+            pending_native_repeat,
             cmd_tx,
         }
     }
@@ -882,6 +886,7 @@ fn execute_media_command(
     cmd: MediaCommand,
     target_app: Option<&str>,
     local_repeat: &Arc<Mutex<Option<String>>>,
+    pending_native: &Arc<Mutex<Option<(String, RepeatMode, Instant)>>>,
 ) {
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return;
@@ -926,6 +931,9 @@ fn execute_media_command(
                 if let Ok(mut g) = local_repeat.lock() {
                     *g = None;
                 }
+                if let Ok(mut p) = pending_native.lock() {
+                    *p = None;
+                }
                 return;
             }
             // Try native SMTC repeat first (Off -> Track -> List -> Off); fall back to local Repeat-One
@@ -957,7 +965,8 @@ fn execute_media_command(
                 .is_some_and(|a| a.eq_ignore_ascii_case(&sess_app));
 
             if native_ok && !local_on {
-                let next_mode = match cur_native.next() {
+                let target_rep = cur_native.next();
+                let next_mode = match target_rep {
                     RepeatMode::One => MediaPlaybackAutoRepeatMode::Track,
                     RepeatMode::All => MediaPlaybackAutoRepeatMode::List,
                     RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
@@ -970,9 +979,13 @@ fn execute_media_command(
                     if let Ok(mut g) = local_repeat.lock() {
                         *g = None;
                     }
+                    // Verify on subsequent polls in case the player returned true as a silent no-op
+                    if let Ok(mut p) = pending_native.lock() {
+                        *p = Some((sess_app, target_rep, Instant::now()));
+                    }
                     return;
                 }
-                // Some players report IsRepeatEnabled=true yet reject List; retry Track/None
+                // Some players report IsRepeatEnabled=true yet reject List; retry None
                 if next_mode == MediaPlaybackAutoRepeatMode::List
                     && session
                         .TryChangeAutoRepeatModeAsync(MediaPlaybackAutoRepeatMode::None)
@@ -982,10 +995,16 @@ fn execute_media_command(
                     if let Ok(mut g) = local_repeat.lock() {
                         *g = None;
                     }
+                    if let Ok(mut p) = pending_native.lock() {
+                        *p = Some((sess_app, RepeatMode::Off, Instant::now()));
+                    }
                     return;
                 }
             }
 
+            if let Ok(mut p) = pending_native.lock() {
+                *p = None;
+            }
             if let Ok(mut g) = local_repeat.lock() {
                 if local_on {
                     *g = None;
@@ -1059,9 +1078,47 @@ fn poll_once(
     })
 }
 
+fn reconcile_pending_native_repeat(
+    sessions: &[MediaInfo],
+    local_repeat: &Arc<Mutex<Option<String>>>,
+    pending_native: &Arc<Mutex<Option<(String, RepeatMode, Instant)>>>,
+) {
+    let check = {
+        let Ok(guard) = pending_native.lock() else {
+            return;
+        };
+        guard.clone()
+    };
+    let Some((app, expected, sent_at)) = check else {
+        return;
+    };
+    if let Some(sess) = sessions
+        .iter()
+        .find(|s| s.app_name.eq_ignore_ascii_case(&app))
+    {
+        if sess.repeat_mode == expected {
+            if let Ok(mut p) = pending_native.lock() {
+                *p = None;
+            }
+            return;
+        }
+    }
+    if sent_at.elapsed() >= Duration::from_millis(1200) {
+        if let Ok(mut p) = pending_native.lock() {
+            *p = None;
+        }
+        if expected != RepeatMode::Off {
+            if let Ok(mut g) = local_repeat.lock() {
+                *g = Some(app);
+            }
+        }
+    }
+}
+
 fn poll_loop(
     shared: Arc<Mutex<RawPoll>>,
     local_repeat: Arc<Mutex<Option<String>>>,
+    pending_native: Arc<Mutex<Option<(String, RepeatMode, Instant)>>>,
     cmd_rx: mpsc::Receiver<(MediaCommand, Option<String>)>,
 ) {
     unsafe {
@@ -1072,14 +1129,15 @@ fn poll_loop(
     let mut cover_cache: HashMap<String, (Option<CustomColors>, u8)> = HashMap::new();
     loop {
         let next = poll_once(&mut anchors, &mut cover_cache).unwrap_or_default();
+        reconcile_pending_native_repeat(&next.sessions, &local_repeat, &pending_native);
         if let Ok(mut guard) = shared.lock() {
             *guard = next;
         }
         match cmd_rx.recv_timeout(Duration::from_millis(400)) {
             Ok((cmd, target_app)) => {
-                execute_media_command(cmd, target_app.as_deref(), &local_repeat);
+                execute_media_command(cmd, target_app.as_deref(), &local_repeat, &pending_native);
                 while let Ok((c2, t2)) = cmd_rx.try_recv() {
-                    execute_media_command(c2, t2.as_deref(), &local_repeat);
+                    execute_media_command(c2, t2.as_deref(), &local_repeat, &pending_native);
                 }
                 thread::sleep(Duration::from_millis(60));
             }

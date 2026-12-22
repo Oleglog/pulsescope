@@ -1,0 +1,631 @@
+use crate::media::RepeatMode;
+use crate::volume::{clamp_volume, step_volume};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const BRIDGE_PORT: u16 = 47321;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024;
+const STALE_TAB_TTL: Duration = Duration::from_millis(2_500);
+const CMD_OPTIMISTIC_HOLD: Duration = Duration::from_millis(450);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeSnapshot {
+    pub tab_id: String,
+    pub site: String,
+    pub title: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub is_playing: bool,
+    pub can_repeat: bool,
+    pub repeat_mode: RepeatMode,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BridgeCommand {
+    pub seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_volume: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_muted: Option<bool>,
+    #[serde(default)]
+    pub toggle_repeat: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncRequest {
+    tab_id: String,
+    #[serde(default)]
+    site: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    volume: f32,
+    #[serde(default)]
+    muted: bool,
+    #[serde(default)]
+    is_playing: bool,
+    #[serde(default)]
+    can_repeat: bool,
+    #[serde(default)]
+    repeat_mode: String,
+    #[serde(default)]
+    ack_seq: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncResponse {
+    ok: bool,
+    command: Option<BridgeCommand>,
+}
+
+struct TabRecord {
+    tab_id: String,
+    site: String,
+    host: String,
+    title: String,
+    volume: f32,
+    muted: bool,
+    is_playing: bool,
+    can_repeat: bool,
+    repeat_mode: RepeatMode,
+    updated_at: Instant,
+    last_cmd_at: Option<Instant>,
+}
+
+struct BridgeInner {
+    tabs: HashMap<String, TabRecord>,
+    pending: HashMap<String, BridgeCommand>,
+    next_seq: u64,
+}
+
+impl BridgeInner {
+    fn new() -> Self {
+        Self {
+            tabs: HashMap::new(),
+            pending: HashMap::new(),
+            next_seq: 1,
+        }
+    }
+
+    fn prune_stale(&mut self) {
+        self.tabs
+            .retain(|_, t| t.updated_at.elapsed() <= Duration::from_secs(12));
+        self.pending.retain(|id, _| self.tabs.contains_key(id));
+    }
+
+    fn select_tab(&self, media_app: &str, media_title: &str) -> Option<BridgeSnapshot> {
+        let is_browser = is_browser_app(media_app);
+        let no_media = media_app.trim().is_empty();
+        if !is_browser && !no_media {
+            // Do not hijack a desktop music player with an unrelated browser tab
+            return self
+                .tabs
+                .values()
+                .filter(|t| t.updated_at.elapsed() <= STALE_TAB_TTL && t.is_playing)
+                .filter(|t| titles_match(&t.title, media_title))
+                .max_by_key(|t| t.updated_at)
+                .map(record_to_snapshot);
+        }
+
+        let fresh: Vec<&TabRecord> = self
+            .tabs
+            .values()
+            .filter(|t| t.updated_at.elapsed() <= STALE_TAB_TTL)
+            .collect();
+        if fresh.is_empty() {
+            return None;
+        }
+
+        let matched_playing = fresh
+            .iter()
+            .copied()
+            .filter(|t| t.is_playing && titles_match(&t.title, media_title))
+            .max_by_key(|t| t.updated_at);
+        if let Some(t) = matched_playing {
+            return Some(record_to_snapshot(t));
+        }
+
+        let any_playing = fresh
+            .iter()
+            .copied()
+            .filter(|t| t.is_playing)
+            .max_by_key(|t| t.updated_at);
+        if let Some(t) = any_playing {
+            return Some(record_to_snapshot(t));
+        }
+
+        let matched_paused = fresh
+            .iter()
+            .copied()
+            .filter(|t| titles_match(&t.title, media_title))
+            .max_by_key(|t| t.updated_at);
+        if let Some(t) = matched_paused {
+            return Some(record_to_snapshot(t));
+        }
+
+        fresh
+            .iter()
+            .copied()
+            .max_by_key(|t| t.updated_at)
+            .map(record_to_snapshot)
+    }
+
+    fn apply_sync(&mut self, req: SyncRequest) -> Option<BridgeCommand> {
+        self.prune_stale();
+        let tab_id = req.tab_id.trim().to_string();
+        if tab_id.is_empty() || tab_id.len() > 128 {
+            return None;
+        }
+        let parsed_rep = parse_repeat_mode(&req.repeat_mode);
+        let now = Instant::now();
+        let hold_active = self
+            .tabs
+            .get(&tab_id)
+            .and_then(|t| t.last_cmd_at)
+            .is_some_and(|t| t.elapsed() < CMD_OPTIMISTIC_HOLD);
+
+        let entry = self.tabs.entry(tab_id.clone()).or_insert_with(|| TabRecord {
+            tab_id: tab_id.clone(),
+            site: String::new(),
+            host: String::new(),
+            title: String::new(),
+            volume: clamp_volume(req.volume),
+            muted: req.muted,
+            is_playing: req.is_playing,
+            can_repeat: req.can_repeat,
+            repeat_mode: parsed_rep,
+            updated_at: now,
+            last_cmd_at: None,
+        });
+        entry.site = clean_field(&req.site, 64);
+        entry.host = clean_field(&req.host, 128);
+        entry.title = clean_field(&req.title, 256);
+        entry.is_playing = req.is_playing;
+        entry.can_repeat = req.can_repeat;
+        entry.updated_at = now;
+        if !hold_active {
+            entry.volume = clamp_volume(req.volume);
+            entry.muted = req.muted;
+            entry.repeat_mode = parsed_rep;
+        }
+
+        if let Some(cmd) = self.pending.get(&tab_id) {
+            if req.ack_seq >= cmd.seq {
+                self.pending.remove(&tab_id);
+                return None;
+            }
+            return Some(cmd.clone());
+        }
+        None
+    }
+
+    fn enqueue_volume(&mut self, tab_id: &str, level: f32, muted: bool) -> (f32, bool) {
+        let c = clamp_volume(level);
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.volume = c;
+            tab.muted = muted;
+            tab.last_cmd_at = Some(Instant::now());
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let entry = self
+            .pending
+            .entry(tab_id.to_string())
+            .or_insert(BridgeCommand {
+                seq,
+                set_volume: None,
+                set_muted: None,
+                toggle_repeat: false,
+            });
+        entry.seq = seq;
+        entry.set_volume = Some(c);
+        entry.set_muted = Some(muted);
+        (c, muted)
+    }
+
+    fn enqueue_mute_toggle(&mut self, tab_id: &str) -> Option<(f32, bool)> {
+        let (vol, next_m) = {
+            let tab = self.tabs.get_mut(tab_id)?;
+            tab.muted = !tab.muted;
+            tab.last_cmd_at = Some(Instant::now());
+            (tab.volume, tab.muted)
+        };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let entry = self
+            .pending
+            .entry(tab_id.to_string())
+            .or_insert(BridgeCommand {
+                seq,
+                set_volume: None,
+                set_muted: None,
+                toggle_repeat: false,
+            });
+        entry.seq = seq;
+        entry.set_muted = Some(next_m);
+        Some((vol, next_m))
+    }
+
+    fn enqueue_toggle_repeat(&mut self, tab_id: &str) -> bool {
+        let Some(tab) = self.tabs.get_mut(tab_id) else {
+            return false;
+        };
+        if !tab.can_repeat {
+            return false;
+        }
+        tab.repeat_mode = tab.repeat_mode.next();
+        tab.last_cmd_at = Some(Instant::now());
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let entry = self
+            .pending
+            .entry(tab_id.to_string())
+            .or_insert(BridgeCommand {
+                seq,
+                set_volume: None,
+                set_muted: None,
+                toggle_repeat: false,
+            });
+        entry.seq = seq;
+        entry.toggle_repeat = true;
+        true
+    }
+}
+
+pub struct MediaBridge {
+    inner: Arc<Mutex<BridgeInner>>,
+}
+
+impl MediaBridge {
+    pub fn start() -> Self {
+        let inner = Arc::new(Mutex::new(BridgeInner::new()));
+        let shared = Arc::clone(&inner);
+        let _ = thread::Builder::new()
+            .name("pulsescope-bridge".to_string())
+            .spawn(move || server_loop(shared));
+        Self { inner }
+    }
+
+    pub fn active_tab(&self, media_app: &str, media_title: &str) -> Option<BridgeSnapshot> {
+        self.inner.lock().ok()?.select_tab(media_app, media_title)
+    }
+
+    pub fn set_volume(&self, tab_id: &str, level: f32) -> (f32, bool) {
+        let c = clamp_volume(level);
+        let muted = c <= 0.001;
+        if let Ok(mut g) = self.inner.lock() {
+            return g.enqueue_volume(tab_id, c, muted);
+        }
+        (c, muted)
+    }
+
+    pub fn adjust_volume(&self, tab_id: &str, delta: f32) -> Option<(f32, bool)> {
+        let mut g = self.inner.lock().ok()?;
+        let (cur, is_muted) = g.tabs.get(tab_id).map(|t| (t.volume, t.muted))?;
+        let next = step_volume(cur, delta);
+        let new_mute = if delta > 0.0 {
+            false
+        } else if next <= 0.001 {
+            true
+        } else {
+            is_muted
+        };
+        Some(g.enqueue_volume(tab_id, next, new_mute))
+    }
+
+    pub fn toggle_mute(&self, tab_id: &str) -> Option<(f32, bool)> {
+        self.inner.lock().ok()?.enqueue_mute_toggle(tab_id)
+    }
+
+    pub fn toggle_repeat(&self, tab_id: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|mut g| g.enqueue_toggle_repeat(tab_id))
+    }
+}
+
+pub fn is_browser_app(app_name: &str) -> bool {
+    matches!(
+        app_name.trim().to_lowercase().as_str(),
+        "chrome"
+            | "google chrome"
+            | "thorium"
+            | "edge"
+            | "microsoft edge"
+            | "firefox"
+            | "opera"
+            | "brave"
+            | "vivaldi"
+            | "chromium"
+            | "yandex browser"
+            | "arc"
+    )
+}
+
+fn record_to_snapshot(t: &TabRecord) -> BridgeSnapshot {
+    BridgeSnapshot {
+        tab_id: t.tab_id.clone(),
+        site: if t.site.is_empty() {
+            t.host.clone()
+        } else {
+            t.site.clone()
+        },
+        title: t.title.clone(),
+        volume: t.volume,
+        muted: t.muted,
+        is_playing: t.is_playing,
+        can_repeat: t.can_repeat,
+        repeat_mode: t.repeat_mode,
+    }
+}
+
+fn clean_field(s: &str, max_chars: usize) -> String {
+    s.trim().chars().take(max_chars).collect()
+}
+
+fn parse_repeat_mode(s: &str) -> RepeatMode {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "one" | "track" => RepeatMode::One,
+        "all" | "list" => RepeatMode::All,
+        _ => RepeatMode::Off,
+    }
+}
+
+fn titles_match(tab_title: &str, media_title: &str) -> bool {
+    let a = tab_title.trim().to_lowercase();
+    let b = media_title.trim().to_lowercase();
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    a.contains(&b) || b.contains(&a)
+}
+
+fn origin_allowed(origin: Option<&str>) -> bool {
+    match origin.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(o) => {
+            let low = o.to_ascii_lowercase();
+            low.starts_with("chrome-extension://")
+                || low.starts_with("moz-extension://")
+                || low.starts_with("extension://")
+        }
+    }
+}
+
+fn server_loop(inner: Arc<Mutex<BridgeInner>>) {
+    let addr = format!("127.0.0.1:{BRIDGE_PORT}");
+    let Ok(listener) = TcpListener::bind(&addr) else {
+        return;
+    };
+    for stream in listener.incoming().flatten() {
+        let shared = Arc::clone(&inner);
+        let _ = thread::Builder::new()
+            .name("pulsescope-bridge-req".to_string())
+            .spawn(move || handle_client(stream, shared));
+    }
+}
+
+fn handle_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(reader_stream);
+
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 || req_line.len() > MAX_HEADER_BYTES {
+        return;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let mut header_bytes = req_line.len();
+    let mut content_len: usize = 0;
+    let mut origin: Option<String> = None;
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap_or(0);
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_bytes += n;
+        if header_bytes > MAX_HEADER_BYTES {
+            write_http(&mut stream, "431 Request Header Fields Too Large", None, "{\"ok\":false}");
+            return;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = val.parse::<usize>().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            }
+        }
+    }
+
+    if !origin_allowed(origin.as_deref()) {
+        write_http(&mut stream, "403 Forbidden", None, "{\"ok\":false}");
+        return;
+    }
+    let allow_origin = origin.as_deref();
+
+    if method == "OPTIONS" {
+        write_http(&mut stream, "204 No Content", allow_origin, "");
+        return;
+    }
+
+    if method == "GET" && path == "/bridge/status" {
+        let active = inner.lock().ok().and_then(|g| g.select_tab("", ""));
+        let body = if let Some(t) = active {
+            serde_json::json!({
+                "ok": true,
+                "app": "PulseScope",
+                "active": {
+                    "site": t.site,
+                    "title": t.title,
+                    "volume": t.volume,
+                    "muted": t.muted,
+                    "is_playing": t.is_playing,
+                }
+            })
+            .to_string()
+        } else {
+            "{\"ok\":true,\"app\":\"PulseScope\",\"active\":null}".to_string()
+        };
+        write_http(&mut stream, "200 OK", allow_origin, &body);
+        return;
+    }
+
+    if method == "POST" && path == "/bridge/sync" {
+        if content_len > MAX_BODY_BYTES {
+            write_http(&mut stream, "413 Payload Too Large", allow_origin, "{\"ok\":false}");
+            return;
+        }
+        let mut body_buf = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
+            write_http(&mut stream, "400 Bad Request", allow_origin, "{\"ok\":false}");
+            return;
+        }
+        let Ok(req) = serde_json::from_slice::<SyncRequest>(&body_buf) else {
+            write_http(&mut stream, "400 Bad Request", allow_origin, "{\"ok\":false}");
+            return;
+        };
+        let command = inner.lock().ok().and_then(|mut g| g.apply_sync(req));
+        let resp = SyncResponse { ok: true, command };
+        if let Ok(json) = serde_json::to_string(&resp) {
+            write_http(&mut stream, "200 OK", allow_origin, &json);
+        }
+        return;
+    }
+
+    write_http(&mut stream, "404 Not Found", allow_origin, "{\"ok\":false}");
+}
+
+fn write_http(stream: &mut TcpStream, status: &str, allow_origin: Option<&str>, body: &str) {
+    let cors = match allow_origin {
+        Some(o) => format!(
+            "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n"
+        ),
+        None => String::new(),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_guard_allows_only_extensions_or_empty() {
+        assert!(origin_allowed(None));
+        assert!(origin_allowed(Some("")));
+        assert!(origin_allowed(Some("chrome-extension://abcdef123456")));
+        assert!(origin_allowed(Some("moz-extension://1111-2222")));
+        assert!(!origin_allowed(Some("https://evil.example")));
+        assert!(!origin_allowed(Some("http://127.0.0.1:8080")));
+    }
+
+    #[test]
+    fn tab_selection_prefers_matching_playing_and_respects_desktop_player() {
+        let mut inner = BridgeInner::new();
+        inner.apply_sync(SyncRequest {
+            tab_id: "yt".to_string(),
+            site: "YouTube".to_string(),
+            host: "www.youtube.com".to_string(),
+            title: "Cool Video - YouTube".to_string(),
+            volume: 0.35,
+            muted: false,
+            is_playing: false,
+            can_repeat: true,
+            repeat_mode: "off".to_string(),
+            ack_seq: 0,
+        });
+        inner.apply_sync(SyncRequest {
+            tab_id: "tw".to_string(),
+            site: "Twitch".to_string(),
+            host: "www.twitch.tv".to_string(),
+            title: "Streamer Live - Twitch".to_string(),
+            volume: 0.6,
+            muted: false,
+            is_playing: true,
+            can_repeat: false,
+            repeat_mode: "off".to_string(),
+            ack_seq: 0,
+        });
+
+        let picked = inner.select_tab("Chrome", "Streamer Live").expect("twitch tab");
+        assert_eq!(picked.site, "Twitch");
+        assert!((picked.volume - 0.6).abs() < 1e-6);
+
+        // Desktop music player should not be hijacked by an unrelated browser tab
+        assert!(inner.select_tab("Spotify", "Some Track").is_none());
+    }
+
+    #[test]
+    fn command_coalescing_and_optimistic_hold_work() {
+        let mut inner = BridgeInner::new();
+        inner.apply_sync(SyncRequest {
+            tab_id: "tw".to_string(),
+            site: "Twitch".to_string(),
+            host: "www.twitch.tv".to_string(),
+            title: "Live".to_string(),
+            volume: 0.8,
+            muted: false,
+            is_playing: true,
+            can_repeat: false,
+            repeat_mode: "off".to_string(),
+            ack_seq: 0,
+        });
+        let (lvl, muted) = inner.enqueue_volume("tw", 0.25, false);
+        assert!((lvl - 0.25).abs() < 1e-6 && !muted);
+        let cmd = inner
+            .apply_sync(SyncRequest {
+                tab_id: "tw".to_string(),
+                site: "Twitch".to_string(),
+                host: "www.twitch.tv".to_string(),
+                title: "Live".to_string(),
+                volume: 0.8, // stale in-flight poll should be held back
+                muted: false,
+                is_playing: true,
+                can_repeat: false,
+                repeat_mode: "off".to_string(),
+                ack_seq: 0,
+            })
+            .expect("pending command");
+        assert_eq!(cmd.set_volume, Some(0.25));
+        assert!((inner.tabs["tw"].volume - 0.25).abs() < 1e-6);
+
+        let cleared = inner.apply_sync(SyncRequest {
+            tab_id: "tw".to_string(),
+            site: "Twitch".to_string(),
+            host: "www.twitch.tv".to_string(),
+            title: "Live".to_string(),
+            volume: 0.25,
+            muted: false,
+            is_playing: true,
+            can_repeat: false,
+            repeat_mode: "off".to_string(),
+            ack_seq: cmd.seq,
+        });
+        assert!(cleared.is_none());
+    }
+}

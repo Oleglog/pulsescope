@@ -560,6 +560,25 @@ pub fn draw_default_frame_highlight(
     }
 }
 
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn sample_cyclic_palette(pal: Palette, t: f32) -> (u8, u8, u8) {
+    let s = t.rem_euclid(1.0) * 3.0;
+    let ease = |k: f32| k * k * (3.0 - 2.0 * k);
+    if s < 1.0 {
+        lerp_rgb(pal.stop_a, pal.stop_b, ease(s))
+    } else if s < 2.0 {
+        lerp_rgb(pal.stop_b, pal.stop_c, ease(s - 1.0))
+    } else {
+        lerp_rgb(pal.stop_c, pal.stop_a, ease(s - 2.0))
+    }
+}
+
 /// Minimal premultiplied playback progress/seek bar along the bottom edge of expanded EdgeAura.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_edge_aura_progress_bar(
@@ -591,6 +610,7 @@ pub fn draw_edge_aura_progress_bar(
     let cx_all = (l + r) as f32 * 0.5;
     let hw_all = tw * 0.5;
 
+    let played_col = lerp_rgb(pal.accent, (255, 255, 255), 0.25);
     for y in y0..=y1 {
         let fy = y as f32 + 0.5;
         for x in l..=r {
@@ -598,11 +618,10 @@ pub fn draw_edge_aura_progress_bar(
             let d = sd_round_rect(fx, fy, cx_all, cy, hw_all, track_hh, track_hh);
             if d < 0.8 {
                 let cov = (0.8 - d).clamp(0.0, 1.0) * anim;
-                if fx <= play_x {
-                    blend_premul_px(buf, w, h, x, y, lerp_rgb(pal.accent, (255, 255, 255), 0.25), cov * (0.82 + exp * 0.16));
-                } else {
-                    blend_premul_px(buf, w, h, x, y, (255, 255, 255), cov * (0.20 + exp * 0.16));
-                }
+                let edge_k = ((play_x - fx + 0.8) / 1.6).clamp(0.0, 1.0);
+                let col = lerp_rgb((255, 255, 255), played_col, edge_k);
+                let a = (0.20 + exp * 0.16) + 0.62 * edge_k;
+                blend_premul_px(buf, w, h, x, y, col, cov * a.clamp(0.0, 0.98));
             }
         }
     }
@@ -650,6 +669,8 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
     let pulse = (0.68 + ctx.bass * 0.48 + ctx.ai.kick_pulse * 0.28 + ctx.ai.drop * 0.35 + ctx.ai.drop_flash * 0.45).clamp(0.0, 1.25);
     let dur = ctx.ai.track_dur_ms.max(1) as f32;
     let play_u = (ctx.ai.track_pos_ms as f32 / dur).clamp(0.0, 1.0);
+    let pal = ctx.palette.colors_with_custom(ctx.custom_colors);
+    let feather = 0.085;
 
     for x in 0..w {
         let u = x as f32 / wf;
@@ -660,28 +681,26 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
         let frac = fidx - i0 as f32;
         let amp = ctx.bands[i0] * (1.0 - frac) + ctx.bands[i1] * frac;
 
-        // Animated gradient drift & shimmer along the bottom ribbon
-        let drift = (u + ctx.phase * 0.045).rem_euclid(1.0);
-        let shimmer = 0.86
-            + 0.14 * (u * 13.0 - ctx.phase * 2.6).sin()
-            + 0.08 * (u * 27.0 + ctx.phase * 3.4).sin();
-        let col = ctx.palette.sample_base_color(ctx.custom_colors, drift, ctx.phase);
+        // Cyclic drift gradient (no wrap seam) + gentle shimmer along the bottom ribbon
+        let drift = u + ctx.phase * 0.04;
+        let shimmer = 0.88
+            + 0.12 * (u * 11.0 - ctx.phase * 2.2).sin()
+            + 0.06 * (u * 23.0 + ctx.phase * 2.9).sin();
+        let col = sample_cyclic_palette(pal, drift);
         let d_play = (u - play_u).abs();
-        let play_glow = (-d_play * d_play * 1100.0).exp() * 0.62;
-        let played_floor = if u <= play_u { 0.24 } else { 0.06 };
-        let inten = (((0.34 + amp * 0.92 + played_floor) * pulse * shimmer) + play_glow).clamp(0.0, 1.0);
-        let col_mix = lerp_rgb(col, (255, 245, 225), (play_glow * 0.72 + amp * 0.18).clamp(0.0, 0.82));
+        let play_glow = (-d_play * d_play * 260.0).exp() * 0.42;
+        let played_k = 1.0 - smoothstep(play_u - feather, play_u + feather, u);
+        let played_floor = 0.08 + 0.16 * played_k;
+        let inten = (((0.34 + amp * 0.90 + played_floor) * pulse * shimmer) + play_glow).clamp(0.0, 1.0);
+        let col_mix = lerp_rgb(col, (255, 245, 228), (play_glow * 0.65 + amp * 0.16).clamp(0.0, 0.78));
 
         for y in 0..h {
             let v = (y as f32 + 0.5) / hf;
-            // Richer vertical falloff so the ribbon glows clearly instead of hiding in the last 3 px
-            let core_boost = if v > 0.82 { ((v - 0.82) / 0.18) * 0.35 } else { 0.0 };
-            let cov = (v.powf(1.28) * inten + core_boost * pulse * 0.45).clamp(0.0, 1.0);
-            let px_col = if v > 0.88 {
-                lerp_rgb(col_mix, (255, 255, 255), ((v - 0.88) / 0.12) * 0.42)
-            } else {
-                col_mix
-            };
+            // Smooth vertical falloff with a soft glowing core near the bottom edge
+            let core_boost = smoothstep(0.74, 1.0, v) * 0.34;
+            let cov = (v.powf(1.32) * inten + core_boost * pulse * 0.42).clamp(0.0, 1.0);
+            let white_k = smoothstep(0.84, 1.0, v) * 0.38;
+            let px_col = lerp_rgb(col_mix, (255, 255, 255), white_k);
             let a = (cov * 255.0).round() as u32;
             let pr = (px_col.0 as f32 * cov).round() as u32;
             let pg = (px_col.1 as f32 * cov).round() as u32;

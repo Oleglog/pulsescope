@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PulseScope Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="card">
+      <div class="header">
+        <span class="dot" id="status-dot"></span>
+        <span class="title">PulseScope Bridge</span>
+      </div>
+      <p class="status" id="status-text">Проверка подключения...</p>
+      <div class="meta" id="meta-box" hidden>
+        <div class="row">
+          <span class="label">Источник</span>
+          <span class="value" id="meta-site">—</span>
+        </div>
+        <div class="row">
+          <span class="label">Громкость</span>
+          <span class="value" id="meta-vol">—</span>
+        </div>
+      </div>
+      <button type="button" class="btn" id="refresh-btn">Обновить</button>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

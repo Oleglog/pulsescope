@@ -1,4 +1,5 @@
 use crate::audio::AudioCapture;
+use crate::bridge::{BridgeSnapshot, MediaBridge};
 use crate::dancer::DancerState;
 use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::gemini_stt::{is_lyric_duplicate, GeminiStt};
@@ -187,6 +188,7 @@ struct AppState {
     music_ai: MusicAi,
     vad: LiveVadMonitor,
     volume: VolumeController,
+    bridge: MediaBridge,
     volume_level: f32,
     volume_muted: bool,
     volume_hud_timer: f32,
@@ -255,6 +257,73 @@ struct AppState {
 }
 
 impl AppState {
+    fn active_bridge(&self) -> Option<BridgeSnapshot> {
+        self.bridge
+            .active_tab(&self.media_info.app_name, &self.media_info.title)
+    }
+
+    fn show_repeat_now(&self) -> bool {
+        is_music_player(&self.media_info.app_name)
+            || self.active_bridge().is_some_and(|b| b.can_repeat)
+    }
+
+    fn effective_repeat_mode(&self) -> RepeatMode {
+        if let Some(b) = self.active_bridge().filter(|b| b.can_repeat) {
+            b.repeat_mode
+        } else {
+            self.media_info.repeat_mode
+        }
+    }
+
+    fn set_volume_level(&mut self, level: f32) {
+        let (lvl, m) = if let Some(b) = self.active_bridge() {
+            self.bridge.set_volume(&b.tab_id, level)
+        } else {
+            self.volume.set_level(level)
+        };
+        self.volume_level = lvl;
+        self.volume_muted = m;
+    }
+
+    fn adjust_volume(&mut self, delta: f32) {
+        let (lvl, m) = if let Some(b) = self.active_bridge() {
+            self.bridge
+                .adjust_volume(&b.tab_id, delta)
+                .unwrap_or_else(|| self.volume.adjust(delta))
+        } else {
+            self.volume.adjust(delta)
+        };
+        self.volume_level = lvl;
+        self.volume_muted = m;
+    }
+
+    fn toggle_volume_mute(&mut self) {
+        let (lvl, m) = if let Some(b) = self.active_bridge() {
+            self.bridge
+                .toggle_mute(&b.tab_id)
+                .unwrap_or_else(|| self.volume.toggle_mute())
+        } else {
+            self.volume.toggle_mute()
+        };
+        self.volume_level = lvl;
+        self.volume_muted = m;
+    }
+
+    fn send_cycle_repeat(&mut self) {
+        if let Some(b) = self.active_bridge().filter(|b| b.can_repeat) {
+            if self.bridge.toggle_repeat(&b.tab_id) {
+                return;
+            }
+        }
+        let target = if self.media_info.app_name.is_empty() {
+            None
+        } else {
+            Some(self.media_info.app_name.clone())
+        };
+        self.media_monitor
+            .send_command(MediaCommand::CycleRepeat, target);
+    }
+
     fn new() -> Self {
         let settings_path = AppSettings::default_path();
         let settings = AppSettings::load_from_path(&settings_path);
@@ -309,6 +378,7 @@ impl AppState {
             music_ai,
             vad,
             volume,
+            bridge: MediaBridge::start(),
             volume_level,
             volume_muted,
             volume_hud_timer: 0.0,
@@ -1156,9 +1226,7 @@ unsafe extern "system" fn vol_popup_wnd_proc(
             let (top, bot) = vol_popup_track_y(ph, dpi);
             let frac = vol_frac_from_y(pt.y, top, bot);
             with_state(|s| {
-                let (lvl, m) = s.volume.set_level(frac);
-                s.volume_level = lvl;
-                s.volume_muted = m;
+                s.set_volume_level(frac);
                 s.vol_popup_grace = 0.25;
                 s.drag = DragAction::VolumePopup;
             });
@@ -1176,9 +1244,7 @@ unsafe extern "system" fn vol_popup_wnd_proc(
                 let (top, bot) = vol_popup_track_y(ph, dpi);
                 let frac = vol_frac_from_y(pt.y, top, bot);
                 with_state(|s| {
-                    let (lvl, m) = s.volume.set_level(frac);
-                    s.volume_level = lvl;
-                    s.volume_muted = m;
+                    s.set_volume_level(frac);
                     s.vol_popup_grace = 0.25;
                 });
             }
@@ -1212,9 +1278,7 @@ unsafe extern "system" fn vol_popup_wnd_proc(
             let delta = (z_delta as f32 / WHEEL_DELTA as f32) * 0.04;
             if delta.abs() > 1e-4 {
                 with_state(|s| {
-                    let (lvl, m) = s.volume.adjust(delta);
-                    s.volume_level = lvl;
-                    s.volume_muted = m;
+                    s.adjust_volume(delta);
                     s.vol_popup_grace = 0.25;
                 });
             }
@@ -1521,8 +1585,8 @@ unsafe fn present_widget(hwnd: HWND) {
             hover_btn: state.hover_btn,
             show_media_controls: state.settings.show_media_controls,
             is_playing: state.media_info.is_playing,
-            show_repeat: is_music_player(&state.media_info.app_name),
-            repeat_mode: state.media_info.repeat_mode,
+            show_repeat: state.show_repeat_now(),
+            repeat_mode: state.effective_repeat_mode(),
             mini_mode: state.settings.mini_mode,
             volume_level: state.volume_level,
             volume_muted: state.volume_muted,
@@ -1554,12 +1618,17 @@ unsafe fn present_widget(hwnd: HWND) {
         let uw = w as usize;
         let uh = h as usize;
 
-        let src_hud_opt = if state.volume.is_per_app() && !state.media_info.app_name.is_empty() {
-            Some(state.media_info.app_name.as_str())
+        let active_br = state.active_bridge();
+        let src_hud_owned = if let Some(ref b) = active_br {
+            Some(b.site.clone())
+        } else if state.volume.is_per_app() && !state.media_info.app_name.is_empty() {
+            Some(state.media_info.app_name.clone())
         } else {
             None
         };
-        let show_rep_now = is_music_player(&state.media_info.app_name);
+        let src_hud_opt = src_hud_owned.as_deref();
+        let show_rep_now =
+            is_music_player(&state.media_info.app_name) || active_br.is_some_and(|b| b.can_repeat);
 
         if is_edge {
             if state.edge_aura_h >= scale(36, dpi) as f32 && state.hover_anim > 0.18 {
@@ -2443,7 +2512,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             s.win_w,
             s.win_h,
             s.settings.show_media_controls,
-            is_music_player(&s.media_info.app_name),
+            s.show_repeat_now(),
             s.settings.window_form == WindowForm::EdgeAura,
             s.settings.fullscreen_autohide,
             due,
@@ -2492,9 +2561,14 @@ fn tick_frame(hwnd: HWND) -> f32 {
         state.hovered = hovered;
         state.hover_btn = hover_btn;
 
-        let (vl, vm) = state.volume.snapshot();
-        state.volume_level = vl;
-        state.volume_muted = vm;
+        if let Some(b) = state.active_bridge() {
+            state.volume_level = b.volume;
+            state.volume_muted = b.muted;
+        } else {
+            let (vl, vm) = state.volume.snapshot();
+            state.volume_level = vl;
+            state.volume_muted = vm;
+        }
         state.volume_hud_timer = (state.volume_hud_timer - dt).max(0.0);
 
         let is_edge_now = state.settings.window_form == WindowForm::EdgeAura;
@@ -2634,7 +2708,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             && state.repeat_seek_cd <= 0.0
         {
             let pos_ms = state.media_info.estimated_position_ms();
-            if pos_ms.saturating_add(1_300) >= state.media_info.duration_ms {
+            if pos_ms.saturating_add(1_800) >= state.media_info.duration_ms {
                 let target = if state.media_info.app_name.is_empty() {
                     None
                 } else {
@@ -2643,7 +2717,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 state
                     .media_monitor
                     .send_command(MediaCommand::Seek(0), target);
-                state.repeat_seek_cd = 3.5;
+                state.repeat_seek_cd = 4.0;
             }
         }
 
@@ -3085,7 +3159,7 @@ unsafe extern "system" fn wnd_proc(
                     s.win_w,
                     s.win_h,
                     s.settings.show_media_controls,
-                    is_music_player(&s.media_info.app_name),
+                    s.show_repeat_now(),
                     s.settings.joker_mode,
                     s.settings.dancer_mode,
                     s.settings.window_form,
@@ -3171,7 +3245,7 @@ unsafe extern "system" fn wnd_proc(
                     s.win_x,
                     s.win_y,
                     s.settings.show_media_controls,
-                    is_music_player(&s.media_info.app_name),
+                    s.show_repeat_now(),
                     s.settings.window_form == WindowForm::EdgeAura,
                 )
             })
@@ -3199,6 +3273,10 @@ unsafe extern "system" fn wnd_proc(
                     };
                     if let Some(c) = cmd {
                         with_state(|s| {
+                            if c == MediaCommand::CycleRepeat {
+                                s.send_cycle_repeat();
+                                return;
+                            }
                             if matches!(c, MediaCommand::Prev | MediaCommand::Next) {
                                 s.repeat_seek_cd = 1.5;
                             }
@@ -3213,9 +3291,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if rect_hit(m.volume, cpt.x, cpt.y) {
                         with_state(|s| {
-                            let (lvl, mt) = s.volume.toggle_mute();
-                            s.volume_level = lvl;
-                            s.volume_muted = mt;
+                            s.toggle_volume_mute();
                             s.vol_popup_grace = 0.25;
                         });
                         return 0;
@@ -3224,9 +3300,7 @@ unsafe extern "system" fn wnd_proc(
                     && rect_hit(edge_aura_volume_rect(w, h, dpi, show_mc, show_rep), cpt.x, cpt.y)
                 {
                     with_state(|s| {
-                        let (lvl, mt) = s.volume.toggle_mute();
-                        s.volume_level = lvl;
-                        s.volume_muted = mt;
+                        s.toggle_volume_mute();
                         s.vol_popup_grace = 0.25;
                     });
                     return 0;
@@ -3282,6 +3356,10 @@ unsafe extern "system" fn wnd_proc(
                     };
                     if let Some(c) = cmd {
                         with_state(|s| {
+                            if c == MediaCommand::CycleRepeat {
+                                s.send_cycle_repeat();
+                                return;
+                            }
                             if matches!(c, MediaCommand::Prev | MediaCommand::Next) {
                                 s.repeat_seek_cd = 1.5;
                             }
@@ -3297,9 +3375,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 if w >= scale(250, dpi) && rect_hit(media_volume_rect(w, dpi, anim), cpt.x, cpt.y) {
                     with_state(|s| {
-                        let (lvl, m) = s.volume.toggle_mute();
-                        s.volume_level = lvl;
-                        s.volume_muted = m;
+                        s.toggle_volume_mute();
                         s.vol_popup_grace = 0.25;
                     });
                     return 0;
@@ -3550,9 +3626,7 @@ unsafe extern "system" fn wnd_proc(
             let delta = (z_delta as f32 / WHEEL_DELTA as f32) * 0.04;
             if delta.abs() > 1e-4 {
                 with_state(|s| {
-                    let (lvl, m) = s.volume.adjust(delta);
-                    s.volume_level = lvl;
-                    s.volume_muted = m;
+                    s.adjust_volume(delta);
                     s.volume_hud_timer = 1.5;
                 });
             }

@@ -1,0 +1,88 @@
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  width: 240px;
+  background: #0d0d0f;
+  color: #f0f0f4;
+}
+
+.card {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #666;
+  flex-shrink: 0;
+}
+
+.dot.ok {
+  background: #d8dbe4;
+  box-shadow: 0 0 8px rgba(216, 219, 228, 0.7);
+}
+
+.title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.status {
+  margin: 0;
+  font-size: 12px;
+  color: #b4b6be;
+}
+
+.meta {
+  border: 1px solid #26262c;
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #141418;
+}
+
+.row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.label {
+  color: #8a8d96;
+}
+
+.value {
+  color: #f0f0f4;
+  font-variant-numeric: tabular-nums;
+}
+
+.btn {
+  border: 1px solid #2e2e36;
+  border-radius: 8px;
+  background: #1a1a20;
+  color: #f0f0f4;
+  font-size: 12px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+
+.btn:hover {
+  background: #25252d;
+}

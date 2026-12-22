@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "name": "PulseScope Bridge",
+  "version": "1.0.0",
+  "description": "Синхронизирует громкость и повтор напрямую с плеерами Twitch, YouTube, Яндекс Музыки и других сайтов в PulseScope.",
+  "permissions": [],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "PulseScope Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://music.youtube.com/*",
+        "*://*.twitch.tv/*",
+        "*://music.yandex.ru/*",
+        "*://music.yandex.com/*",
+        "*://music.yandex.kz/*",
+        "*://music.yandex.by/*",
+        "*://open.spotify.com/*",
+        "*://*.soundcloud.com/*",
+        "*://*.vk.com/*",
+        "*://*.vkvideo.ru/*",
+        "*://*.kick.com/*",
+        "*://*.rutube.ru/*",
+        "*://*.kinopoisk.ru/*",
+        "*://*.netflix.com/*",
+        "*://*.bandcamp.com/*",
+        "*://*.deezer.com/*",
+        "*://*.tidal.com/*",
+        "*://music.apple.com/*",
+        "*://*.bilibili.com/*",
+        "*://*.dailymotion.com/*",
+        "*://*.vimeo.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://music.youtube.com/*"
+      ],
+      "js": ["youtube-main.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    }
+  ]
+}
