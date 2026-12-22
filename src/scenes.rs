@@ -773,107 +773,264 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
     let feather = 0.085;
     let gain = ctx.edge_intensity.clamp(0.2, 1.6);
 
+    static SIN256: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let sin_lut = SIN256.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = ((i as f32 / 256.0) * TAU).sin();
+        }
+        t
+    });
+    let fast_sin = |rad: f32| -> f32 {
+        let idx = ((rad * (256.0 / TAU)) as i32) & 255;
+        sin_lut[idx as usize]
+    };
+
     thread_local! {
-        static COL_CACHE: std::cell::RefCell<Vec<(u32, u32, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COL_INTEN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COL_R: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COL_G: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COL_B: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
         static ROW_CACHE: std::cell::RefCell<Vec<(u32, u32, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     let gain_q8 = (gain * 256.0) as u32;
-    COL_CACHE.with(|col_cell| {
-        ROW_CACHE.with(|row_cell| {
-            let mut cols = col_cell.borrow_mut();
-            cols.clear();
-            cols.reserve(w);
-            let phase = ctx.phase;
-            let sample_col = |x: usize| -> (u32, u32, u32, u32) {
-                let u = x as f32 / wf;
-                let sym = (u - 0.5).abs() * 2.0;
-                let fidx = sym * (NUM_BANDS - 1) as f32;
-                let i0 = (fidx as usize).min(NUM_BANDS - 1);
-                let i1 = (i0 + 1).min(NUM_BANDS - 1);
-                let frac = fidx - i0 as f32;
-                let amp = ctx.bands[i0] + (ctx.bands[i1] - ctx.bands[i0]) * frac;
+    COL_INTEN.with(|ci_cell| {
+        COL_R.with(|cr_cell| {
+            COL_G.with(|cg_cell| {
+                COL_B.with(|cb_cell| {
+                    ROW_CACHE.with(|row_cell| {
+                        let mut c_inten = ci_cell.borrow_mut();
+                        let mut c_r = cr_cell.borrow_mut();
+                        let mut c_g = cg_cell.borrow_mut();
+                        let mut c_b = cb_cell.borrow_mut();
+                        c_inten.clear();
+                        c_r.clear();
+                        c_g.clear();
+                        c_b.clear();
+                        c_inten.reserve(w);
+                        c_r.reserve(w);
+                        c_g.reserve(w);
+                        c_b.reserve(w);
 
-                let drift = u + phase * 0.04;
-                let shimmer = 0.88
-                    + 0.12 * (u * 11.0 - phase * 2.2).sin()
-                    + 0.06 * (u * 23.0 + phase * 2.9).sin();
-                let col = sample_cyclic_palette(pal, drift);
-                let d_play = u - play_u;
-                let play_glow = (-d_play * d_play * 260.0).exp() * 0.42;
-                let played_k = 1.0 - smoothstep(play_u - feather, play_u + feather, u);
-                let played_floor = 0.08 + 0.16 * played_k;
-                let inten = (((0.34 + amp * 0.90 + played_floor) * pulse * shimmer) + play_glow)
-                    .clamp(0.0, 1.0);
-                let col_mix = lerp_rgb(
-                    col,
-                    (255, 245, 228),
-                    (play_glow * 0.65 + amp * 0.16).clamp(0.0, 0.78),
-                );
-                (
-                    (inten * 256.0) as u32,
-                    col_mix.0 as u32,
-                    col_mix.1 as u32,
-                    col_mix.2 as u32,
-                )
-            };
-            // Evaluate trig/exp/palette every 2nd pixel with midpoint lerp (smooth Ambilight ribbon)
-            let mut prev = sample_col(0);
-            cols.push(prev);
-            let mut x = 2usize;
-            while x < w {
-                let next = sample_col(x);
-                cols.push((
-                    (prev.0 + next.0) >> 1,
-                    (prev.1 + next.1) >> 1,
-                    (prev.2 + next.2) >> 1,
-                    (prev.3 + next.3) >> 1,
-                ));
-                cols.push(next);
-                prev = next;
-                x += 2;
-            }
-            if cols.len() < w {
-                cols.push(sample_col(w - 1));
-            }
+                        let phase = ctx.phase;
+                        let inv_wf = 1.0 / wf;
+                        let p1 = phase * 2.2;
+                        let p2 = phase * 2.9;
+                        let drift_off = phase * 0.04;
+                        let sample_col = |x: usize| -> (u32, u32, u32, u32) {
+                            let u = x as f32 * inv_wf;
+                            let sym = (u - 0.5).abs() * 2.0;
+                            let fidx = sym * (NUM_BANDS - 1) as f32;
+                            let i0 = (fidx as usize).min(NUM_BANDS - 1);
+                            let i1 = (i0 + 1).min(NUM_BANDS - 1);
+                            let frac = fidx - i0 as f32;
+                            let amp = ctx.bands[i0] + (ctx.bands[i1] - ctx.bands[i0]) * frac;
 
-            let mut rows = row_cell.borrow_mut();
-            rows.clear();
-            rows.reserve(h);
-            let core_scale = 0.34 * 0.42 * pulse;
-            for y in 0..h {
-                let v = (y as f32 + 0.5) / hf;
-                let v_pow_q8 = (v.powf(1.32) * 256.0) as u32;
-                let core_q8 = (smoothstep(0.74, 1.0, v) * core_scale * 256.0) as u32;
-                let white_k = smoothstep(0.84, 1.0, v) * 0.38;
-                let inv_wk_q8 = ((1.0 - white_k) * 256.0) as u32;
-                let w_add_q8 = (255.0 * white_k * 256.0) as u32;
-                rows.push((v_pow_q8, core_q8, inv_wk_q8, w_add_q8));
-            }
+                            let drift = u + drift_off;
+                            let shimmer = 0.88
+                                + 0.12 * fast_sin(u * 11.0 - p1)
+                                + 0.06 * fast_sin(u * 23.0 + p2);
+                            let col = sample_cyclic_palette(pal, drift);
+                            let d_play = u - play_u;
+                            let d2_p = d_play * d_play * 260.0;
+                            let play_glow = if d2_p < 8.0 {
+                                // Smooth rational approximation to exp(-d2_p) * 0.42
+                                let denom = 1.0 + d2_p * (1.0 + d2_p * (0.5 + d2_p * 0.166_667));
+                                0.42 / denom
+                            } else {
+                                0.0
+                            };
+                            let played_k = 1.0 - smoothstep(play_u - feather, play_u + feather, u);
+                            let played_floor = 0.08 + 0.16 * played_k;
+                            let inten = (((0.34 + amp * 0.90 + played_floor) * pulse * shimmer)
+                                + play_glow)
+                                .clamp(0.0, 1.0);
+                            let col_mix = lerp_rgb(
+                                col,
+                                (255, 245, 228),
+                                (play_glow * 0.65 + amp * 0.16).clamp(0.0, 0.78),
+                            );
+                            (
+                                (inten * 256.0) as u32,
+                                col_mix.0 as u32,
+                                col_mix.1 as u32,
+                                col_mix.2 as u32,
+                            )
+                        };
 
-            // Pure integer fixed-point row-major writes (auto-vectorizable, zero f32::round)
-            for (y, &(v_pow_q8, core_q8, inv_wk_q8, w_add_q8)) in rows.iter().enumerate() {
-                let dst_row = &mut buf[y * w..(y + 1) * w];
-                if core_q8 == 0 && (v_pow_q8 * gain_q8) < 256 {
-                    dst_row.fill(0);
-                    continue;
-                }
-                for (px, &(inten_q8, cr, cg, cb)) in dst_row.iter_mut().zip(cols.iter()) {
-                    let cov_raw = ((((v_pow_q8 * inten_q8) >> 8) + core_q8) * gain_q8) >> 8;
-                    let a = cov_raw.min(255);
-                    let pr = (((cr * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
-                    let pg = (((cg * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
-                    let pb = (((cb * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
-                    *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
-                }
-            }
+                        // Evaluate smooth Ambilight ribbon every 4th pixel with exact quarter-step lerp
+                        let mut prev = sample_col(0);
+                        c_inten.push(prev.0);
+                        c_r.push(prev.1);
+                        c_g.push(prev.2);
+                        c_b.push(prev.3);
+                        let mut x = 4usize;
+                        while x < w {
+                            let next = sample_col(x);
+                            for k in 1..=3u32 {
+                                let ik = 4 - k;
+                                c_inten.push((prev.0 * ik + next.0 * k) >> 2);
+                                c_r.push((prev.1 * ik + next.1 * k) >> 2);
+                                c_g.push((prev.2 * ik + next.2 * k) >> 2);
+                                c_b.push((prev.3 * ik + next.3 * k) >> 2);
+                            }
+                            c_inten.push(next.0);
+                            c_r.push(next.1);
+                            c_g.push(next.2);
+                            c_b.push(next.3);
+                            prev = next;
+                            x += 4;
+                        }
+                        while c_inten.len() < w {
+                            let s = sample_col(c_inten.len());
+                            c_inten.push(s.0);
+                            c_r.push(s.1);
+                            c_g.push(s.2);
+                            c_b.push(s.3);
+                        }
+
+                        let mut rows = row_cell.borrow_mut();
+                        rows.clear();
+                        rows.reserve(h);
+                        let core_scale = 0.34 * 0.42 * pulse;
+                        for y in 0..h {
+                            let v = (y as f32 + 0.5) / hf;
+                            let v_pow_q8 = (v.powf(1.32) * 256.0) as u32;
+                            let core_q8 = (smoothstep(0.74, 1.0, v) * core_scale * 256.0) as u32;
+                            let white_k = smoothstep(0.84, 1.0, v) * 0.38;
+                            let inv_wk_q8 = ((1.0 - white_k) * 256.0) as u32;
+                            let w_add_q8 = (255.0 * white_k * 256.0) as u32;
+                            rows.push((v_pow_q8, core_q8, inv_wk_q8, w_add_q8));
+                        }
+
+                        // Pure integer SoA row-major writes (auto-vectorizable, zero f32::round)
+                        let ci_s = &c_inten[..w];
+                        let cr_s = &c_r[..w];
+                        let cg_s = &c_g[..w];
+                        let cb_s = &c_b[..w];
+                        for (y, &(v_pow_q8, core_q8, inv_wk_q8, w_add_q8)) in rows.iter().enumerate()
+                        {
+                            let dst_row = &mut buf[y * w..(y + 1) * w];
+                            let row_v_gain = (v_pow_q8 * gain_q8) >> 8;
+                            let row_core_gain = (core_q8 * gain_q8) >> 8;
+                            if row_core_gain == 0 && row_v_gain == 0 {
+                                dst_row.fill(0);
+                                continue;
+                            }
+                            if w_add_q8 == 0 {
+                                // Fast path for top 84% of ribbon rows (no bottom white core blend)
+                                for (x, px) in dst_row.iter_mut().enumerate() {
+                                    let a = (((row_v_gain * ci_s[x]) >> 8) + row_core_gain).min(255);
+                                    let pr = (cr_s[x] * a) >> 8;
+                                    let pg = (cg_s[x] * a) >> 8;
+                                    let pb = (cb_s[x] * a) >> 8;
+                                    *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                                }
+                            } else {
+                                for (x, px) in dst_row.iter_mut().enumerate() {
+                                    let a = (((row_v_gain * ci_s[x]) >> 8) + row_core_gain).min(255);
+                                    let pr = (((cr_s[x] * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
+                                    let pg = (((cg_s[x] * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
+                                    let pb = (((cb_s[x] * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
+                                    *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                                }
+                            }
+                        }
+                    });
+                });
+            });
         });
     });
 }
 
-#[inline]
-pub(crate) fn blend_premul_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, col: (u8, u8, u8), alpha: f32) {
-    if x < 0 || y < 0 || alpha <= 0.004 {
+/// Smooth obstacle-aware horizontal patrol for EdgeAura ribbon characters (never freezes or teleports).
+pub(crate) fn advance_edge_patrol(
+    edge_x: &mut f32,
+    edge_dir: &mut f32,
+    dt: f32,
+    speed: f32,
+    avoid_norm: Option<(f32, f32)>,
+) {
+    const MIN_X: f32 = 0.06;
+    const MAX_X: f32 = 0.94;
+    let dt = dt.clamp(0.0, 0.08);
+    if dt <= 0.0 {
+        return;
+    }
+    if *edge_dir == 0.0 {
+        *edge_dir = 1.0;
+    }
+    if let Some((raw_l, raw_r)) = avoid_norm {
+        let al = raw_l.clamp(MIN_X, MAX_X);
+        let ar = raw_r.clamp(al, MAX_X);
+        let left_room = al - MIN_X;
+        let right_room = MAX_X - ar;
+        if *edge_x > al + 0.0005 && *edge_x < ar - 0.0005 {
+            let go_left = if left_room < 0.06 && right_room >= 0.06 {
+                false
+            } else if right_room < 0.06 && left_room >= 0.06 {
+                true
+            } else {
+                (*edge_x - al) <= (ar - *edge_x)
+            };
+            let scurry = speed.max(0.28) * dt;
+            if go_left {
+                *edge_dir = -1.0;
+                *edge_x = (*edge_x - scurry).max(al);
+            } else {
+                *edge_dir = 1.0;
+                *edge_x = (*edge_x + scurry).min(ar);
+            }
+            return;
+        }
+        if speed <= 0.002 {
+            return;
+        }
+        let next = *edge_x + *edge_dir * speed * dt;
+        if *edge_dir > 0.0 && *edge_x <= al + 0.001 && next >= al {
+            if left_room >= 0.06 {
+                *edge_x = al;
+                *edge_dir = -1.0;
+            } else {
+                *edge_x = next.min(MAX_X);
+            }
+            return;
+        }
+        if *edge_dir < 0.0 && *edge_x >= ar - 0.001 && next <= ar {
+            if right_room >= 0.06 {
+                *edge_x = ar;
+                *edge_dir = 1.0;
+            } else {
+                *edge_x = next.max(MIN_X);
+            }
+            return;
+        }
+    }
+    if speed <= 0.002 {
+        return;
+    }
+    *edge_x += *edge_dir * speed * dt;
+    if *edge_x > MAX_X {
+        *edge_x = MAX_X;
+        *edge_dir = -1.0;
+    } else if *edge_x < MIN_X {
+        *edge_x = MIN_X;
+        *edge_dir = 1.0;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn blend_premul_px_q8(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    col: (u8, u8, u8),
+    a_q8: u32,
+) {
+    if x < 0 || y < 0 || a_q8 == 0 {
         return;
     }
     let ux = x as usize;
@@ -881,25 +1038,36 @@ pub(crate) fn blend_premul_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i3
     if ux >= w || uy >= h {
         return;
     }
+    let a = a_q8.min(256);
+    let inv = 256 - a;
     let idx = uy * w + ux;
     let dst = buf[idx];
-    let sa = alpha.clamp(0.0, 1.0);
-    let inv = 1.0 - sa;
-    let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
-    let dr = ((dst >> 16) & 0xFF) as f32 / 255.0;
-    let dg = ((dst >> 8) & 0xFF) as f32 / 255.0;
-    let db = (dst & 0xFF) as f32 / 255.0;
+    let da = (dst >> 24) & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let oa = (a + ((da * inv + 128) >> 8)).min(255);
+    let or = ((col.0 as u32 * a + dr * inv + 128) >> 8).min(255);
+    let og = ((col.1 as u32 * a + dg * inv + 128) >> 8).min(255);
+    let ob = ((col.2 as u32 * a + db * inv + 128) >> 8).min(255);
+    buf[idx] = (oa << 24) | (or << 16) | (og << 8) | ob;
+}
 
-    let oa = (sa + da * inv).clamp(0.0, 1.0);
-    let or = (col.0 as f32 / 255.0 * sa + dr * inv).clamp(0.0, 1.0);
-    let og = (col.1 as f32 / 255.0 * sa + dg * inv).clamp(0.0, 1.0);
-    let ob = (col.2 as f32 / 255.0 * sa + db * inv).clamp(0.0, 1.0);
-
-    let a_u = (oa * 255.0).round() as u32;
-    let r_u = (or * 255.0).round() as u32;
-    let g_u = (og * 255.0).round() as u32;
-    let b_u = (ob * 255.0).round() as u32;
-    buf[idx] = (a_u << 24) | (r_u << 16) | (g_u << 8) | b_u;
+#[inline(always)]
+pub(crate) fn blend_premul_px(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    col: (u8, u8, u8),
+    alpha: f32,
+) {
+    if alpha <= 0.004 {
+        return;
+    }
+    let a_q8 = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    blend_premul_px_q8(buf, w, h, x, y, col, a_q8);
 }
 
 /// Compact pill header bars for collapsed Dynamic Island mode.

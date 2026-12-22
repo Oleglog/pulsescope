@@ -1,6 +1,6 @@
 use crate::music_ai::{MusicMood, MusicTelemetry};
-use crate::render::blend_px;
-use crate::scenes::blend_premul_px;
+use crate::render::blend_px_q8;
+use crate::scenes::{advance_edge_patrol, blend_premul_px_q8};
 use crate::theme::{lerp_rgb, JokerSwitchConfig, Palette};
 use std::env;
 use std::f32::consts::TAU;
@@ -256,6 +256,7 @@ pub struct JokerState {
     fling_vy: f32,
     edge_x: f32,
     edge_dir: f32,
+    edge_patrol_speed: f32,
 }
 
 struct JokerBounds {
@@ -386,6 +387,7 @@ impl JokerState {
             fling_vy: 0.0,
             edge_x: 0.84,
             edge_dir: -1.0,
+            edge_patrol_speed: 0.0,
         }
     }
 
@@ -756,23 +758,13 @@ impl JokerState {
 
         self.update_face_machine(dt, t, active_audio);
 
-        // Smooth horizontal patrol state for compact EdgeAura ribbon mode
+        // Store patrol velocity for compact EdgeAura ribbon mode
         let idle_damp = if active_audio && !t.is_silent {
             (1.0 - self.idle_sadness * 0.90).clamp(0.08, 1.0)
         } else {
             0.0
         };
-        let patrol_speed = (0.015 + 0.038 * t.energy + 0.05 * self.drop_level) * idle_damp;
-        if patrol_speed > 0.002 {
-            self.edge_x += self.edge_dir * patrol_speed * dt;
-            if self.edge_x > 0.92 {
-                self.edge_x = 0.92;
-                self.edge_dir = -1.0;
-            } else if self.edge_x < 0.08 {
-                self.edge_x = 0.08;
-                self.edge_dir = 1.0;
-            }
-        }
+        self.edge_patrol_speed = (0.015 + 0.038 * t.energy + 0.05 * self.drop_level) * idle_damp;
 
         let is_hard_silence = !active_audio || t.is_silent;
         let is_idle_signal = is_hard_silence
@@ -1338,21 +1330,28 @@ impl JokerState {
             let phase_c = (self.aura_hue_phase + self.brightness_smooth * 1.4).sin() * 0.5 + 0.5;
             let mood_tint = lerp_rgb(JOKER_PURPLE, JOKER_GREEN, phase_c);
             let halo_col = lerp_rgb(pal.accent, mood_tint, 0.28);
-            let rx = base_w * sx * 0.80;
-            let ry = base_h * sy * 0.76;
-            let gx0 = (cx - rx).floor().max(0.0) as i32;
-            let gx1 = (cx + rx).ceil().min(wf - 1.0) as i32;
+            let rx = (base_w * sx * 0.80).max(1.0);
+            let ry = (base_h * sy * 0.76).max(1.0);
+            let inv_rx = 1.0 / rx;
+            let inv_ry = 1.0 / ry;
             let gy0 = (cy - ry).floor().max(0.0) as i32;
             let gy1 = (cy + ry).ceil().min(hf - 1.0) as i32;
+            let gs_256 = glow_strength * 256.0;
             for py in gy0..=gy1 {
-                let ny = (py as f32 + 0.5 - cy) / ry.max(1.0);
+                let ny = (py as f32 + 0.5 - cy) * inv_ry;
                 let ny2 = ny * ny;
+                if ny2 >= 1.0 {
+                    continue;
+                }
+                let x_span = (1.0 - ny2).sqrt() * rx;
+                let gx0 = (cx - x_span).floor().max(0.0) as i32;
+                let gx1 = (cx + x_span).ceil().min(wf - 1.0) as i32;
                 for px in gx0..=gx1 {
-                    let nx = (px as f32 + 0.5 - cx) / rx.max(1.0);
+                    let nx = (px as f32 + 0.5 - cx) * inv_rx;
                     let d2 = nx * nx + ny2;
                     if d2 < 1.0 {
                         let f = 1.0 - d2;
-                        blend_px(buf, w, h, px, py, halo_col, f * f * glow_strength);
+                        blend_px_q8(buf, w, h, px, py, halo_col, (f * f * gs_256) as u32);
                     }
                 }
             }
@@ -1418,7 +1417,27 @@ impl JokerState {
         draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, main_params, false);
     }
 
+    /// Advances continuous EdgeAura patrol, bouncing off the hover control bar cleanly without teleporting.
+    pub fn step_edge_patrol(
+        &mut self,
+        dt: f32,
+        active_audio: bool,
+        avoid_norm: Option<(f32, f32)>,
+    ) {
+        if !active_audio {
+            return;
+        }
+        advance_edge_patrol(
+            &mut self.edge_x,
+            &mut self.edge_dir,
+            dt,
+            self.edge_patrol_speed,
+            avoid_norm,
+        );
+    }
+
     /// Draws a compact floating Joker badge along the EdgeAura ribbon (premultiplied alpha safe).
+    /// Returns the painted vertical row span `(y0, y1_exclusive)` for dirty-rect DWM upload.
     pub fn draw_edge_aura(
         &self,
         buf: &mut [u32],
@@ -1426,26 +1445,14 @@ impl JokerState {
         h: usize,
         scale_f: f32,
         pal: Palette,
-        avoid_span: Option<(f32, f32)>,
-    ) {
+    ) -> Option<(usize, usize)> {
         if w < 120 || h < 28 || buf.len() < w * h {
-            return;
+            return None;
         }
         let base_h = (36.0 * scale_f).min((h as f32 - 8.0 * scale_f).max(18.0));
         let base_w = base_h * (JOKER_W as f32 / JOKER_H as f32);
         let pad_x = (base_w * 0.6 + 18.0 * scale_f).min(w as f32 * 0.25);
-        let mut cx = pad_x + self.edge_x.clamp(0.0, 1.0) * (w as f32 - pad_x * 2.0).max(1.0);
-        if let Some((al, ar)) = avoid_span {
-            let safe_l = al - base_w * 0.7;
-            let safe_r = ar + base_w * 0.7;
-            if cx > safe_l && cx < safe_r {
-                cx = if (cx - safe_l).abs() <= (safe_r - cx).abs() {
-                    safe_l.max(pad_x)
-                } else {
-                    safe_r.min(w as f32 - pad_x)
-                };
-            }
-        }
+        let cx = pad_x + self.edge_x.clamp(0.0, 1.0) * (w as f32 - pad_x * 2.0).max(1.0);
         let bounce = (self.beat_pulse * 4.5 + self.drop_level * 3.0) * scale_f;
         let cy = (h as f32 - base_h * 0.56 - 4.0 * scale_f - bounce).max(base_h * 0.5);
         let zoom = (1.0 + self.beat_pulse * 0.08 + self.drop_level * 0.10 - self.idle_sadness * 0.08)
@@ -1454,21 +1461,31 @@ impl JokerState {
         let glow_strength = (self.drop_level * 0.20 + self.beat_pulse * 0.12)
             .min(0.28)
             * (1.0 - self.idle_sadness * 0.85).clamp(0.0, 1.0);
+        let mut min_y = ((cy - base_h * zoom * 0.65 - 4.0).floor().max(0.0) as usize).min(h);
         if glow_strength > 0.03 {
-            let rx = base_w * zoom * 0.85;
-            let ry = base_h * zoom * 0.72;
-            let gx0 = (cx - rx).floor().max(0.0) as i32;
-            let gx1 = (cx + rx).ceil().min(w as f32 - 1.0) as i32;
+            let rx = (base_w * zoom * 0.85).max(1.0);
+            let ry = (base_h * zoom * 0.72).max(1.0);
+            let inv_rx = 1.0 / rx;
+            let inv_ry = 1.0 / ry;
             let gy0 = (cy - ry).floor().max(0.0) as i32;
             let gy1 = (cy + ry).ceil().min(h as f32 - 1.0) as i32;
+            min_y = min_y.min(gy0.max(0) as usize);
+            let gs_256 = glow_strength * 256.0;
             for py in gy0..=gy1 {
-                let ny = (py as f32 + 0.5 - cy) / ry.max(1.0);
+                let ny = (py as f32 + 0.5 - cy) * inv_ry;
+                let ny2 = ny * ny;
+                if ny2 >= 1.0 {
+                    continue;
+                }
+                let x_span = (1.0 - ny2).sqrt() * rx;
+                let gx0 = (cx - x_span).floor().max(0.0) as i32;
+                let gx1 = (cx + x_span).ceil().min(w as f32 - 1.0) as i32;
                 for px in gx0..=gx1 {
-                    let nx = (px as f32 + 0.5 - cx) / rx.max(1.0);
-                    let d2 = nx * nx + ny * ny;
+                    let nx = (px as f32 + 0.5 - cx) * inv_rx;
+                    let d2 = nx * nx + ny2;
                     if d2 < 1.0 {
                         let f = 1.0 - d2;
-                        blend_premul_px(buf, w, h, px, py, pal.accent, f * f * glow_strength);
+                        blend_premul_px_q8(buf, w, h, px, py, pal.accent, (f * f * gs_256) as u32);
                     }
                 }
             }
@@ -1503,27 +1520,34 @@ impl JokerState {
             },
         };
         draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, params, true);
+        Some((min_y, h))
     }
 }
 
-#[inline]
-fn sample_bilinear_rgb(rgb: &[u8], idx: [usize; 4], w: [f32; 4]) -> (f32, f32, f32) {
+#[inline(always)]
+fn sample_bilinear_rgb_q8(rgb: &[u8], idx: [usize; 4], w: [u32; 4]) -> (u32, u32, u32) {
     let r00 = idx[0] * 3;
     let r10 = idx[1] * 3;
     let r01 = idx[2] * 3;
     let r11 = idx[3] * 3;
-    let rr = rgb[r00] as f32 * w[0]
-        + rgb[r10] as f32 * w[1]
-        + rgb[r01] as f32 * w[2]
-        + rgb[r11] as f32 * w[3];
-    let rg = rgb[r00 + 1] as f32 * w[0]
-        + rgb[r10 + 1] as f32 * w[1]
-        + rgb[r01 + 1] as f32 * w[2]
-        + rgb[r11 + 1] as f32 * w[3];
-    let rb = rgb[r00 + 2] as f32 * w[0]
-        + rgb[r10 + 2] as f32 * w[1]
-        + rgb[r01 + 2] as f32 * w[2]
-        + rgb[r11 + 2] as f32 * w[3];
+    let rr = (rgb[r00] as u32 * w[0]
+        + rgb[r10] as u32 * w[1]
+        + rgb[r01] as u32 * w[2]
+        + rgb[r11] as u32 * w[3]
+        + 128)
+        >> 8;
+    let rg = (rgb[r00 + 1] as u32 * w[0]
+        + rgb[r10 + 1] as u32 * w[1]
+        + rgb[r01 + 1] as u32 * w[2]
+        + rgb[r11 + 1] as u32 * w[3]
+        + 128)
+        >> 8;
+    let rb = (rgb[r00 + 2] as u32 * w[0]
+        + rgb[r10 + 2] as u32 * w[1]
+        + rgb[r01 + 2] as u32 * w[2]
+        + rgb[r11 + 2] as u32 * w[3]
+        + 128)
+        >> 8;
     (rr, rg, rb)
 }
 
@@ -1543,18 +1567,20 @@ fn draw_sprite_deformed(
     let dh = (p.base_h * p.sy).max(4.0);
     let hw = dw * 0.5;
     let hh = dh * 0.5;
-    let cos_a = p.angle.cos();
-    let sin_a = p.angle.sin();
+    let (sin_a, cos_a) = p.angle.sin_cos();
 
     let eff_hw = hw * (1.0 + p.persp_y.abs() * 0.55) + hh * p.shear_x.abs();
     let eff_hh = hh * (1.0 + p.bulge.max(0.0) * 0.15);
-    let ext_x = eff_hw * cos_a.abs() + eff_hh * sin_a.abs() + 3.0;
-    let ext_y = eff_hw * sin_a.abs() + eff_hh * cos_a.abs() + 3.0;
+    let ext_x = eff_hw * cos_a.abs() + eff_hh * sin_a.abs() + 2.0;
+    let ext_y = eff_hw * sin_a.abs() + eff_hh * cos_a.abs() + 2.0;
 
     let x0 = (p.cx - ext_x).floor().max(0.0) as i32;
     let x1 = (p.cx + ext_x).ceil().min(w as f32 - 1.0) as i32;
     let y0 = (p.cy - ext_y).floor().max(0.0) as i32;
     let y1 = (p.cy + ext_y).ceil().min(h as f32 - 1.0) as i32;
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
 
     let inv_hw = 1.0 / hw;
     let inv_hh = 1.0 / hh;
@@ -1563,25 +1589,132 @@ fn draw_sprite_deformed(
     let max_u = (JOKER_W - 1) as f32;
     let max_v = (JOKER_H - 1) as f32;
     let crossfade = mix_b > 0.01 && mix_b < 0.99;
-    let mix_a = 1.0 - mix_b;
+    let mix_b_q8 = (mix_b.clamp(0.0, 1.0) * 256.0) as u32;
+    let mix_a_q8 = 256 - mix_b_q8;
+    let use_a_only = mix_b <= 0.01;
+    let do_desat = p.desaturate > 0.01;
+    let desat_q8 = (p.desaturate.clamp(0.0, 1.0) * 256.0) as u32;
+    let inv_desat_q8 = 256 - desat_q8;
+    let op_q8 = (p.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+    let is_affine = p.persp_y.abs() < 1e-4 && p.bulge <= 0.005;
 
+    let mut shade_uv = |px: i32, py: i32, u: f32, v: f32| {
+        if u < 0.0 || v < 0.0 || u >= max_u || v >= max_v {
+            return;
+        }
+        let iu0 = u as usize;
+        let iv0 = v as usize;
+        let row0 = iv0 * JOKER_W;
+        let row1 = row0 + JOKER_W;
+        let i00 = row0 + iu0;
+        let i10 = i00 + 1;
+        let i01 = row1 + iu0;
+        let i11 = i01 + 1;
+
+        let m00 = mask[i00] as u32;
+        let m10 = mask[i10] as u32;
+        let m01 = mask[i01] as u32;
+        let m11 = mask[i11] as u32;
+        if (m00 | m10 | m01 | m11) == 0 {
+            return;
+        }
+
+        let fu = ((u - iu0 as f32) * 16.0) as u32;
+        let fv = ((v - iv0 as f32) * 16.0) as u32;
+        let ifu = 16 - fu;
+        let ifv = 16 - fv;
+        let w00 = ifu * ifv;
+        let w10 = fu * ifv;
+        let w01 = ifu * fv;
+        let w11 = fu * fv;
+
+        let m_q8 = (m00 * w00 + m10 * w10 + m01 * w01 + m11 * w11) >> 8;
+        if m_q8 <= 2 {
+            return;
+        }
+
+        let idx = [i00, i10, i01, i11];
+        let weights = [w00, w10, w01, w11];
+        let (mut rr, mut rg, mut rb) = if crossfade {
+            let ca = sample_bilinear_rgb_q8(rgb_a, idx, weights);
+            let cb = sample_bilinear_rgb_q8(rgb_b, idx, weights);
+            (
+                (ca.0 * mix_a_q8 + cb.0 * mix_b_q8) >> 8,
+                (ca.1 * mix_a_q8 + cb.1 * mix_b_q8) >> 8,
+                (ca.2 * mix_a_q8 + cb.2 * mix_b_q8) >> 8,
+            )
+        } else if use_a_only {
+            sample_bilinear_rgb_q8(rgb_a, idx, weights)
+        } else {
+            sample_bilinear_rgb_q8(rgb_b, idx, weights)
+        };
+
+        if do_desat {
+            let luma = (77 * rr + 150 * rg + 29 * rb) >> 8;
+            rr = (rr * inv_desat_q8 + ((luma * 236) >> 8) * desat_q8) >> 8;
+            rg = (rg * inv_desat_q8 + ((luma * 241) >> 8) * desat_q8) >> 8;
+            rb = (rb * inv_desat_q8 + ((luma * 261) >> 8) * desat_q8) >> 8;
+        }
+        let raw = (rr.min(255) as u8, rg.min(255) as u8, rb.min(255) as u8);
+        let col = match p.tint {
+            Some((tc, amount)) => lerp_rgb(raw, tc, amount),
+            None => raw,
+        };
+        let a_q8 = ((m_q8 * op_q8) >> 8).min(256);
+        if premul {
+            blend_premul_px_q8(buf, w, h, px, py, col, a_q8);
+        } else {
+            blend_px_q8(buf, w, h, px, py, col, a_q8);
+        }
+    };
+
+    if is_affine {
+        // Fast incremental affine loop (used 100% of the time on EdgeAura & calm Card/Island)
+        let flip_sign = if p.flip_x { -1.0 } else { 1.0 };
+        let du_dx = flip_sign * (cos_a * inv_hw + p.shear_x * sin_a * inv_hh) * half_sw;
+        let dv_dx = -sin_a * inv_hh * half_sh;
+        let dx0 = x0 as f32 + 0.5 - p.cx;
+        for py in y0..=y1 {
+            let dy = py as f32 + 0.5 - p.cy;
+            let lx0 = dx0 * cos_a + dy * sin_a;
+            let ly0 = -dx0 * sin_a + dy * cos_a;
+            let ny0 = ly0 * inv_hh;
+            let ux0 = lx0 * inv_hw - p.shear_x * ny0;
+            let mut u = (flip_sign * ux0 + 1.0) * half_sw;
+            let mut v = (ny0 + 1.0) * half_sh;
+            for px in x0..=x1 {
+                shade_uv(px, py, u, v);
+                u += du_dx;
+                v += dv_dx;
+            }
+        }
+        return;
+    }
+
+    let has_persp = p.persp_y.abs() >= 1e-4;
+    let has_bulge = p.bulge > 0.005;
     for py in y0..=y1 {
         let dy = py as f32 + 0.5 - p.cy;
+        let dy_sin = dy * sin_a;
+        let dy_cos = dy * cos_a;
         for px in x0..=x1 {
             let dx = px as f32 + 0.5 - p.cx;
-            let lx = dx * cos_a + dy * sin_a;
-            let ly = -dx * sin_a + dy * cos_a;
+            let lx = dx * cos_a + dy_sin;
+            let ly = -dx * sin_a + dy_cos;
 
             let ny = ly * inv_hh;
             if ny.abs() > 1.25 {
                 continue;
             }
             let nx = lx * inv_hw;
-            let persp_denom = (1.0 - p.persp_y * ny).clamp(0.68, 1.45);
-            let nx_p = nx / persp_denom;
+            let nx_p = if has_persp {
+                nx / (1.0 - p.persp_y * ny).clamp(0.68, 1.45)
+            } else {
+                nx
+            };
             let nx_s = nx_p - p.shear_x * ny;
 
-            let (ux, vy) = if p.bulge > 0.005 {
+            let (ux, vy) = if has_bulge {
                 let r2 = nx_s * nx_s + ny * ny;
                 if r2 < 1.0 {
                     let warp = 1.0 - p.bulge * 0.42 * (1.0 - r2);
@@ -1596,79 +1729,7 @@ fn draw_sprite_deformed(
             let u_norm = if p.flip_x { -ux } else { ux };
             let u = (u_norm + 1.0) * half_sw;
             let v = (vy + 1.0) * half_sh;
-            if u < 0.0 || v < 0.0 || u >= max_u || v >= max_v {
-                continue;
-            }
-
-            let iu0 = u.floor() as usize;
-            let iv0 = v.floor() as usize;
-            let fu = u - iu0 as f32;
-            let fv = v - iv0 as f32;
-            let ifu = 1.0 - fu;
-            let ifv = 1.0 - fv;
-            let w00 = ifu * ifv;
-            let w10 = fu * ifv;
-            let w01 = ifu * fv;
-            let w11 = fu * fv;
-
-            let row0 = iv0 * JOKER_W;
-            let row1 = (iv0 + 1) * JOKER_W;
-            let i00 = row0 + iu0;
-            let i10 = i00 + 1;
-            let i01 = row1 + iu0;
-            let i11 = i01 + 1;
-
-            let m = (mask[i00] as f32 * w00
-                + mask[i10] as f32 * w10
-                + mask[i01] as f32 * w01
-                + mask[i11] as f32 * w11)
-                / 255.0;
-            if m <= 0.01 {
-                continue;
-            }
-
-            let idx = [i00, i10, i01, i11];
-            let weights = [w00, w10, w01, w11];
-            let (rr, rg, rb) = if crossfade {
-                let ca = sample_bilinear_rgb(rgb_a, idx, weights);
-                let cb = sample_bilinear_rgb(rgb_b, idx, weights);
-                (
-                    ca.0 * mix_a + cb.0 * mix_b,
-                    ca.1 * mix_a + cb.1 * mix_b,
-                    ca.2 * mix_a + cb.2 * mix_b,
-                )
-            } else if mix_b <= 0.01 {
-                sample_bilinear_rgb(rgb_a, idx, weights)
-            } else {
-                sample_bilinear_rgb(rgb_b, idx, weights)
-            };
-
-            let (rr, rg, rb) = if p.desaturate > 0.01 {
-                let luma = rr * 0.299 + rg * 0.587 + rb * 0.114;
-                let k = p.desaturate;
-                let ik = 1.0 - k;
-                (
-                    rr * ik + luma * 0.92 * k,
-                    rg * ik + luma * 0.94 * k,
-                    rb * ik + luma * 1.02 * k,
-                )
-            } else {
-                (rr, rg, rb)
-            };
-            let raw = (
-                rr.round().clamp(0.0, 255.0) as u8,
-                rg.round().clamp(0.0, 255.0) as u8,
-                rb.round().clamp(0.0, 255.0) as u8,
-            );
-            let col = match p.tint {
-                Some((tc, amount)) => lerp_rgb(raw, tc, amount),
-                None => raw,
-            };
-            if premul {
-                blend_premul_px(buf, w, h, px, py, col, m * p.opacity);
-            } else {
-                blend_px(buf, w, h, px, py, col, m * p.opacity);
-            }
+            shade_uv(px, py, u, v);
         }
     }
 }
@@ -2040,5 +2101,32 @@ mod tests {
         assert!(j.vx > 0.0);
         assert!(j.fling_vx > 0.0);
         assert_eq!(j.wall_bonk, 1.0);
+    }
+
+    #[test]
+    fn joker_edge_patrol_avoids_controls_without_teleport() {
+        let mut j = JokerState::new();
+        let tel = MusicTelemetry {
+            mood: MusicMood::Groove,
+            music_confidence: 0.9,
+            energy: 0.7,
+            ..Default::default()
+        };
+        j.edge_x = 0.64;
+        j.edge_dir = -1.0;
+        let avoid = Some((0.40, 0.60));
+        let mut prev_x = j.edge_x;
+        let mut bounced = false;
+        for _ in 0..160 {
+            j.update(0.016, &tel, true);
+            j.step_edge_patrol(0.016, true, avoid);
+            assert!((j.edge_x - prev_x).abs() < 0.02);
+            if j.edge_dir > 0.0 {
+                bounced = true;
+            }
+            prev_x = j.edge_x;
+        }
+        assert!(bounced, "expected Joker to bounce cleanly off right side of controls");
+        assert!(j.edge_x >= 0.599);
     }
 }

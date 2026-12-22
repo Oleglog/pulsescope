@@ -760,6 +760,21 @@ impl MediaMonitor {
         let _ = self.cmd_tx.send((cmd, target_app));
     }
 
+    pub fn snapshot_if_changed(
+        &self,
+        last_rev: &mut u64,
+        force: bool,
+        preferred_app: Option<&str>,
+        source_filter: SourceFilter,
+    ) -> Option<MediaSnapshot> {
+        let rev = self.poll_rev();
+        if !force && rev == *last_rev {
+            return None;
+        }
+        *last_rev = rev;
+        Some(self.snapshot(preferred_app, source_filter))
+    }
+
     pub fn snapshot(&self, preferred_app: Option<&str>, source_filter: SourceFilter) -> MediaSnapshot {
         let Ok(guard) = self.raw.lock() else {
             return MediaSnapshot::default();
@@ -1200,6 +1215,7 @@ fn poll_loop(
                 while let Ok((c2, t2)) = cmd_rx.try_recv() {
                     execute_media_command(c2, t2.as_deref(), &local_repeat, &pending_native);
                 }
+                poll_rev.fetch_add(1, Ordering::Release);
                 thread::sleep(Duration::from_millis(60));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}

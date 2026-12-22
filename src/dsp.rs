@@ -1,73 +1,9 @@
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 pub const FFT_SIZE: usize = 1024;
 pub const NUM_BANDS: usize = 48;
-
-#[derive(Clone, Copy)]
-struct Complex {
-    re: f32,
-    im: f32,
-}
-
-impl Complex {
-    const fn zero() -> Self {
-        Self { re: 0.0, im: 0.0 }
-    }
-}
-
-/// In-place radix-2 Cooley-Tukey FFT. `buf.len()` must be a power of two.
-fn fft_in_place(buf: &mut [Complex]) {
-    let n = buf.len();
-    debug_assert!(n.is_power_of_two());
-
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    let mut len = 2usize;
-    while len <= n {
-        let half = len / 2;
-        let angle = -2.0 * PI / (len as f32);
-        let wlen_re = angle.cos();
-        let wlen_im = angle.sin();
-
-        let mut start = 0usize;
-        while start < n {
-            let mut w_re = 1.0f32;
-            let mut w_im = 0.0f32;
-            for k in 0..half {
-                let u = buf[start + k];
-                let v = buf[start + k + half];
-                let t_re = w_re * v.re - w_im * v.im;
-                let t_im = w_re * v.im + w_im * v.re;
-
-                buf[start + k] = Complex {
-                    re: u.re + t_re,
-                    im: u.im + t_im,
-                };
-                buf[start + k + half] = Complex {
-                    re: u.re - t_re,
-                    im: u.im - t_im,
-                };
-
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-            }
-            start += len;
-        }
-        len <<= 1;
-    }
-}
 
 #[inline]
 fn exp_smooth_factor(speed: f32, dt: f32) -> f32 {
@@ -75,8 +11,13 @@ fn exp_smooth_factor(speed: f32, dt: f32) -> f32 {
 }
 
 pub struct SpectrumAnalyzer {
+    fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
-    fft_buf: Vec<Complex>,
+    fft_buf: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
+    cached_sr: u32,
+    band_cfg: [(usize, usize, f32); NUM_BANDS],
+    pow068_lut: [f32; 257],
     pub bands: [f32; NUM_BANDS],
     pub peaks: [f32; NUM_BANDS],
     peak_vel: [f32; NUM_BANDS],
@@ -90,14 +31,26 @@ pub struct SpectrumAnalyzer {
 
 impl SpectrumAnalyzer {
     pub fn new() -> Self {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let scratch_len = fft.get_inplace_scratch_len();
         let mut window = Vec::with_capacity(FFT_SIZE);
         for i in 0..FFT_SIZE {
             let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
             window.push(w);
         }
-        Self {
+        let mut pow068_lut = [0.0f32; 257];
+        for (i, slot) in pow068_lut.iter_mut().enumerate() {
+            *slot = (i as f32 / 256.0).powf(0.68);
+        }
+        let mut me = Self {
+            fft,
             window,
-            fft_buf: vec![Complex::zero(); FFT_SIZE],
+            fft_buf: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            cached_sr: 0,
+            band_cfg: [(1, 2, 1.0); NUM_BANDS],
+            pow068_lut,
             bands: [0.0; NUM_BANDS],
             peaks: [0.0; NUM_BANDS],
             peak_vel: [0.0; NUM_BANDS],
@@ -107,7 +60,39 @@ impl SpectrumAnalyzer {
             energy: 0.0,
             agc_peak: 0.05,
             phase: 0.0,
+        };
+        me.rebuild_band_cfg(48_000);
+        me
+    }
+
+    fn rebuild_band_cfg(&mut self, sample_rate: u32) {
+        let sr_u32 = sample_rate.max(8_000);
+        self.cached_sr = sr_u32;
+        let sr = sr_u32 as f32;
+        let min_freq = 36.0f32;
+        let max_freq = (sr * 0.45).min(16_000.0);
+        let ratio = (max_freq / min_freq).powf(1.0 / NUM_BANDS as f32);
+        let nyquist_bins = FFT_SIZE / 2;
+        let inv_mag_scale = 1.0 / (FFT_SIZE as f32 * 0.25);
+
+        for b in 0..NUM_BANDS {
+            let f0 = min_freq * ratio.powi(b as i32);
+            let f1 = min_freq * ratio.powi(b as i32 + 1);
+            let i0 = ((f0 * FFT_SIZE as f32) / sr).floor() as usize;
+            let i1 = ((f1 * FFT_SIZE as f32) / sr).ceil() as usize;
+            let start = i0.clamp(1, nyquist_bins - 1);
+            let end = i1.clamp(start + 1, nyquist_bins);
+            let tilt = 1.0 + (b as f32 / NUM_BANDS as f32).powf(0.85) * 1.45;
+            self.band_cfg[b] = (start, end, tilt * inv_mag_scale);
         }
+    }
+
+    #[inline(always)]
+    fn fast_pow068(&self, x: f32) -> f32 {
+        let f = x.clamp(0.0, 1.0) * 256.0;
+        let idx = (f as usize).min(255);
+        let frac = f - idx as f32;
+        self.pow068_lut[idx] + (self.pow068_lut[idx + 1] - self.pow068_lut[idx]) * frac
     }
 
     pub fn phase(&self) -> f32 {
@@ -122,51 +107,38 @@ impl SpectrumAnalyzer {
             return;
         }
 
+        let sr_u32 = sample_rate.max(8_000);
+        if sr_u32 != self.cached_sr {
+            self.rebuild_band_cfg(sr_u32);
+        }
+
         let mut rms_acc = 0.0f32;
         for (i, &s) in samples[..FFT_SIZE].iter().enumerate() {
             let clamped = s.clamp(-1.0, 1.0);
             rms_acc += clamped * clamped;
-            self.fft_buf[i] = Complex {
-                re: clamped * self.window[i],
-                im: 0.0,
-            };
+            self.fft_buf[i] = Complex::new(clamped * self.window[i], 0.0);
         }
-        let rms = (rms_acc / FFT_SIZE as f32).sqrt();
-
-        if rms < 0.0008 {
+        if rms_acc < 0.0008 * 0.0008 * FFT_SIZE as f32 {
             self.update_idle(dt);
             return;
         }
 
-        fft_in_place(&mut self.fft_buf);
-
-        let sr = (sample_rate.max(8_000)) as f32;
-        let min_freq = 36.0f32;
-        let max_freq = (sr * 0.45).min(16_000.0);
-        let ratio = (max_freq / min_freq).powf(1.0 / NUM_BANDS as f32);
-        let nyquist_bins = FFT_SIZE / 2;
+        self.fft
+            .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
 
         let mut raw = [0.0f32; NUM_BANDS];
         let mut frame_max = 0.0f32;
 
         for (b, slot) in raw.iter_mut().enumerate() {
-            let f0 = min_freq * ratio.powi(b as i32);
-            let f1 = min_freq * ratio.powi(b as i32 + 1);
-            let i0 = ((f0 * FFT_SIZE as f32) / sr).floor() as usize;
-            let i1 = ((f1 * FFT_SIZE as f32) / sr).ceil() as usize;
-            let start = i0.clamp(1, nyquist_bins - 1);
-            let end = i1.clamp(start + 1, nyquist_bins);
-
-            let mut max_mag = 0.0f32;
+            let (start, end, scale) = self.band_cfg[b];
+            let mut max_mag2 = 0.0f32;
             for c in &self.fft_buf[start..end] {
-                let mag = (c.re * c.re + c.im * c.im).sqrt() / (FFT_SIZE as f32 * 0.25);
-                if mag > max_mag {
-                    max_mag = mag;
+                let m2 = c.re * c.re + c.im * c.im;
+                if m2 > max_mag2 {
+                    max_mag2 = m2;
                 }
             }
-
-            let tilt = 1.0 + (b as f32 / NUM_BANDS as f32).powf(0.85) * 1.45;
-            let val = max_mag * tilt;
+            let val = max_mag2.sqrt() * scale;
             *slot = val;
             if val > frame_max {
                 frame_max = val;
@@ -182,11 +154,11 @@ impl SpectrumAnalyzer {
             self.agc_peak += (frame_max.max(0.045) - self.agc_peak) * agc_down;
         }
 
-        let norm = self.agc_peak.max(0.045);
+        let inv_norm = 1.0 / self.agc_peak.max(0.045);
         let mut normalized = [0.0f32; NUM_BANDS];
         let mut flux = [0.0f32; NUM_BANDS];
         for b in 0..NUM_BANDS {
-            let nval = (raw[b] / norm).clamp(0.0, 1.0).powf(0.68);
+            let nval = self.fast_pow068(raw[b] * inv_norm);
             flux[b] = (nval - self.prev_norm[b]).max(0.0);
             self.prev_norm[b] = nval;
             normalized[b] = nval;
@@ -281,13 +253,15 @@ mod tests {
 
     #[test]
     fn fft_detects_sine_peak_bin() {
-        let mut buf = vec![Complex::zero(); FFT_SIZE];
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let mut buf = vec![Complex::new(0.0, 0.0); FFT_SIZE];
         let target_bin = 16usize;
         for (i, slot) in buf.iter_mut().enumerate() {
             let angle = 2.0 * PI * (target_bin as f32) * (i as f32) / (FFT_SIZE as f32);
             slot.re = angle.sin();
         }
-        fft_in_place(&mut buf);
+        fft.process(&mut buf);
 
         let mut best_bin = 0usize;
         let mut best_mag = 0.0f32;

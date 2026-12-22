@@ -959,14 +959,22 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn pack_px(r: u8, g: u8, b: u8) -> u32 {
     0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
-#[inline]
-pub fn blend_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
-    if x < 0 || y < 0 || alpha <= 0.002 {
+#[inline(always)]
+pub(crate) fn blend_px_q8(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    color: (u8, u8, u8),
+    a_q8: u32,
+) {
+    if x < 0 || y < 0 || a_q8 == 0 {
         return;
     }
     let ux = x as usize;
@@ -974,22 +982,39 @@ pub fn blend_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8,
     if ux >= w || uy >= h {
         return;
     }
+    let a = a_q8.min(256);
+    let inv = 256 - a;
     let idx = uy * w + ux;
     let dst = buf[idx];
     let dr = (dst >> 16) & 0xFF;
     let dg = (dst >> 8) & 0xFF;
     let db = dst & 0xFF;
-    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
-    let inv = 256 - a;
     let nr = (dr * inv + color.0 as u32 * a + 128) >> 8;
     let ng = (dg * inv + color.1 as u32 * a + 128) >> 8;
     let nb = (db * inv + color.2 as u32 * a + 128) >> 8;
     buf[idx] = pack_px(nr.min(255) as u8, ng.min(255) as u8, nb.min(255) as u8);
 }
 
-#[inline]
-pub fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
-    if x < 0 || y < 0 || alpha <= 0.002 {
+#[inline(always)]
+pub fn blend_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
+    if alpha <= 0.002 {
+        return;
+    }
+    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    blend_px_q8(buf, w, h, x, y, color, a);
+}
+
+#[inline(always)]
+pub(crate) fn add_px_q8(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    color: (u8, u8, u8),
+    a_q8: u32,
+) {
+    if x < 0 || y < 0 || a_q8 == 0 {
         return;
     }
     let ux = x as usize;
@@ -997,16 +1022,52 @@ pub fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u
     if ux >= w || uy >= h {
         return;
     }
+    let a = a_q8.min(256);
     let idx = uy * w + ux;
     let dst = buf[idx];
     let dr = (dst >> 16) & 0xFF;
     let dg = (dst >> 8) & 0xFF;
     let db = dst & 0xFF;
-    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
     let nr = (dr + ((color.0 as u32 * a + 128) >> 8)).min(255);
     let ng = (dg + ((color.1 as u32 * a + 128) >> 8)).min(255);
     let nb = (db + ((color.2 as u32 * a + 128) >> 8)).min(255);
     buf[idx] = pack_px(nr as u8, ng as u8, nb as u8);
+}
+
+#[inline(always)]
+pub fn add_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, color: (u8, u8, u8), alpha: f32) {
+    if alpha <= 0.002 {
+        return;
+    }
+    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    add_px_q8(buf, w, h, x, y, color, a);
+}
+
+/// Software anti-aliased status dot (replaces per-frame GDI CreateSolidBrush/Ellipse/DeleteObject).
+pub fn draw_status_dot(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    color: (u8, u8, u8),
+) {
+    let x0 = (cx - r - 1.5).floor().max(0.0) as i32;
+    let x1 = (cx + r + 1.5).ceil().min(w as f32 - 1.0) as i32;
+    let y0 = (cy - r - 1.5).floor().max(0.0) as i32;
+    let y1 = (cy + r + 1.5).ceil().min(h as f32 - 1.0) as i32;
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let d = (dx * dx + dy2).sqrt() - r;
+            if d < 0.8 {
+                blend_px(buf, w, h, x, y, color, (0.8 - d).clamp(0.0, 1.0));
+            }
+        }
+    }
 }
 
 #[inline]
@@ -1156,10 +1217,19 @@ fn draw_ambient_glow(
         if x0 > 0 {
             buf[row..row + x0].fill(bg_px);
         }
-        for x in x0..x1 {
+        let inv_r2_255 = inv_r2 * 255.0;
+        let mut x = x0;
+        while x + 1 < x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let idx = ((dx * dx + dy2) * inv_r2_255).min(255.0) as usize;
+            let c = lut[idx];
+            buf[row + x] = c;
+            buf[row + x + 1] = c;
+            x += 2;
+        }
+        if x < x1 {
             let dx = x as f32 - cx;
-            let d2 = (dx * dx + dy2) * inv_r2;
-            let idx = (d2 * 255.0).min(255.0) as usize;
+            let idx = ((dx * dx + dy2) * inv_r2_255).min(255.0) as usize;
             buf[row + x] = lut[idx];
         }
         if x1 < w {
@@ -1209,51 +1279,59 @@ fn draw_bars(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f:
             c * c * (3.0 - 2.0 * c)
         };
 
-        let mut strip: Vec<((u8, u8, u8), f32)> = Vec::with_capacity(x_end - x_start);
-        for x in x_start..x_end {
-            let fx = x as f32 + 0.5;
-            let t = ((fx - pad_x) / area_w).clamp(0.0, 1.0);
-            let fidx = t * (NUM_BANDS - 1) as f32;
-            let i0 = fidx.floor() as usize;
-            let i1 = (i0 + 1).min(NUM_BANDS - 1);
-            let frac = fidx - i0 as f32;
-            let e = smooth_e[i0] * (1.0 - frac) + smooth_e[i1] * frac;
-
-            let left_fade = smoothstep((fx - (pad_x - spread)) / fade_w);
-            let right_fade = smoothstep(((pad_x + area_w + spread) - fx) / fade_w);
-            let edge_fade = left_fade.min(right_fade);
-            let col = shade_color(
-                view.palette
-                    .sample_base_color(view.custom_colors, t, view.phase),
-                0.30,
-            );
-            strip.push((
-                col,
-                (0.06 + e * 0.24 + view.ai_fx.drop * 0.10 + view.ai_fx.kick_pulse * 0.08)
-                    * edge_fade,
-            ));
+        thread_local! {
+            static BAR_STRIP: std::cell::RefCell<Vec<((u8, u8, u8), f32)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
+        BAR_STRIP.with(|cell| {
+            let mut strip = cell.borrow_mut();
+            strip.clear();
+            strip.reserve(x_end - x_start);
+            for x in x_start..x_end {
+                let fx = x as f32 + 0.5;
+                let t = ((fx - pad_x) / area_w).clamp(0.0, 1.0);
+                let fidx = t * (NUM_BANDS - 1) as f32;
+                let i0 = fidx.floor() as usize;
+                let i1 = (i0 + 1).min(NUM_BANDS - 1);
+                let frac = fidx - i0 as f32;
+                let e = smooth_e[i0] * (1.0 - frac) + smooth_e[i1] * frac;
 
-        let up_h = 4.0 * scale_f;
-        let down_h = 24.0 * scale_f;
-        let gy0 = ((base_y - up_h).floor() as i32).max(0);
-        let gy1 = ((base_y + down_h).ceil() as i32).min(hi - 1);
-        for py in gy0..=gy1 {
-            let dy = py as f32 + 0.5 - base_y;
-            let v_fade = if dy < 0.0 {
-                let u = (1.0 + dy / up_h).clamp(0.0, 1.0);
-                u * u
-            } else {
-                let u = (1.0 - dy / down_h).clamp(0.0, 1.0);
-                u * u * u
-            };
-            if v_fade <= 0.002 {
-                continue;
+                let left_fade = smoothstep((fx - (pad_x - spread)) / fade_w);
+                let right_fade = smoothstep(((pad_x + area_w + spread) - fx) / fade_w);
+                let edge_fade = left_fade.min(right_fade);
+                let col = shade_color(
+                    view.palette
+                        .sample_base_color(view.custom_colors, t, view.phase),
+                    0.30,
+                );
+                strip.push((
+                    col,
+                    (0.06 + e * 0.24 + view.ai_fx.drop * 0.10 + view.ai_fx.kick_pulse * 0.08)
+                        * edge_fade,
+                ));
             }
-            for (i, &(col, inten)) in strip.iter().enumerate() {
-                add_px(buf, w, h, (x_start + i) as i32, py, col, inten * v_fade);
+
+            let up_h = 4.0 * scale_f;
+            let down_h = 24.0 * scale_f;
+            let gy0 = ((base_y - up_h).floor() as i32).max(0);
+            let gy1 = ((base_y + down_h).ceil() as i32).min(hi - 1);
+            for py in gy0..=gy1 {
+                let dy = py as f32 + 0.5 - base_y;
+                let v_fade = if dy < 0.0 {
+                    let u = (1.0 + dy / up_h).clamp(0.0, 1.0);
+                    u * u
+                } else {
+                    let u = (1.0 - dy / down_h).clamp(0.0, 1.0);
+                    u * u * u
+                };
+                if v_fade <= 0.002 {
+                    continue;
+                }
+                for (i, &(col, inten)) in strip.iter().enumerate() {
+                    add_px(buf, w, h, (x_start + i) as i32, py, col, inten * v_fade);
+                }
             }
-        }
+        });
     }
 
     for b in 0..NUM_BANDS {
@@ -1581,9 +1659,10 @@ fn draw_particles(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, sca
         for dy in -2i32..=24 {
             let py = wy as i32 + dy;
             if dy < 0 {
-                add_px(buf, w, h, x as i32, py, col, (1.0 + dy as f32 / 2.5) * 0.55);
+                add_px(buf, w, h, x as i32, py, col, (1.0 + dy as f32 * 0.4) * 0.55);
             } else {
-                add_px(buf, w, h, x as i32, py, col, (1.0 - dy as f32 / 24.0).powf(2.0) * 0.28);
+                let u = 1.0 - dy as f32 * (1.0 / 24.0);
+                add_px(buf, w, h, x as i32, py, col, u * u * 0.28);
             }
         }
     }
@@ -1942,83 +2021,175 @@ pub fn draw_bottom_scrim(buf: &mut [u32], w: usize, h: usize, pal: Palette, scal
     }
 }
 
+/// Fast opaque-surface compositor for cropped u8 cached glyph alpha masks (zero GDI per frame).
 #[allow(clippy::too_many_arguments)]
-pub fn composite_text_mask(
+pub fn composite_text_mask_u8(
     buf: &mut [u32],
-    w: usize,
-    h: usize,
-    mask: &[u32],
-    mw: usize,
-    mh: usize,
+    dims: (usize, usize),
+    mask: &[u8],
+    crop: (usize, usize, usize, usize),
     dst_y0: i32,
-    clip_y0: i32,
-    clip_y1: i32,
-    scan_x0: usize,
-    scan_x1: usize,
+    clip_y: (i32, i32),
+    scan_x: (usize, usize),
     color: (u8, u8, u8),
     alpha: f32,
     shadow_col: Option<(u8, u8, u8)>,
 ) {
-    if alpha <= 0.005 || w == 0 || h == 0 || mw == 0 || mh == 0 {
+    let (w, h) = dims;
+    let (mx0, my0, cw, ch) = crop;
+    if alpha <= 0.005 || w == 0 || h == 0 || cw == 0 || ch == 0 {
         return;
     }
-    let sx0 = scan_x0.min(mw);
-    let sx1 = scan_x1.min(mw).min(w);
+    let sx0 = scan_x.0.max(mx0);
+    let sx1 = scan_x.1.min(mx0 + cw).min(w);
     if sx0 >= sx1 {
         return;
     }
-    let c0 = clip_y0.max(0);
-    let c1 = clip_y1.min(h as i32);
+    let c0 = clip_y.0.max(0);
+    let c1 = clip_y.1.min(h as i32);
     if c0 >= c1 {
         return;
     }
     let alpha_q8 = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
-    let blend_q8 = |buf: &mut [u32], x: usize, y: usize, col: (u8, u8, u8), sa: u32| {
-        if sa == 0 || x >= w || y >= h {
-            return;
-        }
-        let inv = 256 - sa;
-        let idx = y * w + x;
-        let dst = buf[idx];
-        let dr = (dst >> 16) & 0xFF;
-        let dg = (dst >> 8) & 0xFF;
-        let db = dst & 0xFF;
-        let r = (col.0 as u32 * sa + dr * inv) >> 8;
-        let g = (col.1 as u32 * sa + dg * inv) >> 8;
-        let b = (col.2 as u32 * sa + db * inv) >> 8;
-        buf[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-    };
+    let rx0 = sx0 - mx0;
+    let rx1 = sx1 - mx0;
     if let Some(scol) = shadow_col {
         let s_alpha_q8 = alpha_q8 >> 1;
-        for my in 0..mh {
-            let dy = dst_y0 + my as i32 + 1;
+        for ry in 0..ch {
+            let dy = dst_y0 + (my0 + ry) as i32 + 1;
             if dy < c0 || dy >= c1 {
                 continue;
             }
-            let mrow = my * mw;
-            for mx in sx0..sx1 {
-                let cov = mask[mrow + mx] & 0xFF;
+            let mrow = ry * cw;
+            for rx in rx0..rx1 {
+                let cov = mask[mrow + rx] as u32;
                 if cov > 2 {
-                    blend_q8(buf, mx + 1, dy as usize, scol, (cov * s_alpha_q8) >> 8);
+                    blend_px_q8(buf, w, h, (mx0 + rx + 1) as i32, dy, scol, (cov * s_alpha_q8) >> 8);
                 }
             }
         }
     }
-    for my in 0..mh {
-        let dy = dst_y0 + my as i32;
+    for ry in 0..ch {
+        let dy = dst_y0 + (my0 + ry) as i32;
         if dy < c0 || dy >= c1 {
             continue;
         }
-        let mrow = my * mw;
-        for mx in sx0..sx1 {
-            let cov = mask[mrow + mx] & 0xFF;
+        let mrow = ry * cw;
+        for rx in rx0..rx1 {
+            let cov = mask[mrow + rx] as u32;
             if cov > 2 {
-                blend_q8(buf, mx, dy as usize, color, (cov * alpha_q8) >> 8);
+                blend_px_q8(buf, w, h, (mx0 + rx) as i32, dy, color, (cov * alpha_q8) >> 8);
             }
         }
     }
 }
 
+/// Fast integer karaoke sweep compositor for cropped u8 cached glyph alpha masks.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_karaoke_mask_u8(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    mask: &[u8],
+    crop: (usize, usize, usize, usize),
+    dst_y0: i32,
+    clip_y: (i32, i32),
+    text_span: (f32, f32),
+    progress: f32,
+    enter: f32,
+    scale_f: f32,
+    pal: Palette,
+) {
+    let (w, h) = dims;
+    let (mx0, my0, cw, ch) = crop;
+    let (text_left, text_w) = text_span;
+    if w == 0 || h == 0 || cw == 0 || ch == 0 || text_w <= 0.0 {
+        return;
+    }
+    let c0 = clip_y.0.max(0);
+    let c1 = clip_y.1.min(h as i32);
+    if c0 >= c1 {
+        return;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    let ent = enter.clamp(0.0, 1.0);
+    let base_alpha = (0.28 * ent.max(0.45)).clamp(0.0, 1.0);
+    let lit_alpha = (0.72 + 0.28 * ent).clamp(0.0, 1.0);
+    let feather = (36.0 * scale_f).min(text_w * 0.24).max(12.0 * scale_f);
+    let inv_feather = 1.0 / feather;
+    let clear_x = text_left + (text_w + feather) * p;
+    let glow_col = lerp_rgb(pal.text, pal.accent, 0.45);
+    let lit_col = lerp_rgb(pal.text, (255, 255, 255), 0.35);
+
+    let sx0 = ((text_left.floor() as i32 - 2).max(0) as usize).max(mx0);
+    let sx1 = (((text_left + text_w).ceil() as i32 + 2).max(0) as usize)
+        .min(mx0 + cw)
+        .min(w);
+    if sx0 >= sx1 {
+        return;
+    }
+    let rx0 = sx0 - mx0;
+    let rx1 = sx1 - mx0;
+
+    // Pass 1: drop shadow + soft sung glow halo
+    for ry in 0..ch {
+        let dy = dst_y0 + (my0 + ry) as i32;
+        if dy < c0 - 1 || dy > c1 {
+            continue;
+        }
+        let mrow = ry * cw;
+        for rx in rx0..rx1 {
+            let cov = mask[mrow + rx] as u32;
+            if cov <= 2 {
+                continue;
+            }
+            let mx = mx0 + rx;
+            let sdy = dy + 1;
+            if sdy >= c0 && sdy < c1 {
+                blend_px_q8(buf, w, h, mx as i32 + 1, sdy, pal.bg, (cov * 133) >> 8);
+            }
+            if p > 0.001 {
+                let lit_t = ((clear_x - (mx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
+                if lit_t > 0.01 {
+                    let ga_q8 = ((0.12 * ent * lit_t) * cov as f32) as u32;
+                    if ga_q8 > 0 {
+                        for (ox, oy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                            let gy = dy + oy;
+                            if gy >= c0 && gy < c1 {
+                                add_px_q8(buf, w, h, mx as i32 + ox, gy, glow_col, ga_q8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: crisp foreground text with soft-feathered left-to-right sweep
+    for ry in 0..ch {
+        let dy = dst_y0 + (my0 + ry) as i32;
+        if dy < c0 || dy >= c1 {
+            continue;
+        }
+        let mrow = ry * cw;
+        for rx in rx0..rx1 {
+            let cov = mask[mrow + rx] as u32;
+            if cov <= 2 {
+                continue;
+            }
+            let mx = mx0 + rx;
+            let lit_t = if p > 0.001 {
+                ((clear_x - (mx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let col = lerp_rgb(pal.text, lit_col, lit_t);
+            let a_q8 = ((base_alpha + (lit_alpha - base_alpha) * lit_t) * cov as f32) as u32;
+            blend_px_q8(buf, w, h, mx as i32, dy, col, a_q8);
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn composite_karaoke_mask(
     buf: &mut [u32],

@@ -11,7 +11,6 @@ const PROC_LOOPBACK_SR: u32 = 48_000;
 
 struct RingState {
     samples: VecDeque<f32>,
-    stereo_samples: VecDeque<(f32, f32)>,
     stt_samples: VecDeque<f32>,
     mir_samples: VecDeque<f32>,
     proc_mir_samples: VecDeque<f32>,
@@ -39,7 +38,6 @@ impl AudioCapture {
         let mir_target_pid = Arc::new(AtomicU32::new(0));
         let state = Arc::new(Mutex::new(RingState {
             samples: VecDeque::with_capacity(FFT_SIZE * 2),
-            stereo_samples: VecDeque::with_capacity(FFT_SIZE * 2),
             stt_samples: VecDeque::with_capacity(48_000 * 6),
             mir_samples: VecDeque::with_capacity(24_000),
             proc_mir_samples: VecDeque::with_capacity(24_000),
@@ -107,28 +105,12 @@ impl AudioCapture {
         }
     }
 
-    pub fn drain_mir_audio(&self) -> (Vec<f32>, u32, bool) {
+    /// Drains pending MIR samples into a reusable buffer and returns `(sample_rate, isolated, side_ratio)`
+    /// under a single lock with zero per-frame heap allocation.
+    pub fn drain_mir_into(&self, dst: &mut Vec<f32>) -> (u32, bool, f32) {
+        dst.clear();
         let Ok(mut guard) = self.state.lock() else {
-            return (Vec::new(), 48_000, false);
-        };
-        let proc_fresh = guard
-            .proc_mir_last_packet
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
-        if proc_fresh {
-            guard.mir_samples.clear();
-            let samples: Vec<f32> = guard.proc_mir_samples.drain(..).collect();
-            return (samples, PROC_LOOPBACK_SR, true);
-        }
-        if guard.mir_samples.is_empty() {
-            return (Vec::new(), guard.sample_rate, false);
-        }
-        let samples: Vec<f32> = guard.mir_samples.drain(..).collect();
-        (samples, guard.sample_rate, false)
-    }
-
-    pub fn mir_side_ratio(&self) -> f32 {
-        let Ok(guard) = self.state.lock() else {
-            return 0.0;
+            return (48_000, false, 0.0);
         };
         let proc_fresh = guard
             .proc_mir_last_packet
@@ -139,11 +121,20 @@ impl AudioCapture {
             (guard.mid_energy_ema, guard.side_energy_ema)
         };
         let total = mid_e + side_e;
-        if total <= 1e-8 {
+        let side_ratio = if total <= 1e-8 {
             0.0
         } else {
             (side_e / total).clamp(0.0, 1.0)
+        };
+        if proc_fresh {
+            guard.mir_samples.clear();
+            dst.extend(guard.proc_mir_samples.drain(..));
+            return (PROC_LOOPBACK_SR, true, side_ratio);
         }
+        if !guard.mir_samples.is_empty() {
+            dst.extend(guard.mir_samples.drain(..));
+        }
+        (guard.sample_rate, false, side_ratio)
     }
 
     pub fn drain_stt_audio(&self) -> (Vec<f32>, u32) {
@@ -157,11 +148,7 @@ impl AudioCapture {
         (samples, guard.sample_rate)
     }
 
-    pub fn snapshot_stereo(
-        &self,
-        mono_out: &mut [f32; FFT_SIZE],
-        stereo_out: &mut [(f32, f32); FFT_SIZE],
-    ) -> (u32, bool) {
+    pub fn snapshot_mono(&self, mono_out: &mut [f32; FFT_SIZE]) -> (u32, bool) {
         let Ok(guard) = self.state.lock() else {
             return (48_000, false);
         };
@@ -178,18 +165,6 @@ impl AudioCapture {
             }
         } else {
             mono_out.fill(0.0);
-        }
-
-        if guard.stereo_samples.len() >= FFT_SIZE {
-            let start = guard.stereo_samples.len() - FFT_SIZE;
-            for (dst, src) in stereo_out
-                .iter_mut()
-                .zip(guard.stereo_samples.iter().skip(start))
-            {
-                *dst = *src;
-            }
-        } else {
-            stereo_out.fill((0.0, 0.0));
         }
 
         (guard.sample_rate, active)
@@ -251,11 +226,6 @@ fn push_interleaved<T: Sample>(
             let _ = guard.samples.pop_front();
         }
         guard.samples.push_back(mono);
-
-        if guard.stereo_samples.len() >= FFT_SIZE * 2 {
-            let _ = guard.stereo_samples.pop_front();
-        }
-        guard.stereo_samples.push_back((left, right));
 
         if record_stt {
             if guard.stt_samples.len() >= max_stt {

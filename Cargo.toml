@@ -1,6 +1,6 @@
 [package]
 name = "pulsescope"
-version = "0.38.1"
+version = "0.39.0"
 edition = "2021"
 description = "Lightweight high-refresh-rate Windows system audio visualizer (WASAPI loopback + FFT + SMTC)"
 
@@ -44,7 +44,7 @@ windows-sys = { version = "0.59", features = [
 opt-level = 3
 lto = "thin"
 strip = true
-codegen-units = 16
+codegen-units = 1
 
 [profile.release.package."*"]
 opt-level = "s"

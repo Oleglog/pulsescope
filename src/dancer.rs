@@ -1,6 +1,6 @@
 use crate::music_ai::{MusicMood, MusicTelemetry};
-use crate::render::blend_px;
-use crate::scenes::blend_premul_px;
+use crate::render::blend_px_q8;
+use crate::scenes::{advance_edge_patrol, blend_premul_px_q8};
 use crate::theme::{lerp_rgb, DancerKind, DancerSide, Palette};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
@@ -354,6 +354,7 @@ pub struct DancerState {
     toss_vx_norm: f32,
     edge_x: f32,
     edge_dir: f32,
+    edge_patrol_speed: f32,
 }
 
 impl Default for DancerState {
@@ -403,6 +404,7 @@ impl DancerState {
             toss_vx_norm: 0.0,
             edge_x: 0.16,
             edge_dir: 1.0,
+            edge_patrol_speed: 0.0,
         }
     }
 
@@ -930,21 +932,13 @@ impl DancerState {
             self.tilt_rad += (target_tilt - self.tilt_rad) * k_tilt;
         }
 
-        // Smooth horizontal patrol state for compact EdgeAura ribbon mode (paused when idle/track paused)
-        if !is_idle_now {
-            let patrol_speed = (0.018 + 0.045 * self.energy_smooth + 0.045 * self.drop_level)
-                * (1.0 - self.idle_level * 0.92);
-            if patrol_speed > 0.002 {
-                self.edge_x += self.edge_dir * patrol_speed * dt;
-                if self.edge_x > 0.92 {
-                    self.edge_x = 0.92;
-                    self.edge_dir = -1.0;
-                } else if self.edge_x < 0.08 {
-                    self.edge_x = 0.08;
-                    self.edge_dir = 1.0;
-                }
-            }
-        }
+        // Store patrol velocity for EdgeAura ribbon mode (paused when idle/track paused)
+        self.edge_patrol_speed = if !is_idle_now {
+            (0.018 + 0.045 * self.energy_smooth + 0.045 * self.drop_level)
+                * (1.0 - self.idle_level * 0.92)
+        } else {
+            0.0
+        };
 
         // Buildup micro-jitter while crouching
         if !self.grabbed && !is_idle_now && self.buildup_level > 0.25 {
@@ -1043,7 +1037,27 @@ impl DancerState {
         draw_sprite_blit(buf, w, h, &cur_blit, false);
     }
 
+    /// Advances continuous EdgeAura patrol, cleanly bouncing off the hover control bar without freezing or teleporting.
+    pub fn step_edge_patrol(
+        &mut self,
+        dt: f32,
+        active_audio: bool,
+        avoid_norm: Option<(f32, f32)>,
+    ) {
+        if !active_audio {
+            return;
+        }
+        advance_edge_patrol(
+            &mut self.edge_x,
+            &mut self.edge_dir,
+            dt,
+            self.edge_patrol_speed,
+            avoid_norm,
+        );
+    }
+
     /// Draws a compact patrolling dancer along the EdgeAura ribbon (premultiplied alpha safe).
+    /// Returns the painted vertical row span `(y0, y1_exclusive)` for dirty-rect DWM upload.
     pub fn draw_edge_aura(
         &self,
         buf: &mut [u32],
@@ -1051,31 +1065,17 @@ impl DancerState {
         h: usize,
         scale_f: f32,
         pal: Palette,
-        avoid_span: Option<(f32, f32)>,
-    ) {
+    ) -> Option<(usize, usize)> {
         if w < 120 || h < 28 || buf.len() < w * h {
-            return;
+            return None;
         }
-        let Some(anim) = self.resolve_anim(self.active_ref) else {
-            return;
-        };
+        let anim = self.resolve_anim(self.active_ref)?;
         let aspect = (anim.width as f32 / anim.height.max(1) as f32).max(0.25);
         let target_h = (44.0 * scale_f).min((h as f32 - 6.0 * scale_f).max(20.0));
         let draw_w = (target_h * aspect).min(72.0 * scale_f);
         let draw_h = draw_w / aspect;
         let pad_x = (draw_w * 0.5 + 16.0 * scale_f).min(w as f32 * 0.25);
-        let mut ax = pad_x + self.edge_x.clamp(0.0, 1.0) * (w as f32 - pad_x * 2.0).max(1.0);
-        if let Some((al, ar)) = avoid_span {
-            let safe_l = al - draw_w * 0.55;
-            let safe_r = ar + draw_w * 0.55;
-            if ax > safe_l && ax < safe_r {
-                ax = if (ax - safe_l).abs() <= (safe_r - ax).abs() {
-                    safe_l.max(pad_x)
-                } else {
-                    safe_r.min(w as f32 - pad_x)
-                };
-            }
-        }
+        let ax = pad_x + self.edge_x.clamp(0.0, 1.0) * (w as f32 - pad_x * 2.0).max(1.0);
         let floor_y = h as f32 - 3.0 * scale_f;
         let hop = (self.hop_y * 0.14 * scale_f).min(8.0 * scale_f);
         let glow = FloorGlowParams {
@@ -1113,6 +1113,8 @@ impl DancerState {
             opacity: 0.94,
         };
         draw_sprite_blit(buf, w, h, &blit, true);
+        let top_y = ((floor_y - hop - draw_h * sy - 6.0).floor().max(0.0) as usize).min(h);
+        Some((top_y, h))
     }
 }
 
@@ -1136,43 +1138,61 @@ fn draw_floor_glow_ex(
 
     let y0 = (p.floor_y - spot_ry - 2.0).floor().max(0.0) as i32;
     let y1 = (p.floor_y + spot_ry + 2.0).ceil().min((h - 1) as f32) as i32;
-    let x0 = (p.anchor_x - spot_rx - 2.0).floor().max(0.0) as i32;
-    let x1 = (p.anchor_x + spot_rx + 2.0).ceil().min((w - 1) as f32) as i32;
 
     let glow_col = lerp_rgb(pal.glow, pal.accent, (p.drop + p.impact * 0.6).min(1.0));
     let glow_strength = (0.10 + 0.16 * p.energy + 0.18 * p.drop) * (1.0 - 0.65 * p.idle)
         + p.impact * 0.28;
+    let glow_cap = if premul { 0.55 } else { 0.68 };
+    let shad_scale_a = if premul { 0.34 } else { 0.42 } * shadow_scale;
 
     let inv_spot_rx = 1.0 / spot_rx;
+    let inv_spot_ry = 1.0 / spot_ry;
     let inv_shad_rx = 1.0 / shad_rx;
+    let inv_shad_ry = 1.0 / shad_ry;
     for y in y0..=y1 {
         let dy = y as f32 + 0.5 - p.floor_y;
-        let ndy_spot = dy / spot_ry;
-        let ndy_shad = dy / shad_ry;
+        let ndy_spot = dy * inv_spot_ry;
         let ndy_spot2 = ndy_spot * ndy_spot;
+        let ndy_shad = dy * inv_shad_ry;
         let ndy_shad2 = ndy_shad * ndy_shad;
+        let has_spot = ndy_spot2 < 1.0 && glow_strength > 0.005;
+        let has_shad = ndy_shad2 < 1.0;
+        if !has_spot && !has_shad {
+            continue;
+        }
+        let span = if has_spot {
+            (1.0 - ndy_spot2).sqrt() * spot_rx
+        } else {
+            (1.0 - ndy_shad2).sqrt() * shad_rx
+        };
+        let x0 = (p.anchor_x - span - 1.0).floor().max(0.0) as i32;
+        let x1 = (p.anchor_x + span + 1.0).ceil().min((w - 1) as f32) as i32;
         for x in x0..=x1 {
             let dx = x as f32 + 0.5 - p.anchor_x;
-            let nsx = dx * inv_spot_rx;
-            let d_spot = nsx * nsx + ndy_spot2;
-            if d_spot < 1.0 && glow_strength > 0.005 {
-                let f = 1.0 - d_spot;
-                let falloff = f * f;
-                if premul {
-                    blend_premul_px(buf, w, h, x, y, glow_col, (falloff * glow_strength).min(0.55));
-                } else {
-                    blend_px(buf, w, h, x, y, glow_col, (falloff * glow_strength).min(0.68));
+            if has_spot {
+                let nsx = dx * inv_spot_rx;
+                let d_spot = nsx * nsx + ndy_spot2;
+                if d_spot < 1.0 {
+                    let f = 1.0 - d_spot;
+                    let a_q8 = ((f * f * glow_strength).min(glow_cap) * 256.0) as u32;
+                    if premul {
+                        blend_premul_px_q8(buf, w, h, x, y, glow_col, a_q8);
+                    } else {
+                        blend_px_q8(buf, w, h, x, y, glow_col, a_q8);
+                    }
                 }
             }
-            let nhx = dx * inv_shad_rx;
-            let d_shad = nhx * nhx + ndy_shad2;
-            if d_shad < 1.0 {
-                let f = 1.0 - d_shad;
-                let falloff = f * f.sqrt();
-                if premul {
-                    blend_premul_px(buf, w, h, x, y, (6, 8, 14), falloff * 0.34 * shadow_scale);
-                } else {
-                    blend_px(buf, w, h, x, y, (6, 8, 14), falloff * 0.42 * shadow_scale);
+            if has_shad {
+                let nhx = dx * inv_shad_rx;
+                let d_shad = nhx * nhx + ndy_shad2;
+                if d_shad < 1.0 {
+                    let f = 1.0 - d_shad;
+                    let a_q8 = (f * f.sqrt() * shad_scale_a * 256.0) as u32;
+                    if premul {
+                        blend_premul_px_q8(buf, w, h, x, y, (6, 8, 14), a_q8);
+                    } else {
+                        blend_px_q8(buf, w, h, x, y, (6, 8, 14), a_q8);
+                    }
                 }
             }
         }
@@ -1213,10 +1233,10 @@ fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>, 
         max_y = max_y.max(ry);
     }
 
-    let x0 = (min_x.floor() as i32 - 2).max(0);
-    let x1 = (max_x.ceil() as i32 + 2).min(w as i32 - 1);
-    let y0 = (min_y.floor() as i32 - 2).max(0);
-    let y1 = (max_y.ceil() as i32 + 2).min(h as i32 - 1);
+    let x0 = (min_x.floor() as i32 - 1).max(0);
+    let x1 = (max_x.ceil() as i32 + 1).min(w as i32 - 1);
+    let y0 = (min_y.floor() as i32 - 1).max(0);
+    let y1 = (max_y.ceil() as i32 + 1).min(h as i32 - 1);
     if x0 > x1 || y0 > y1 {
         return;
     }
@@ -1225,95 +1245,94 @@ fn draw_sprite_blit(buf: &mut [u32], w: usize, h: usize, blit: &SpriteBlit<'_>, 
     let max_sy = sh - 1;
     let inv_dw = 1.0 / dw;
     let inv_dh = 1.0 / dh;
-
     let max_sx_f = max_sx as f32;
     let max_sy_f = max_sy as f32;
     let do_desat = blit.desat > 0.005;
-    let inv_255 = 1.0 / 255.0;
+    let desat_q8 = (blit.desat.clamp(0.0, 1.0) * 256.0) as u32;
+    let inv_desat_q8 = 256 - desat_q8;
+    let op_q8 = (blit.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+
+    // Incremental UV steppers eliminate per-pixel rotation & flip arithmetic
+    let du_dx = if blit.flipped {
+        -cos_t * inv_dw * max_sx_f
+    } else {
+        cos_t * inv_dw * max_sx_f
+    };
+    let dv_dx = -sin_t * inv_dh * max_sy_f;
+    let dx0 = x0 as f32 + 0.5 - blit.pivot_x;
+
     for y in y0..=y1 {
         let dy = y as f32 + 0.5 - blit.pivot_y;
-        let dy_sin = dy * sin_t;
-        let dy_cos = dy * cos_t;
+        let lx0 = dx0 * cos_t + dy * sin_t;
+        let ly0 = -dx0 * sin_t + dy * cos_t;
+        let u0_norm = lx0 * inv_dw + 0.5;
+        let mut fx = if blit.flipped {
+            (1.0 - u0_norm) * max_sx_f
+        } else {
+            u0_norm * max_sx_f
+        };
+        let mut fy = (ly0 * inv_dh + 1.0) * max_sy_f;
+
         for x in x0..=x1 {
-            let dx = x as f32 + 0.5 - blit.pivot_x;
-            let lx = dx * cos_t + dy_sin;
-            let ly = -dx * sin_t + dy_cos;
+            if fx >= 0.0 && fy >= 0.0 && fx < max_sx_f && fy < max_sy_f {
+                let ix0 = fx as usize;
+                let iy0 = fy as usize;
+                let row0 = iy0 * sw;
+                let row1 = (iy0 + 1) * sw;
+                let i00 = (row0 + ix0) * 4;
+                let i10 = i00 + 4;
+                let i01 = (row1 + ix0) * 4;
+                let i11 = i01 + 4;
 
-            let mut u_norm = lx * inv_dw + 0.5;
-            let v_norm = ly * inv_dh + 1.0;
-            if !(0.0..1.0).contains(&u_norm) || !(0.0..1.0).contains(&v_norm) {
-                continue;
+                let a00 = src[i00 + 3] as u32;
+                let a10 = src[i10 + 3] as u32;
+                let a01 = src[i01 + 3] as u32;
+                let a11 = src[i11 + 3] as u32;
+                if (a00 | a10 | a01 | a11) != 0 {
+                    let tx = ((fx - ix0 as f32) * 16.0) as u32;
+                    let ty = ((fy - iy0 as f32) * 16.0) as u32;
+                    let itx = 16 - tx;
+                    let ity = 16 - ty;
+                    let wa00 = itx * ity * a00;
+                    let wa10 = tx * ity * a10;
+                    let wa01 = itx * ty * a01;
+                    let wa11 = tx * ty * a11;
+                    let a_sum = wa00 + wa10 + wa01 + wa11;
+                    if a_sum > 256 {
+                        let mut r = (wa00 * src[i00] as u32
+                            + wa10 * src[i10] as u32
+                            + wa01 * src[i01] as u32
+                            + wa11 * src[i11] as u32)
+                            / a_sum;
+                        let mut g = (wa00 * src[i00 + 1] as u32
+                            + wa10 * src[i10 + 1] as u32
+                            + wa01 * src[i01 + 1] as u32
+                            + wa11 * src[i11 + 1] as u32)
+                            / a_sum;
+                        let mut b = (wa00 * src[i00 + 2] as u32
+                            + wa10 * src[i10 + 2] as u32
+                            + wa01 * src[i01 + 2] as u32
+                            + wa11 * src[i11 + 2] as u32)
+                            / a_sum;
+
+                        if do_desat {
+                            let luma = (77 * r + 150 * g + 29 * b) >> 8;
+                            r = (r * inv_desat_q8 + luma * desat_q8) >> 8;
+                            g = (g * inv_desat_q8 + luma * desat_q8) >> 8;
+                            b = (b * inv_desat_q8 + luma * desat_q8) >> 8;
+                        }
+                        let alpha_q8 = (((a_sum >> 8) * op_q8) >> 8).min(256);
+                        let col = (r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
+                        if premul {
+                            blend_premul_px_q8(buf, w, h, x, y, col, alpha_q8);
+                        } else {
+                            blend_px_q8(buf, w, h, x, y, col, alpha_q8);
+                        }
+                    }
+                }
             }
-            if blit.flipped {
-                u_norm = 1.0 - u_norm;
-            }
-
-            let fx = u_norm * max_sx_f;
-            let fy = v_norm * max_sy_f;
-            let ix0 = (fx as usize).min(max_sx);
-            let iy0 = (fy as usize).min(max_sy);
-            let ix1 = (ix0 + 1).min(max_sx);
-            let iy1 = (iy0 + 1).min(max_sy);
-            let tx = fx - ix0 as f32;
-            let ty = fy - iy0 as f32;
-
-            let w00 = (1.0 - tx) * (1.0 - ty);
-            let w10 = tx * (1.0 - ty);
-            let w01 = (1.0 - tx) * ty;
-            let w11 = tx * ty;
-
-            let row0 = iy0 * sw;
-            let row1 = iy1 * sw;
-            let i00 = (row0 + ix0) * 4;
-            let i10 = (row0 + ix1) * 4;
-            let i01 = (row1 + ix0) * 4;
-            let i11 = (row1 + ix1) * 4;
-
-            let wa00 = w00 * src[i00 + 3] as f32;
-            let wa10 = w10 * src[i10 + 3] as f32;
-            let wa01 = w01 * src[i01 + 3] as f32;
-            let wa11 = w11 * src[i11 + 3] as f32;
-
-            let a_sum = wa00 + wa10 + wa01 + wa11;
-            if a_sum <= 1.0 {
-                continue;
-            }
-
-            let inv_a = 1.0 / a_sum;
-            let mut r = (wa00 * src[i00] as f32
-                + wa10 * src[i10] as f32
-                + wa01 * src[i01] as f32
-                + wa11 * src[i11] as f32)
-                * inv_a;
-            let mut g = (wa00 * src[i00 + 1] as f32
-                + wa10 * src[i10 + 1] as f32
-                + wa01 * src[i01 + 1] as f32
-                + wa11 * src[i11 + 1] as f32)
-                * inv_a;
-            let mut b = (wa00 * src[i00 + 2] as f32
-                + wa10 * src[i10 + 2] as f32
-                + wa01 * src[i01 + 2] as f32
-                + wa11 * src[i11 + 2] as f32)
-                * inv_a;
-
-            if do_desat {
-                let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                r += (luma - r) * blit.desat;
-                g += (luma - g) * blit.desat;
-                b += (luma - b) * blit.desat;
-            }
-
-            let alpha = (a_sum * inv_255).clamp(0.0, 1.0) * blit.opacity;
-            let col = (
-                r.clamp(0.0, 255.0) as u8,
-                g.clamp(0.0, 255.0) as u8,
-                b.clamp(0.0, 255.0) as u8,
-            );
-            if premul {
-                blend_premul_px(buf, w, h, x, y, col, alpha);
-            } else {
-                blend_px(buf, w, h, x, y, col, alpha);
-            }
+            fx += du_dx;
+            fy += dv_dx;
         }
     }
 }
@@ -1549,5 +1568,44 @@ mod tests {
         assert!(dancer.custom_slots[1].is_some());
         assert!(dancer.custom_slots[0].is_none());
         assert!(dancer.custom_slots[2].is_none());
+    }
+
+    #[test]
+    fn edge_patrol_avoids_controls_without_freezing_or_teleporting() {
+        let mut dancer = DancerState::new();
+        let tel = MusicTelemetry {
+            mood: MusicMood::Groove,
+            music_confidence: 0.9,
+            energy: 0.65,
+            bpm: 124.0,
+            ..MusicTelemetry::default()
+        };
+        dancer.edge_x = 0.36;
+        dancer.edge_dir = 1.0;
+        let avoid = Some((0.40, 0.60));
+        let mut prev_x = dancer.edge_x;
+        let mut bounced = false;
+        for _ in 0..160 {
+            dancer.update(0.016, &tel, true);
+            dancer.step_edge_patrol(0.016, true, avoid);
+            let dx = (dancer.edge_x - prev_x).abs();
+            assert!(dx < 0.02, "unexpected jump in edge_x: {prev_x} -> {}", dancer.edge_x);
+            if dancer.edge_dir < 0.0 {
+                bounced = true;
+            }
+            prev_x = dancer.edge_x;
+        }
+        assert!(bounced, "expected dancer to bounce cleanly off control bar");
+        assert!(dancer.edge_x <= 0.401, "expected dancer to stay left of controls");
+
+        // Starting directly inside the hover bar should glide smoothly out without teleporting
+        dancer.edge_x = 0.49;
+        let mut prev = dancer.edge_x;
+        for _ in 0..60 {
+            dancer.step_edge_patrol(0.016, true, avoid);
+            assert!((dancer.edge_x - prev).abs() < 0.02);
+            prev = dancer.edge_x;
+        }
+        assert!(dancer.edge_x <= 0.401 || dancer.edge_x >= 0.599);
     }
 }

@@ -11,12 +11,12 @@ const LOG_BINS: usize = 72;
 const MIN_FREQ: f32 = 28.0;
 const MAX_FREQ: f32 = 16_000.0;
 const ODF_RING_LEN: usize = 256;
-const STAT_WIN: usize = 32;
+const STAT_WIN: usize = 16;
 const MEM_CAP: usize = 300;
-const MEM_STRIDE: usize = 18;
+const MEM_STRIDE: usize = 9;
 const LUFS_LONG_HOPS: usize = 141;
 const LUFS_MOM_HOPS: usize = 19;
-const HPSS_T: usize = 9;
+const HPSS_T: usize = 5;
 const NOVELTY_CAP: usize = 40;
 const MAX_PENDING_SAMPLES: usize = 24_000;
 
@@ -216,6 +216,13 @@ struct LogFilterbank {
     low_end: usize,
     high_start: usize,
     chroma_bins: Vec<(usize, usize, f32)>,
+    bin_log2_freq: Vec<f32>,
+    sub_bins: (usize, usize),
+    low_bins: (usize, usize),
+    mid_bins: (usize, usize),
+    vocal_bins: (usize, usize),
+    high_bins: (usize, usize),
+    cent_bins: (usize, usize),
 }
 
 impl LogFilterbank {
@@ -305,6 +312,32 @@ impl LogFilterbank {
             }
         }
 
+        let mut bin_log2_freq = vec![0.0f32; nyquist];
+        let mut range_for = |pred: &dyn Fn(f32) -> bool| -> (usize, usize) {
+            let mut lo = nyquist;
+            let mut hi = 0usize;
+            for i in 1..nyquist {
+                let freq = i as f32 * df;
+                if pred(freq) {
+                    if lo == nyquist {
+                        lo = i;
+                    }
+                    hi = i + 1;
+                }
+            }
+            if lo >= hi { (1, 1) } else { (lo, hi) }
+        };
+        for (i, slot) in bin_log2_freq.iter_mut().enumerate().skip(1) {
+            let freq = i as f32 * df;
+            *slot = (freq / 60.0).max(1e-6).log2();
+        }
+        let sub_bins = range_for(&|f| (28.0..92.0).contains(&f));
+        let low_bins = range_for(&|f| (28.0..210.0).contains(&f));
+        let mid_bins = range_for(&|f| (210.0..3400.0).contains(&f));
+        let vocal_bins = range_for(&|f| (300.0..=2800.0).contains(&f));
+        let high_bins = range_for(&|f| (3400.0..=16_000.0).contains(&f));
+        let cent_bins = range_for(&|f| (60.0..=14_000.0).contains(&f));
+
         Self {
             sample_rate,
             weights,
@@ -313,6 +346,13 @@ impl LogFilterbank {
             low_end: low_end.clamp(2, LOG_BINS.saturating_sub(1)),
             high_start: high_start.clamp(3, LOG_BINS.saturating_sub(1)),
             chroma_bins,
+            bin_log2_freq,
+            sub_bins,
+            low_bins,
+            mid_bins,
+            vocal_bins,
+            high_bins,
+            cent_bins,
         }
     }
 }
@@ -374,6 +414,9 @@ struct SongMemory {
     head: usize,
     count: usize,
     hop_accum: usize,
+    cached_total: (f32, f32, f32),
+    cached_sub_p50: f32,
+    cached_low_p50: f32,
 }
 
 impl SongMemory {
@@ -387,6 +430,9 @@ impl SongMemory {
             head: 0,
             count: 0,
             hop_accum: 0,
+            cached_total: (-60.0, -60.0, -60.0),
+            cached_sub_p50: -60.0,
+            cached_low_p50: -60.0,
         }
     }
 
@@ -394,6 +440,9 @@ impl SongMemory {
         self.head = 0;
         self.count = 0;
         self.hop_accum = 0;
+        self.cached_total = (-60.0, -60.0, -60.0);
+        self.cached_sub_p50 = -60.0;
+        self.cached_low_p50 = -60.0;
     }
 
     fn maybe_push(&mut self, total_db: f32, sub_db: f32, low_db: f32) {
@@ -414,37 +463,99 @@ impl SongMemory {
         if self.count < MEM_CAP {
             self.count += 1;
         }
+        self.recompute_percentiles();
     }
 
     fn ready(&self) -> bool {
         self.count >= 8
     }
 
-    fn percentiles<F: Fn(MemEntry) -> f32>(&self, extract: F) -> (f32, f32, f32) {
-        if self.count == 0 {
-            return (-60.0, -60.0, -60.0);
+    fn recompute_percentiles(&mut self) {
+        let n = self.count;
+        if n == 0 {
+            self.cached_total = (-60.0, -60.0, -60.0);
+            self.cached_sub_p50 = -60.0;
+            self.cached_low_p50 = -60.0;
+            return;
         }
         let mut tmp = [0.0f32; MEM_CAP];
-        for (dst, &entry) in tmp.iter_mut().zip(self.entries.iter().take(self.count)) {
-            *dst = extract(entry);
+        let idx20 = (((n - 1) as f32 * 0.20).round() as usize).min(n - 1);
+        let idx50 = (((n - 1) as f32 * 0.50).round() as usize).min(n - 1);
+        let idx90 = (((n - 1) as f32 * 0.90).round() as usize).min(n - 1);
+
+        for (dst, &entry) in tmp.iter_mut().zip(self.entries.iter().take(n)) {
+            *dst = entry.total_db;
         }
-        let slice = &mut tmp[..self.count];
-        slice.sort_unstable_by(f32::total_cmp);
-        let at = |q: f32| -> f32 {
-            let idx = ((slice.len() - 1) as f32 * q).round() as usize;
-            slice[idx.min(slice.len() - 1)]
+        let slice = &mut tmp[..n];
+        let (_, mid, right) = slice.select_nth_unstable_by(idx50, f32::total_cmp);
+        let p50 = *mid;
+        let p90 = if idx90 > idx50 && !right.is_empty() {
+            let rel = (idx90 - idx50 - 1).min(right.len() - 1);
+            *right.select_nth_unstable_by(rel, f32::total_cmp).1
+        } else {
+            p50
         };
-        (at(0.20), at(0.50), at(0.90))
+        let p20 = if idx20 < idx50 {
+            *slice[..idx50].select_nth_unstable_by(idx20, f32::total_cmp).1
+        } else {
+            p50
+        };
+        self.cached_total = (p20, p50, p90);
+
+        for (dst, &entry) in tmp.iter_mut().zip(self.entries.iter().take(n)) {
+            *dst = entry.sub_db;
+        }
+        self.cached_sub_p50 = *tmp[..n].select_nth_unstable_by(idx50, f32::total_cmp).1;
+
+        for (dst, &entry) in tmp.iter_mut().zip(self.entries.iter().take(n)) {
+            *dst = entry.low_db;
+        }
+        self.cached_low_p50 = *tmp[..n].select_nth_unstable_by(idx50, f32::total_cmp).1;
     }
+
+    #[inline(always)]
+    fn cached(&self) -> ((f32, f32, f32), f32, f32) {
+        (self.cached_total, self.cached_sub_p50, self.cached_low_p50)
+    }
+}
+
+#[inline(always)]
+fn cswap(s: &mut [f32], i: usize, j: usize) {
+    let a = s[i];
+    let b = s[j];
+    s[i] = a.min(b);
+    s[j] = a.max(b);
 }
 
 #[inline]
 fn median_in_place(vals: &mut [f32]) -> f32 {
-    if vals.is_empty() {
-        return 0.0;
+    match vals.len() {
+        0 => 0.0,
+        1 => vals[0],
+        2 => vals[0].max(vals[1]),
+        3 => {
+            cswap(vals, 0, 1);
+            cswap(vals, 1, 2);
+            cswap(vals, 0, 1);
+            vals[1]
+        }
+        5 => {
+            cswap(vals, 0, 1);
+            cswap(vals, 3, 4);
+            cswap(vals, 2, 4);
+            cswap(vals, 2, 3);
+            cswap(vals, 0, 3);
+            cswap(vals, 0, 2);
+            cswap(vals, 1, 4);
+            cswap(vals, 1, 3);
+            cswap(vals, 1, 2);
+            vals[2]
+        }
+        n => {
+            let mid = n / 2;
+            *vals.select_nth_unstable_by(mid, f32::total_cmp).1
+        }
     }
-    vals.sort_unstable_by(f32::total_cmp);
-    vals[vals.len() / 2]
 }
 
 pub struct MusicAi {
@@ -455,8 +566,9 @@ pub struct MusicAi {
     fft_scratch: Vec<Complex<f32>>,
     mag_buf: Vec<f32>,
     prev_mag_1: Vec<f32>,
-    prev_phase_1: Vec<f32>,
-    prev_phase_2: Vec<f32>,
+    prev_u1: Vec<(f32, f32)>,
+    prev_u2: Vec<(f32, f32)>,
+    lightweight: bool,
     filterbank: LogFilterbank,
     k_filter: KWeightFilter,
     pending: VecDeque<f32>,
@@ -615,8 +727,9 @@ impl MusicAi {
             fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             mag_buf: vec![0.0; MIR_FFT_SIZE / 2],
             prev_mag_1: vec![0.0; MIR_FFT_SIZE / 2],
-            prev_phase_1: vec![0.0; MIR_FFT_SIZE / 2],
-            prev_phase_2: vec![0.0; MIR_FFT_SIZE / 2],
+            prev_u1: vec![(1.0, 0.0); MIR_FFT_SIZE / 2],
+            prev_u2: vec![(1.0, 0.0); MIR_FFT_SIZE / 2],
+            lightweight: false,
             filterbank: LogFilterbank::build(sample_rate),
             k_filter: KWeightFilter::new(sample_rate),
             pending: VecDeque::with_capacity(MAX_PENDING_SAMPLES),
@@ -744,8 +857,8 @@ impl MusicAi {
         self.lufs_count = 0;
         self.side_ratio = 0.0;
         self.prev_mag_1.fill(0.0);
-        self.prev_phase_1.fill(0.0);
-        self.prev_phase_2.fill(0.0);
+        self.prev_u1.fill((1.0, 0.0));
+        self.prev_u2.fill((1.0, 0.0));
         self.prev_log_1 = [0.0; LOG_BINS];
         self.prev_log_2 = [0.0; LOG_BINS];
         self.has_prev_log = false;
@@ -835,6 +948,10 @@ impl MusicAi {
         self.clear_pending();
     }
 
+    pub fn set_lightweight(&mut self, light: bool) {
+        self.lightweight = light;
+    }
+
     pub fn set_side_ratio(&mut self, ratio: f32) {
         let clamped = ratio.clamp(0.0, 1.0);
         self.side_ratio += (clamped - self.side_ratio) * 0.25;
@@ -853,7 +970,7 @@ impl MusicAi {
                     self.track_peak_low_db = pk_low;
                 }
             }
-            if self.odf_count < 160 {
+            if self.odf_count < 80 {
                 if let Some(kb) = guidance.known_bpm {
                     if guidance.known_bpm_conf >= 0.35 {
                         self.bpm = kb.clamp(72.0, 185.0);
@@ -1151,55 +1268,73 @@ impl MusicAi {
         let mut cd_high_sum = 0.0f32;
         let mut cd_high_cnt = 0usize;
 
+        let (sub_lo, sub_hi) = self.filterbank.sub_bins;
+        let (low_lo, low_hi) = self.filterbank.low_bins;
+        let (mid_lo, mid_hi) = self.filterbank.mid_bins;
+        let (voc_lo, voc_hi) = self.filterbank.vocal_bins;
+        let (high_lo, high_hi) = self.filterbank.high_bins;
+        let (cent_lo, cent_hi) = self.filterbank.cent_bins;
+        let do_cd = !self.lightweight;
+
         for i in 1..nyquist {
             let c = self.fft_buf[i];
             let re = c.re * mag_scale;
             let im = c.im * mag_scale;
-            let mag = (re * re + im * im).sqrt();
-            let phase = im.atan2(re);
+            let pwr = re * re + im * im;
+            let mag = pwr.sqrt();
             self.mag_buf[i] = mag;
 
-            // Rectified complex-domain phase-deviation novelty (Dixon 2006)
-            if self.hop_count > 2 {
-                let pred_phase = 2.0 * self.prev_phase_1[i] - self.prev_phase_2[i];
-                let pm = self.prev_mag_1[i];
-                let freq = i as f32 * df;
-                let cd_val = if mag >= pm * 0.98 {
-                    let dx = re - pm * pred_phase.cos();
-                    let dy = im - pm * pred_phase.sin();
-                    (1.0 + 35.0 * (dx * dx + dy * dy).sqrt()).ln()
+            // Algebraic rectified complex-domain phase-deviation novelty (Dixon 2006, zero trig!)
+            if do_cd && (mid_lo..high_hi).contains(&i) {
+                let u = if mag > 1e-7 {
+                    let inv = 1.0 / mag;
+                    (re * inv, im * inv)
                 } else {
-                    0.0
+                    (1.0, 0.0)
                 };
-                if (210.0..3400.0).contains(&freq) {
-                    cd_mid_sum += cd_val;
-                    cd_mid_cnt += 1;
-                } else if (3400.0..=16_000.0).contains(&freq) {
-                    cd_high_sum += cd_val;
-                    cd_high_cnt += 1;
+                if self.hop_count > 2 {
+                    let pm = self.prev_mag_1[i];
+                    let cd_val = if mag >= pm * 0.98 {
+                        let (c1, s1) = self.prev_u1[i];
+                        let (c2, s2) = self.prev_u2[i];
+                        let a = c1 * c1 - s1 * s1;
+                        let b = 2.0 * c1 * s1;
+                        let pred_c = a * c2 + b * s2;
+                        let pred_s = b * c2 - a * s2;
+                        let dx = re - pm * pred_c;
+                        let dy = im - pm * pred_s;
+                        (1.0 + 35.0 * (dx * dx + dy * dy).sqrt()).ln()
+                    } else {
+                        0.0
+                    };
+                    if i < mid_hi {
+                        cd_mid_sum += cd_val;
+                        cd_mid_cnt += 1;
+                    } else if i >= high_lo {
+                        cd_high_sum += cd_val;
+                        cd_high_cnt += 1;
+                    }
                 }
+                self.prev_u2[i] = self.prev_u1[i];
+                self.prev_u1[i] = u;
+                self.prev_mag_1[i] = mag;
             }
-            self.prev_phase_2[i] = self.prev_phase_1[i];
-            self.prev_phase_1[i] = phase;
-            self.prev_mag_1[i] = mag;
 
-            let freq = i as f32 * df;
-            let pwr = mag * mag;
-            if (28.0..92.0).contains(&freq) {
-                p_sub += pwr;
-            }
-            if (28.0..210.0).contains(&freq) {
+            if (low_lo..low_hi).contains(&i) {
                 p_low += pwr;
-            } else if (210.0..3400.0).contains(&freq) {
+                if (sub_lo..sub_hi).contains(&i) {
+                    p_sub += pwr;
+                }
+            } else if (mid_lo..mid_hi).contains(&i) {
                 p_mid += pwr;
-                if (300.0..=2800.0).contains(&freq) {
+                if (voc_lo..voc_hi).contains(&i) {
                     p_vocal += pwr;
                 }
-            } else if (3400.0..=16_000.0).contains(&freq) {
+            } else if (high_lo..high_hi).contains(&i) {
                 p_high += pwr;
             }
-            if (60.0..=14_000.0).contains(&freq) {
-                cent_num += mag * (freq / 60.0).log2();
+            if (cent_lo..cent_hi).contains(&i) {
+                cent_num += mag * self.filterbank.bin_log2_freq[i];
                 cent_den += mag;
             }
         }
@@ -1294,33 +1429,36 @@ impl MusicAi {
             log_spec[k] = (1.0 + 100.0 * sum).ln();
         }
 
-        // Causal online median-filter HPSS (harmonic vs percussive balance).
-        self.log_hist[self.log_hist_head] = log_spec;
-        self.log_hist_head = (self.log_hist_head + 1) % HPSS_T;
-        if self.log_hist_count < HPSS_T {
-            self.log_hist_count += 1;
-        }
-        if self.log_hist_count >= 5 {
-            let mut harm_e = 0.0f32;
-            let mut perc_e = 0.0f32;
-            let mut t_buf = [0.0f32; HPSS_T];
-            let mut f_buf = [0.0f32; 7];
-            for (k, &spec_v) in log_spec.iter().enumerate() {
-                for (t_i, dst) in t_buf.iter_mut().take(self.log_hist_count).enumerate() {
-                    *dst = self.log_hist[t_i][k];
-                }
-                let hk = median_in_place(&mut t_buf[..self.log_hist_count]);
-                let f_lo = k.saturating_sub(3);
-                let f_hi = (k + 3).min(LOG_BINS - 1);
-                let f_len = f_hi - f_lo + 1;
-                f_buf[..f_len].copy_from_slice(&log_spec[f_lo..=f_hi]);
-                let pk = median_in_place(&mut f_buf[..f_len]);
-                let denom = (hk + pk + 1e-4).max(1e-4);
-                harm_e += spec_v * (hk / denom);
-                perc_e += spec_v * (pk / denom);
+        // Causal online median-filter HPSS (skipped in lightweight EdgeAura mode without memes).
+        if !self.lightweight {
+            self.log_hist[self.log_hist_head] = log_spec;
+            self.log_hist_head = (self.log_hist_head + 1) % HPSS_T;
+            if self.log_hist_count < HPSS_T {
+                self.log_hist_count += 1;
             }
-            let pr = (perc_e / (harm_e + perc_e).max(1e-4)).clamp(0.0, 1.0);
-            self.perc_ratio_smooth += (pr - self.perc_ratio_smooth) * (1.0 - (-hop_dt / 0.25).exp());
+            if self.log_hist_count >= HPSS_T {
+                let mut harm_e = 0.0f32;
+                let mut perc_e = 0.0f32;
+                let mut t_buf = [0.0f32; HPSS_T];
+                let mut f_buf = [0.0f32; 7];
+                for (k, &spec_v) in log_spec.iter().enumerate() {
+                    for (t_i, dst) in t_buf.iter_mut().take(self.log_hist_count).enumerate() {
+                        *dst = self.log_hist[t_i][k];
+                    }
+                    let hk = median_in_place(&mut t_buf[..self.log_hist_count]);
+                    let f_lo = k.saturating_sub(3);
+                    let f_hi = (k + 3).min(LOG_BINS - 1);
+                    let f_len = f_hi - f_lo + 1;
+                    f_buf[..f_len].copy_from_slice(&log_spec[f_lo..=f_hi]);
+                    let pk = median_in_place(&mut f_buf[..f_len]);
+                    let denom = (hk + pk + 1e-4).max(1e-4);
+                    harm_e += spec_v * (hk / denom);
+                    perc_e += spec_v * (pk / denom);
+                }
+                let pr = (perc_e / (harm_e + perc_e).max(1e-4)).clamp(0.0, 1.0);
+                self.perc_ratio_smooth +=
+                    (pr - self.perc_ratio_smooth) * (1.0 - (-hop_dt / 0.25).exp());
+            }
         }
 
         // Böck & Widmer SuperFlux: 3-bin max-filter at lag 2.
@@ -1480,7 +1618,7 @@ impl MusicAi {
         if self.odf_count < ODF_RING_LEN {
             self.odf_count += 1;
         }
-        if self.hop_count.is_multiple_of(16) && self.odf_count >= 160 {
+        if !self.lightweight && self.hop_count.is_multiple_of(8) && self.odf_count >= 80 {
             self.update_tempo_btrack(sr);
         }
 
@@ -1528,11 +1666,15 @@ impl MusicAi {
         }
 
         // Harmonic Chroma (HCDF) + Salience Melodic Pitch Tracker.
-        self.update_harmony_and_melody(df, hop_dt, music_active, sf_snare, snare_hit);
+        if !self.lightweight {
+            self.update_harmony_and_melody(df, hop_dt, music_active, sf_snare, snare_hit);
+        }
 
         // Online Foote structural novelty.
-        self.novelty_accum += 1;
-        if self.novelty_accum >= 9 && music_active {
+        if !self.lightweight {
+            self.novelty_accum += 1;
+        }
+        if !self.lightweight && self.novelty_accum >= 5 && music_active {
             self.novelty_accum = 0;
             let lufs_n = ((total_db + 50.0) / 42.0).clamp(0.0, 1.0);
             let vec = [
@@ -1673,12 +1815,10 @@ impl MusicAi {
         let conf_k = 1.0 - (-hop_dt / 0.22).exp();
         self.music_confidence += (raw_music_conf - self.music_confidence) * conf_k;
 
-        // ~58-second rolling song memory.
+        // ~58-second rolling song memory (O(1) cached percentiles, recomputed only on insert).
         self.memory.maybe_push(raw_db, sub_db, low_db);
         let mem_ready = self.memory.ready();
-        let (total_p20, total_p50, total_p90) = self.memory.percentiles(|e| e.total_db);
-        let (_, sub_p50, _) = self.memory.percentiles(|e| e.sub_db);
-        let (_, low_p50, _) = self.memory.percentiles(|e| e.low_db);
+        let ((total_p20, total_p50, total_p90), sub_p50, low_p50) = self.memory.cached();
         let track_spread = total_p90 - total_p20;
 
         let total_vs_med = self.total_db_fast - total_p50;
@@ -2038,21 +2178,25 @@ impl MusicAi {
             self.bpm += (best_bpm.clamp(72.0, 185.0) - self.bpm) * pull;
         }
 
-        // BTrack-style cumulative score DP confidence over the recent window.
+        // BTrack-style cumulative score DP confidence over the recent window (precomputed Gaussian kernel).
         let win = n.min(256);
         let offset = n - win;
-        let period = ((60.0 * hop_rate) / self.bpm).round().clamp(16.0, 90.0) as usize;
+        let period = ((60.0 * hop_rate) / self.bpm).round().clamp(12.0, 60.0) as usize;
         let sigma = (period as f32 * 0.14).max(1.5);
         let alpha = 0.90f32;
         let d_lo = (period / 2).max(4);
+        let d_max = (period * 3 / 2).min(win);
+        let mut g_lut = [0.0f32; 128];
+        for (d, slot) in g_lut.iter_mut().enumerate().take(d_max + 1).skip(d_lo) {
+            let diff = (d as f32 - period as f32) / sigma;
+            *slot = (-0.5 * diff * diff).exp();
+        }
         for t in 0..win {
             let mut best_prev = 0.0f32;
-            let d_hi = (period * 3 / 2).min(t);
+            let d_hi = d_max.min(t);
             if d_hi >= d_lo {
                 for d in d_lo..=d_hi {
-                    let diff = (d as f32 - period as f32) / sigma;
-                    let g = (-0.5 * diff * diff).exp();
-                    let cand = self.cum_score[t - d] * g;
+                    let cand = self.cum_score[t - d] * g_lut[d];
                     if cand > best_prev {
                         best_prev = cand;
                     }
@@ -2804,5 +2948,26 @@ mod tests {
             (132.0..=148.0).contains(&final_bpm),
             "expected BPM locked near 140, got {final_bpm}"
         );
+    }
+
+    #[test]
+    fn fast_median_matches_sort_for_all_5_element_permutations() {
+        let mut arr = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        fn heap_perm(k: usize, a: &mut [f32; 5]) {
+            if k == 1 {
+                let mut copy = *a;
+                assert_eq!(median_in_place(&mut copy), 3.0);
+                return;
+            }
+            for i in 0..k {
+                heap_perm(k - 1, a);
+                if k % 2 == 0 {
+                    a.swap(i, k - 1);
+                } else {
+                    a.swap(0, k - 1);
+                }
+            }
+        }
+        heap_perm(5, &mut arr);
     }
 }

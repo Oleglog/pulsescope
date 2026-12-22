@@ -346,11 +346,11 @@ impl FpsCap {
         }
     }
 
-    pub fn min_frame_ms(self) -> Option<u128> {
+    pub fn frame_duration_us(self) -> Option<u64> {
         match self {
-            Self::Fps15 => Some(66),
-            Self::Fps30 => Some(33),
-            Self::Fps60 => Some(16),
+            Self::Fps15 => Some(66_667),
+            Self::Fps30 => Some(33_333),
+            Self::Fps60 => Some(16_667),
             Self::Unlimited => None,
         }
     }
