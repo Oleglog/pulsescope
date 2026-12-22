@@ -63,8 +63,6 @@ pub enum HoverButton {
     MediaNext,
     MediaRepeat,
     VolumeMute,
-    EdgeMode,
-    EdgeForm,
     EdgeGear,
 }
 
@@ -176,8 +174,8 @@ pub struct FrameView<'a> {
     pub hover_btn: HoverButton,
     pub show_media_controls: bool,
     pub is_playing: bool,
+    pub show_repeat: bool,
     pub repeat_mode: RepeatMode,
-    pub mode_auto: bool,
     pub mini_mode: bool,
     pub volume_level: f32,
     pub volume_muted: bool,
@@ -230,43 +228,57 @@ pub fn media_repeat_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i
     (left, vt, left + size, vb)
 }
 
-pub fn media_next_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32) {
+pub fn media_next_rect(
+    w: i32,
+    dpi: i32,
+    hover_anim: f32,
+    show_repeat: bool,
+) -> (i32, i32, i32, i32) {
     let scale_f = (dpi.max(72) as f32) / 96.0;
     let size = (26.0 * scale_f).round() as i32;
     let gap = (5.0 * scale_f).round() as i32;
-    let (rl, rt, _, rb) = media_repeat_rect(w, dpi, hover_anim);
+    let (rl, rt, _, rb) = if show_repeat {
+        media_repeat_rect(w, dpi, hover_anim)
+    } else {
+        media_volume_rect(w, dpi, hover_anim)
+    };
     let left = rl - gap - size;
     (left, rt, left + size, rb)
 }
 
-pub fn media_play_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32) {
+pub fn media_play_rect(
+    w: i32,
+    dpi: i32,
+    hover_anim: f32,
+    show_repeat: bool,
+) -> (i32, i32, i32, i32) {
     let scale_f = (dpi.max(72) as f32) / 96.0;
     let size = (26.0 * scale_f).round() as i32;
     let gap = (5.0 * scale_f).round() as i32;
-    let (nl, nt, _, nb) = media_next_rect(w, dpi, hover_anim);
+    let (nl, nt, _, nb) = media_next_rect(w, dpi, hover_anim, show_repeat);
     let left = nl - gap - size;
     (left, nt, left + size, nb)
 }
 
-pub fn media_prev_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32) {
+pub fn media_prev_rect(
+    w: i32,
+    dpi: i32,
+    hover_anim: f32,
+    show_repeat: bool,
+) -> (i32, i32, i32, i32) {
     let scale_f = (dpi.max(72) as f32) / 96.0;
     let size = (26.0 * scale_f).round() as i32;
     let gap = (5.0 * scale_f).round() as i32;
-    let (pl, pt, _, pb) = media_play_rect(w, dpi, hover_anim);
+    let (pl, pt, _, pb) = media_play_rect(w, dpi, hover_anim, show_repeat);
     let left = pl - gap - size;
     (left, pt, left + size, pb)
 }
 
 pub type BtnRect = (i32, i32, i32, i32);
 
-pub fn show_edge_aura_mode(w: i32, dpi: i32) -> bool {
-    let scale_f = (dpi.max(72) as f32) / 96.0;
-    w >= (620.0 * scale_f).round() as i32
-}
-
 pub fn show_edge_aura_time(w: i32, dpi: i32) -> bool {
     let scale_f = (dpi.max(72) as f32) / 96.0;
-    w >= (780.0 * scale_f).round() as i32
+    w >= (560.0 * scale_f).round() as i32
 }
 
 /// Top/bottom Y bounds for the main controls row inside expanded EdgeAura (above the seek bar).
@@ -288,58 +300,56 @@ pub fn edge_aura_gear_rect(w: i32, h: i32, dpi: i32) -> BtnRect {
     (right - size, top, right, bottom)
 }
 
-pub fn edge_aura_form_rect(w: i32, h: i32, dpi: i32) -> BtnRect {
-    let scale_f = (dpi.max(72) as f32) / 96.0;
-    let size = (28.0 * scale_f).round() as i32;
-    let gap = (6.0 * scale_f).round() as i32;
-    let (gl, top, _, bottom) = edge_aura_gear_rect(w, h, dpi);
-    let right = gl - gap;
-    (right - size, top, right, bottom)
-}
-
-pub fn edge_aura_mode_rect(w: i32, h: i32, dpi: i32) -> BtnRect {
-    let scale_f = (dpi.max(72) as f32) / 96.0;
-    let pill_w = (76.0 * scale_f).round() as i32;
-    let gap = (8.0 * scale_f).round() as i32;
-    let (fl, top, _, bottom) = edge_aura_form_rect(w, h, dpi);
-    let right = fl - gap;
-    (right - pill_w, top, right, bottom)
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct EdgeAuraMediaRects {
     pub prev: BtnRect,
     pub play: BtnRect,
     pub next: BtnRect,
-    pub repeat: BtnRect,
+    pub repeat: Option<BtnRect>,
     pub volume: BtnRect,
 }
 
-/// Returns centered `(prev, play_pause, next, repeat, volume)` hit rects inside expanded EdgeAura.
-pub fn edge_aura_media_rects(w: i32, h: i32, dpi: i32) -> EdgeAuraMediaRects {
+/// Returns centered `(prev, play_pause, next, [repeat], volume)` hit rects inside expanded EdgeAura.
+pub fn edge_aura_media_rects(
+    w: i32,
+    h: i32,
+    dpi: i32,
+    show_repeat: bool,
+) -> EdgeAuraMediaRects {
     let scale_f = (dpi.max(72) as f32) / 96.0;
     let size = (28.0 * scale_f).round() as i32;
     let gap = (8.0 * scale_f).round() as i32;
-    let total_w = size * 5 + gap * 4;
+    let count = if show_repeat { 5 } else { 4 };
+    let total_w = size * count + gap * (count - 1);
     let prev_l = (w - total_w) / 2;
     let play_l = prev_l + size + gap;
     let next_l = play_l + size + gap;
-    let rep_l = next_l + size + gap;
-    let vol_l = rep_l + size + gap;
     let (top, bottom) = edge_aura_top_row_y(h, dpi);
+    let (repeat, vol_l) = if show_repeat {
+        let rep_l = next_l + size + gap;
+        (Some((rep_l, top, rep_l + size, bottom)), rep_l + size + gap)
+    } else {
+        (None, next_l + size + gap)
+    };
     EdgeAuraMediaRects {
         prev: (prev_l, top, prev_l + size, bottom),
         play: (play_l, top, play_l + size, bottom),
         next: (next_l, top, next_l + size, bottom),
-        repeat: (rep_l, top, rep_l + size, bottom),
+        repeat,
         volume: (vol_l, top, vol_l + size, bottom),
     }
 }
 
 /// Returns the active speaker icon rect in EdgeAura (right of playback controls, or centered alone).
-pub fn edge_aura_volume_rect(w: i32, h: i32, dpi: i32, show_media_controls: bool) -> BtnRect {
+pub fn edge_aura_volume_rect(
+    w: i32,
+    h: i32,
+    dpi: i32,
+    show_media_controls: bool,
+    show_repeat: bool,
+) -> BtnRect {
     if show_media_controls && w >= 280 {
-        edge_aura_media_rects(w, h, dpi).volume
+        edge_aura_media_rects(w, h, dpi, show_repeat).volume
     } else {
         let scale_f = (dpi.max(72) as f32) / 96.0;
         let size = (28.0 * scale_f).round() as i32;
@@ -750,43 +760,6 @@ fn draw_gear_icon(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_form_icon(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    rc: BtnRect,
-    center: (f32, f32),
-    scale_f: f32,
-    col: (u8, u8, u8),
-    anim: f32,
-    is_premul: bool,
-) {
-    let (w, h) = dims;
-    let (cx, cy) = center;
-    let (outer_hw, outer_hh) = (6.0 * scale_f, 4.6 * scale_f);
-    for y in rc.1.max(0)..=rc.3.min(h as i32 - 1) {
-        let fy = y as f32 + 0.5;
-        for x in rc.0.max(0)..=rc.2.min(w as i32 - 1) {
-            let fx = x as f32 + 0.5;
-            let d = sd_round_rect(fx, fy, cx, cy, outer_hw, outer_hh, 1.8 * scale_f);
-            if d.abs() < 1.05 {
-                put_ui_px(
-                    buf,
-                    (w, h),
-                    (x, y),
-                    col,
-                    (1.0 - d.abs() / 1.05).clamp(0.0, 1.0) * anim * 0.92,
-                    is_premul,
-                );
-            }
-            let pd = sd_round_rect(fx, fy, cx - 2.0 * scale_f, cy - 1.0 * scale_f, 2.0 * scale_f, 1.5 * scale_f, 0.7 * scale_f);
-            if pd < 0.7 {
-                put_ui_px(buf, (w, h), (x, y), col, (0.7 - pd).clamp(0.0, 1.0) * anim * 0.95, is_premul);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw_repeat_icon(
     buf: &mut [u32],
     dims: (usize, usize),
@@ -844,67 +817,6 @@ fn draw_repeat_icon(
     }
 }
 
-/// Draws the Mode dropdown pill background and right-side chevron in EdgeAura.
-/// Returns `(text_left_x, text_max_w, pill_cy)`.
-pub fn draw_edge_aura_mode_pill_bg(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    rc: BtnRect,
-    flags: (bool, bool),
-    anim: f32,
-    pal: Palette,
-    scale_f: f32,
-) -> (i32, i32, i32) {
-    let (hovered, auto_on) = flags;
-    let (w, h) = dims;
-    let cx = (rc.0 + rc.2) as f32 * 0.5;
-    let cy = (rc.1 + rc.3) as f32 * 0.5;
-    let hw = (rc.2 - rc.0) as f32 * 0.5;
-    let hh = (rc.3 - rc.1) as f32 * 0.5;
-    let radius = 7.0 * scale_f;
-    let (bg, border, icon_col) = if hovered {
-        ((38, 38, 44), (92, 92, 102), (255, 255, 255))
-    } else if auto_on {
-        ((26, 26, 32), lerp_rgb((55, 55, 65), pal.accent, 0.45), (244, 244, 248))
-    } else {
-        ((20, 20, 24), (48, 48, 56), pal.text)
-    };
-    for y in (rc.1 - 2).max(0)..=(rc.3 + 2).min(h as i32 - 1) {
-        let fy = y as f32 + 0.5;
-        for x in (rc.0 - 2).max(0)..=(rc.2 + 2).min(w as i32 - 1) {
-            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, radius);
-            if d < 1.0 {
-                let cov = (0.7 - d).clamp(0.0, 1.0) * anim;
-                blend_premul_px(buf, w, h, x, y, bg, cov * 0.84);
-                if d.abs() < 1.0 {
-                    blend_premul_px(buf, w, h, x, y, border, (1.0 - d.abs()).clamp(0.0, 1.0) * anim * 0.9);
-                }
-            }
-        }
-    }
-    // Downward chevron on the right side
-    let ch_cx = rc.2 as f32 - 11.0 * scale_f;
-    let ch_cy = cy + 0.5 * scale_f;
-    let r = (5.0 * scale_f).ceil() as i32;
-    for y in (ch_cy as i32 - r).max(0)..=(ch_cy as i32 + r).min(h as i32 - 1) {
-        let dy = (y as f32 + 0.5 - ch_cy) / scale_f;
-        for x in (ch_cx as i32 - r).max(0)..=(ch_cx as i32 + r).min(w as i32 - 1) {
-            let dx = (x as f32 + 0.5 - ch_cx) / scale_f;
-            if (-1.8..=2.2).contains(&dy) {
-                let t = ((1.8 - dy) / 3.4).clamp(0.0, 1.0);
-                let lim = t * 3.1;
-                let d = (dx.abs() - lim).max(-1.6 - dy).max(dy - 1.8) * scale_f;
-                if d < 0.7 {
-                    blend_premul_px(buf, w, h, x, y, icon_col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.88);
-                }
-            }
-        }
-    }
-    let text_l = rc.0 + (8.0 * scale_f).round() as i32;
-    let text_w = (rc.2 - (18.0 * scale_f).round() as i32 - text_l).max(16);
-    (text_l, text_w, cy.round() as i32)
-}
-
 pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
     let anim = ((view.hover_anim - 0.18) / 0.82).clamp(0.0, 1.0);
     if anim <= 0.02 {
@@ -913,7 +825,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
     let pal = view.palette.colors_with_custom(view.custom_colors);
     if view.show_media_controls && w >= 280 {
-        let m = edge_aura_media_rects(w as i32, h as i32, view.dpi);
+        let m = edge_aura_media_rects(w as i32, h as i32, view.dpi, view.show_repeat);
 
         let (vcx, vcy, vcol) = draw_hover_button_bg(
             buf,
@@ -951,22 +863,30 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         );
         draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim);
 
-        let rep_on = view.repeat_mode != RepeatMode::Off;
-        let (rcx, rcy, rcol) = draw_hover_button_bg(
-            buf,
-            (w, h),
-            m.repeat,
-            view.hover_btn == HoverButton::MediaRepeat,
-            rep_on,
-            anim,
-            pal,
-            scale_f,
-        );
-        draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, false);
+        if let Some(rep_r) = m.repeat {
+            let rep_on = view.repeat_mode != RepeatMode::Off;
+            let (rcx, rcy, rcol) = draw_hover_button_bg(
+                buf,
+                (w, h),
+                rep_r,
+                view.hover_btn == HoverButton::MediaRepeat,
+                rep_on,
+                anim,
+                pal,
+                scale_f,
+            );
+            draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, false);
+        }
     }
 
     if w >= 260 {
-        let vr = edge_aura_volume_rect(w as i32, h as i32, view.dpi, view.show_media_controls);
+        let vr = edge_aura_volume_rect(
+            w as i32,
+            h as i32,
+            view.dpi,
+            view.show_media_controls,
+            view.show_repeat,
+        );
         let (icx, icy, icol) = draw_hover_button_bg(
             buf,
             (w, h),
@@ -988,34 +908,6 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             anim,
             false,
         );
-    }
-
-    if show_edge_aura_mode(w as i32, view.dpi) {
-        let mr = edge_aura_mode_rect(w as i32, h as i32, view.dpi);
-        let _ = draw_edge_aura_mode_pill_bg(
-            buf,
-            (w, h),
-            mr,
-            (view.hover_btn == HoverButton::EdgeMode, view.mode_auto),
-            anim,
-            pal,
-            scale_f,
-        );
-    }
-
-    if w >= (300.0 * scale_f).round() as usize {
-        let fr = edge_aura_form_rect(w as i32, h as i32, view.dpi);
-        let (fcx, fcy, fcol) = draw_hover_button_bg(
-            buf,
-            (w, h),
-            fr,
-            view.hover_btn == HoverButton::EdgeForm,
-            false,
-            anim,
-            pal,
-            scale_f,
-        );
-        draw_form_icon(buf, (w, h), fr, (fcx, fcy), scale_f, fcol, anim, false);
     }
 
     if w >= (260.0 * scale_f).round() as usize {
@@ -1794,23 +1686,25 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         }
     }
 
-    // 3. Compact SMTC media controls (Prev / Play-Pause / Next / Repeat)
+    // 3. Compact SMTC media controls (Prev / Play-Pause / Next / [Repeat for music players])
     if view.show_media_controls && w >= (250.0 * scale_f).round() as usize {
-        let rr = media_repeat_rect(w as i32, view.dpi, anim);
-        let rep_on = view.repeat_mode != RepeatMode::Off;
-        let (rcx, rcy, rcol) = draw_hover_button_bg(
-            buf,
-            (w, h),
-            rr,
-            view.hover_btn == HoverButton::MediaRepeat,
-            rep_on,
-            anim,
-            pal,
-            scale_f,
-        );
-        draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, false);
+        if view.show_repeat {
+            let rr = media_repeat_rect(w as i32, view.dpi, anim);
+            let rep_on = view.repeat_mode != RepeatMode::Off;
+            let (rcx, rcy, rcol) = draw_hover_button_bg(
+                buf,
+                (w, h),
+                rr,
+                view.hover_btn == HoverButton::MediaRepeat,
+                rep_on,
+                anim,
+                pal,
+                scale_f,
+            );
+            draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, false);
+        }
 
-        let nr = media_next_rect(w as i32, view.dpi, anim);
+        let nr = media_next_rect(w as i32, view.dpi, anim, view.show_repeat);
         let (ncx, ncy, ncol) = draw_hover_button_bg(
             buf,
             (w, h),
@@ -1823,7 +1717,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         );
         draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim);
 
-        let pr = media_play_rect(w as i32, view.dpi, anim);
+        let pr = media_play_rect(w as i32, view.dpi, anim, view.show_repeat);
         let (pcx, pcy, pcol) = draw_hover_button_bg(
             buf,
             (w, h),
@@ -1836,7 +1730,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         );
         draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim);
 
-        let vr = media_prev_rect(w as i32, view.dpi, anim);
+        let vr = media_prev_rect(w as i32, view.dpi, anim, view.show_repeat);
         let (vcx, vcy, vcol) = draw_hover_button_bg(
             buf,
             (w, h),
@@ -2365,8 +2259,8 @@ mod tests {
                     hover_btn: HoverButton::Gear,
                     show_media_controls: true,
                     is_playing: true,
+                    show_repeat: true,
                     repeat_mode: RepeatMode::Off,
-                    mode_auto: false,
                     mini_mode: false,
                     volume_level: 0.65,
                     volume_muted: false,
@@ -2427,8 +2321,8 @@ mod tests {
                 hover_btn: HoverButton::Mini,
                 show_media_controls: true,
                 is_playing: false,
+                show_repeat: true,
                 repeat_mode: RepeatMode::One,
-                mode_auto: true,
                 mini_mode: false,
                 volume_level: 0.5,
                 volume_muted: true,
@@ -2494,8 +2388,8 @@ mod tests {
             hover_btn: HoverButton::None,
             show_media_controls: false,
             is_playing: false,
+            show_repeat: false,
             repeat_mode: RepeatMode::Off,
-            mode_auto: false,
             mini_mode: false,
             volume_level: 0.8,
             volume_muted: false,
@@ -2523,43 +2417,53 @@ mod tests {
         for dpi in [96, 120, 144] {
             for base_w in [660, 492, 340, 250] {
                 let w = (base_w * dpi + 48) / 96;
-                let rects = [
-                    media_prev_rect(w, dpi, 1.0),
-                    media_play_rect(w, dpi, 1.0),
-                    media_next_rect(w, dpi, 1.0),
+                let rects_music = [
+                    media_prev_rect(w, dpi, 1.0, true),
+                    media_play_rect(w, dpi, 1.0, true),
+                    media_next_rect(w, dpi, 1.0, true),
                     media_repeat_rect(w, dpi, 1.0),
                     media_volume_rect(w, dpi, 1.0),
                     mini_button_rect(w, dpi, 1.0),
                     gear_button_rect(w, dpi, 1.0),
                 ];
-                for &(l, t, r, b) in &rects {
+                for &(l, t, r, b) in &rects_music {
                     assert!(l >= 0 && t >= 0 && r <= w && l < r && t < b, "bounds failed on {base_w}@{dpi}: ({l}, {t}, {r}, {b})");
                 }
-                for pair in rects.windows(2) {
+                for pair in rects_music.windows(2) {
                     assert!(pair[0].2 <= pair[1].0, "overlap between {pair:?} on {base_w}@{dpi}");
                 }
+                let rects_nomusic = [
+                    media_prev_rect(w, dpi, 1.0, false),
+                    media_play_rect(w, dpi, 1.0, false),
+                    media_next_rect(w, dpi, 1.0, false),
+                    media_volume_rect(w, dpi, 1.0),
+                ];
+                for pair in rects_nomusic.windows(2) {
+                    assert!(pair[0].2 <= pair[1].0, "nomusic overlap between {pair:?} on {base_w}@{dpi}");
+                }
             }
-            for base_ew in [620, 780, 1280, 1920] {
+            for base_ew in [560, 780, 1280, 1920] {
                 let ew = (base_ew * dpi + 48) / 96;
                 let eh = (68 * dpi + 48) / 96;
-                let m = edge_aura_media_rects(ew, eh, dpi);
-                let erects = [m.prev, m.play, m.next, m.repeat, m.volume];
-                for &(l, t, r, b) in &erects {
-                    assert!(l >= 0 && t >= 0 && r <= ew && b <= eh && l < r && t < b);
-                }
-                for pair in erects.windows(2) {
-                    assert!(pair[0].2 <= pair[1].0, "EdgeAura overlap between {pair:?}");
-                }
-                let center_x = (m.prev.0 + m.volume.2) / 2;
-                assert!((center_x - ew / 2).abs() <= 2, "EdgeAura buttons must be centered");
-                let ef = edge_aura_form_rect(ew, eh, dpi);
-                let eg = edge_aura_gear_rect(ew, eh, dpi);
-                assert!(ef.2 <= eg.0 && eg.2 <= ew, "EdgeAura form/gear overlap on {base_ew}@{dpi}");
-                if show_edge_aura_mode(ew, dpi) {
-                    let em = edge_aura_mode_rect(ew, eh, dpi);
-                    assert!(em.0 >= m.volume.2 && em.2 <= ef.0, "EdgeAura mode overlap on {base_ew}@{dpi}");
+                for show_rep in [true, false] {
+                    let m = edge_aura_media_rects(ew, eh, dpi, show_rep);
+                    let mut erects = vec![m.prev, m.play, m.next];
+                    if let Some(rr) = m.repeat {
+                        erects.push(rr);
+                    }
+                    erects.push(m.volume);
+                    for &(l, t, r, b) in &erects {
+                        assert!(l >= 0 && t >= 0 && r <= ew && b <= eh && l < r && t < b);
+                    }
+                    for pair in erects.windows(2) {
+                        assert!(pair[0].2 <= pair[1].0, "EdgeAura overlap between {pair:?}");
+                    }
+                    let center_x = (m.prev.0 + m.volume.2) / 2;
+                    assert!((center_x - ew / 2).abs() <= 2, "EdgeAura buttons must be centered");
+                    let eg = edge_aura_gear_rect(ew, eh, dpi);
+                    assert!(m.volume.2 <= eg.0 && eg.2 <= ew, "EdgeAura gear overlap on {base_ew}@{dpi}");
                     if show_edge_aura_time(ew, dpi) {
-                        let time_left = em.0 - (110.0 * dpi as f32 / 96.0).round() as i32;
+                        let time_left = eg.0 - (116.0 * dpi as f32 / 96.0).round() as i32;
                         assert!(time_left >= m.volume.2, "EdgeAura time overlap on {base_ew}@{dpi}: vol={:?} time_left={time_left}", m.volume);
                     }
                 }

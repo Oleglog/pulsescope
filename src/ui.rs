@@ -5,17 +5,16 @@ use crate::gemini_stt::{is_lyric_duplicate, GeminiStt};
 use crate::icon::create_tray_icon;
 use crate::joker::JokerState;
 use crate::lyrics::{LyricStructure, LyricsMonitor, LyricsWindow};
-use crate::media::{MediaCommand, MediaInfo, MediaMonitor, RepeatMode};
+use crate::media::{is_music_player, MediaCommand, MediaInfo, MediaMonitor, RepeatMode};
 use crate::music_ai::{MusicAi, MusicMood};
 use crate::render::{
     apply_rounded_alpha_premul_with_text_rows, blend_px, composite_karaoke_mask,
     composite_text_mask, draw_bottom_scrim, draw_edge_aura_controls, draw_vertical_volume_popup,
-    draw_volume_hud_pill, edge_aura_form_rect, edge_aura_gear_rect, edge_aura_media_rects,
-    edge_aura_mode_rect, edge_aura_top_row_y, edge_aura_volume_rect, gear_button_rect,
-    media_next_rect, media_play_rect, media_prev_rect, media_repeat_rect, media_volume_rect,
-    mini_button_rect, render_frame_pixels_with_crossfade, sd_round_rect, show_edge_aura_mode,
-    show_edge_aura_time, vol_frac_from_y, vol_popup_size, vol_popup_track_y, BtnRect, FrameView,
-    FxState, HoverButton, VizAiFx,
+    draw_volume_hud_pill, edge_aura_gear_rect, edge_aura_media_rects, edge_aura_top_row_y,
+    edge_aura_volume_rect, gear_button_rect, media_next_rect, media_play_rect, media_prev_rect,
+    media_repeat_rect, media_volume_rect, mini_button_rect, render_frame_pixels_with_crossfade,
+    sd_round_rect, show_edge_aura_time, vol_frac_from_y, vol_popup_size, vol_popup_track_y,
+    BtnRect, FrameView, FxState, HoverButton, VizAiFx,
 };
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
@@ -87,13 +86,6 @@ const ID_TRAY_MINI: usize = 1002;
 const ID_TRAY_SETTINGS: usize = 1003;
 const ID_TRAY_FORM: usize = 1006;
 const ID_TRAY_EXIT: usize = 1099;
-
-const ID_MODE_BARS: usize = 2001;
-const ID_MODE_MIRROR: usize = 2002;
-const ID_MODE_RADIAL: usize = 2003;
-const ID_MODE_PARTICLES: usize = 2004;
-const ID_MODE_FERRO: usize = 2005;
-const ID_MODE_AUTO: usize = 2006;
 const VOL_POPUP_CLASS: &str = "PulseScopeVolumePopup";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,6 +190,9 @@ struct AppState {
     volume_level: f32,
     volume_muted: bool,
     volume_hud_timer: f32,
+    vol_target_pid: Option<u32>,
+    vol_target_app: String,
+    repeat_seek_cd: f32,
     vol_popup_anim: f32,
     vol_popup_grace: f32,
     vol_popup_visible: bool,
@@ -317,6 +312,9 @@ impl AppState {
             volume_level,
             volume_muted,
             volume_hud_timer: 0.0,
+            vol_target_pid: None,
+            vol_target_app: String::new(),
+            repeat_seek_cd: 0.0,
             vol_popup_anim: 0.0,
             vol_popup_grace: 0.0,
             vol_popup_visible: false,
@@ -977,18 +975,17 @@ fn rect_hit(rc: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
     x >= rc.0 && x <= rc.2 && y >= rc.1 && y <= rc.3
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_vol_popup_pos_and_bridge(
     hwnd: HWND,
-    is_edge: bool,
+    flags: (bool, bool, bool),
     win_pos: (i32, i32, i32, i32),
-    show_mc: bool,
     hover_anim: f32,
     dpi: i32,
 ) -> (BtnRect, BtnRect) {
+    let (is_edge, show_mc, show_repeat) = flags;
     let (wx, wy, ww, wh) = win_pos;
     let btn = if is_edge {
-        edge_aura_volume_rect(ww, wh, dpi, show_mc)
+        edge_aura_volume_rect(ww, wh, dpi, show_mc, show_repeat)
     } else {
         media_volume_rect(ww, dpi, hover_anim.clamp(0.0, 1.0))
     };
@@ -1236,6 +1233,7 @@ unsafe fn draw_volume_hud_overlay(
     center: (f32, f32),
     level: f32,
     muted: bool,
+    source_label: Option<&str>,
     alpha: f32,
     pal: Palette,
     scale_f: f32,
@@ -1246,10 +1244,11 @@ unsafe fn draw_volume_hud_overlay(
     }
     let (uw, uh) = dims;
     let pct = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
-    let label = if muted {
-        "Без звука".to_string()
-    } else {
-        format!("{pct}%")
+    let label = match (source_label.filter(|s| !s.is_empty()), muted) {
+        (Some(src), true) => format!("{src} · Без звука"),
+        (Some(src), false) => format!("{src} · {pct}%"),
+        (None, true) => "Без звука".to_string(),
+        (None, false) => format!("{pct}%"),
     };
     let (ml, mw_t) = rasterize_centered_mask(
         scratch,
@@ -1302,6 +1301,7 @@ fn cursor_hover_state(
     win_w: i32,
     win_h: i32,
     show_media_controls: bool,
+    show_repeat: bool,
     is_edge: bool,
 ) -> (bool, HoverButton) {
     let mut pt = POINT { x: 0, y: 0 };
@@ -1316,14 +1316,14 @@ fn cursor_hover_state(
     }
     let dpi = DPI_CELL.with(Cell::get);
     if is_edge {
-        if hover_anim > 0.25 {
+        if hover_anim > 0.18 {
             let scale_f = dpi.max(72) as f32 / 96.0;
             if show_media_controls && win_w >= 280 {
-                let m = edge_aura_media_rects(win_w, win_h, dpi);
+                let m = edge_aura_media_rects(win_w, win_h, dpi, show_repeat);
                 if rect_hit(m.volume, pt.x, pt.y) {
                     return (true, HoverButton::VolumeMute);
                 }
-                if rect_hit(m.repeat, pt.x, pt.y) {
+                if m.repeat.is_some_and(|rr| rect_hit(rr, pt.x, pt.y)) {
                     return (true, HoverButton::MediaRepeat);
                 }
                 if rect_hit(m.next, pt.x, pt.y) {
@@ -1336,19 +1336,13 @@ fn cursor_hover_state(
                     return (true, HoverButton::MediaPrev);
                 }
             } else if win_w >= 260
-                && rect_hit(edge_aura_volume_rect(win_w, win_h, dpi, show_media_controls), pt.x, pt.y)
+                && rect_hit(
+                    edge_aura_volume_rect(win_w, win_h, dpi, show_media_controls, show_repeat),
+                    pt.x,
+                    pt.y,
+                )
             {
                 return (true, HoverButton::VolumeMute);
-            }
-            if show_edge_aura_mode(win_w, dpi)
-                && rect_hit(edge_aura_mode_rect(win_w, win_h, dpi), pt.x, pt.y)
-            {
-                return (true, HoverButton::EdgeMode);
-            }
-            if win_w >= (300.0 * scale_f).round() as i32
-                && rect_hit(edge_aura_form_rect(win_w, win_h, dpi), pt.x, pt.y)
-            {
-                return (true, HoverButton::EdgeForm);
             }
             if win_w >= (260.0 * scale_f).round() as i32
                 && rect_hit(edge_aura_gear_rect(win_w, win_h, dpi), pt.x, pt.y)
@@ -1369,16 +1363,16 @@ fn cursor_hover_state(
             return (true, HoverButton::VolumeMute);
         }
         if show_media_controls {
-            if rect_hit(media_repeat_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+            if show_repeat && rect_hit(media_repeat_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
                 return (true, HoverButton::MediaRepeat);
             }
-            if rect_hit(media_next_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+            if rect_hit(media_next_rect(win_w, dpi, hover_anim, show_repeat), pt.x, pt.y) {
                 return (true, HoverButton::MediaNext);
             }
-            if rect_hit(media_play_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+            if rect_hit(media_play_rect(win_w, dpi, hover_anim, show_repeat), pt.x, pt.y) {
                 return (true, HoverButton::MediaPlay);
             }
-            if rect_hit(media_prev_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+            if rect_hit(media_prev_rect(win_w, dpi, hover_anim, show_repeat), pt.x, pt.y) {
                 return (true, HoverButton::MediaPrev);
             }
         }
@@ -1527,8 +1521,8 @@ unsafe fn present_widget(hwnd: HWND) {
             hover_btn: state.hover_btn,
             show_media_controls: state.settings.show_media_controls,
             is_playing: state.media_info.is_playing,
+            show_repeat: is_music_player(&state.media_info.app_name),
             repeat_mode: state.media_info.repeat_mode,
-            mode_auto: state.settings.adaptive_mood,
             mini_mode: state.settings.mini_mode,
             volume_level: state.volume_level,
             volume_muted: state.volume_muted,
@@ -1560,10 +1554,17 @@ unsafe fn present_widget(hwnd: HWND) {
         let uw = w as usize;
         let uh = h as usize;
 
+        let src_hud_opt = if state.volume.is_per_app() && !state.media_info.app_name.is_empty() {
+            Some(state.media_info.app_name.as_str())
+        } else {
+            None
+        };
+        let show_rep_now = is_music_player(&state.media_info.app_name);
+
         if is_edge {
-            if state.edge_aura_h >= scale(36, dpi) as f32 && state.hover_anim > 0.25 {
-                let alpha = ((state.hover_anim - 0.25) / 0.75).clamp(0.0, 1.0) * 0.96;
-                let has_controls = state.settings.show_media_controls && w >= 260;
+            if state.edge_aura_h >= scale(36, dpi) as f32 && state.hover_anim > 0.18 {
+                let alpha = ((state.hover_anim - 0.18) / 0.82).clamp(0.0, 1.0) * 0.96;
+                let has_controls = state.settings.show_media_controls && w >= 280;
                 let (row_t, row_b) = edge_aura_top_row_y(h, dpi);
                 let row_cy = (row_t + row_b) / 2;
                 let dur = state.media_info.duration_ms;
@@ -1576,7 +1577,7 @@ unsafe fn present_widget(hwnd: HWND) {
                             let mh = scratch.h as usize;
                             let text_y = row_cy - scratch.h / 2;
                             if has_controls {
-                                let m = edge_aura_media_rects(w, h, dpi);
+                                let m = edge_aura_media_rects(w, h, dpi, show_rep_now);
                                 let pad_x = scale(24, dpi);
                                 let left_max_w = (m.prev.0 - pad_x - scale(18, dpi)).max(40);
                                 let (tl, tw) = rasterize_aligned_mask(
@@ -1606,13 +1607,13 @@ unsafe fn present_widget(hwnd: HWND) {
                                 );
 
                                 if dur > 0 && show_edge_aura_time(w, dpi) {
-                                    let mr = edge_aura_mode_rect(w, h, dpi);
+                                    let gr = edge_aura_gear_rect(w, h, dpi);
                                     let time_label = format!(
                                         "{} / {}",
                                         format_mm_ss(state.media_info.estimated_position_ms()),
                                         format_mm_ss(dur)
                                     );
-                                    let rx1 = mr.0 - scale(10, dpi);
+                                    let rx1 = gr.0 - scale(12, dpi);
                                     let right_max_w = scale(104, dpi);
                                     let rx0 = (rx1 - right_max_w).max(0);
                                     let (rl, rw) = rasterize_aligned_mask(
@@ -1653,7 +1654,7 @@ unsafe fn present_widget(hwnd: HWND) {
                                 };
                                 let pad_x = scale(24, dpi);
                                 let left_lim = if w >= 260 {
-                                    edge_aura_volume_rect(w, h, dpi, false).0 - scale(16, dpi)
+                                    edge_aura_volume_rect(w, h, dpi, false, false).0 - scale(16, dpi)
                                 } else {
                                     w - pad_x
                                 };
@@ -1688,50 +1689,6 @@ unsafe fn present_widget(hwnd: HWND) {
                     }
                 }
                 draw_edge_aura_controls(pixels, uw, uh, &view);
-
-                // Mode dropdown pill label (premultiplied alpha safe)
-                if show_edge_aura_mode(w, dpi) {
-                    if let Some(scratch) = state.text_scratch.as_ref() {
-                        let mr = edge_aura_mode_rect(w, h, dpi);
-                        let mode_label = if state.settings.adaptive_mood {
-                            "Авто"
-                        } else {
-                            eff_mode.label()
-                        };
-                        let text_l = mr.0 + scale(8, dpi);
-                        let text_w = (mr.2 - scale(18, dpi) - text_l).max(16);
-                        let (ml, mw_t) = rasterize_aligned_mask(
-                            scratch,
-                            state.font_mono,
-                            mode_label,
-                            text_l,
-                            text_w,
-                            DT_LEFT,
-                        );
-                        let mw = scratch.w as usize;
-                        let mh = scratch.h as usize;
-                        let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                        let dst_y0 = row_cy - scratch.h / 2;
-                        let m_col = if state.hover_btn == HoverButton::EdgeMode {
-                            (255, 255, 255)
-                        } else {
-                            (236, 238, 244)
-                        };
-                        for my in 0..mh {
-                            let dy = dst_y0 + my as i32;
-                            if dy < 0 || dy >= h {
-                                continue;
-                            }
-                            let mrow = my * mw;
-                            for mx in (ml - 1).max(0) as usize..(ml + mw_t + 2).max(0).min(mw as i32) as usize {
-                                let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
-                                if cov > 0.01 {
-                                    blend_premul_px(pixels, uw, uh, mx as i32, dy, m_col, cov * alpha);
-                                }
-                            }
-                        }
-                    }
-                }
 
                 // Bottom interactive seek/progress bar + hover timestamp tooltip
                 if dur > 0 && state.edge_aura_h >= scale(48, dpi) as f32 {
@@ -1815,24 +1772,32 @@ unsafe fn present_widget(hwnd: HWND) {
             if state.volume_hud_timer > 0.02 && state.vol_popup_anim <= 0.15 {
                 if let Some(scratch) = state.text_scratch.as_ref() {
                     let hud_a = (state.volume_hud_timer / 0.45).clamp(0.0, 1.0);
-                    let hud_center = if state.edge_aura_h >= scale(36, dpi) as f32
-                        && state.hover_anim > 0.25
-                        && show_edge_aura_mode(w, dpi)
+                    let (hud_center, hud_src) = if state.edge_aura_h >= scale(36, dpi) as f32
+                        && state.hover_anim > 0.18
+                        && show_edge_aura_time(w, dpi)
                     {
-                        let m = edge_aura_media_rects(w, h, dpi);
-                        let mr = edge_aura_mode_rect(w, h, dpi);
-                        let right_x = if show_edge_aura_time(w, dpi) && state.media_info.duration_ms > 0 {
-                            mr.0 - scale(114, dpi)
+                        let m = edge_aura_media_rects(w, h, dpi, show_rep_now);
+                        let gr = edge_aura_gear_rect(w, h, dpi);
+                        let right_x = if state.media_info.duration_ms > 0 {
+                            gr.0 - scale(116, dpi)
                         } else {
-                            mr.0
+                            gr.0
                         };
                         let (row_t, row_b) = edge_aura_top_row_y(h, dpi);
+                        let src = if right_x - m.volume.2 >= scale(180, dpi) {
+                            src_hud_opt
+                        } else {
+                            None
+                        };
                         (
-                            (m.volume.2 + right_x) as f32 * 0.5,
-                            (row_t + row_b) as f32 * 0.5,
+                            (
+                                (m.volume.2 + right_x) as f32 * 0.5,
+                                (row_t + row_b) as f32 * 0.5,
+                            ),
+                            src,
                         )
                     } else {
-                        (w as f32 * 0.5, h as f32 * 0.5)
+                        ((w as f32 * 0.5, h as f32 * 0.5), src_hud_opt)
                     };
                     draw_volume_hud_overlay(
                         pixels,
@@ -1842,6 +1807,7 @@ unsafe fn present_widget(hwnd: HWND) {
                         hud_center,
                         state.volume_level,
                         state.volume_muted,
+                        hud_src,
                         hud_a,
                         pal,
                         scale_f,
@@ -2351,7 +2317,7 @@ unsafe fn present_widget(hwnd: HWND) {
             let left_anchor = if is_collapsed_island {
                 w - scale(92, dpi)
             } else if state.settings.show_media_controls && w >= scale(250, dpi) {
-                media_prev_rect(w, dpi, state.hover_anim).0
+                media_prev_rect(w, dpi, state.hover_anim, show_rep_now).0
             } else if w >= scale(250, dpi) {
                 media_volume_rect(w, dpi, state.hover_anim).0
             } else {
@@ -2412,6 +2378,7 @@ unsafe fn present_widget(hwnd: HWND) {
                     (w as f32 * 0.5, hud_cy),
                     state.volume_level,
                     state.volume_muted,
+                    src_hud_opt,
                     hud_a,
                     pal,
                     scale_f,
@@ -2463,7 +2430,7 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, is_edge, fs_on, need_fs_check, visible) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, fs_on, need_fs_check, visible) = with_state(|s| {
         let now = Instant::now();
         let due = s.settings.fullscreen_autohide
             && s.visible
@@ -2476,13 +2443,14 @@ fn tick_frame(hwnd: HWND) -> f32 {
             s.win_w,
             s.win_h,
             s.settings.show_media_controls,
+            is_music_player(&s.media_info.app_name),
             s.settings.window_form == WindowForm::EdgeAura,
             s.settings.fullscreen_autohide,
             due,
             s.visible,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, false, false));
 
     if need_fs_check && fs_on && visible {
         let is_fs = unsafe {
@@ -2507,7 +2475,8 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
     }
 
-    let (hovered, hover_btn) = cursor_hover_state(hwnd, prev_anim, win_w, win_h, show_mc, is_edge);
+    let (hovered, hover_btn) =
+        cursor_hover_state(hwnd, prev_anim, win_w, win_h, show_mc, show_rep, is_edge);
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
 
@@ -2537,9 +2506,8 @@ fn tick_frame(hwnd: HWND) -> f32 {
             || (!is_edge_now && !is_coll_now && state.win_w >= scale(250, dpi));
         let (popup_rc, bridge_rc) = compute_vol_popup_pos_and_bridge(
             hwnd,
-            is_edge_now,
+            (is_edge_now, state.settings.show_media_controls, show_rep),
             (state.win_x, state.win_y, state.win_w, state.win_h),
-            state.settings.show_media_controls,
             state.hover_anim,
             dpi,
         );
@@ -2552,7 +2520,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             popup_rc.0 + popup_rc.2,
             popup_rc.1 + popup_rc.3,
         );
-        let on_vol_btn = can_vol_popup && state.hover_anim > 0.25 && hover_btn == HoverButton::VolumeMute;
+        let on_vol_btn = can_vol_popup && state.hover_anim > 0.18 && hover_btn == HoverButton::VolumeMute;
         let on_vol_popup = can_vol_popup
             && state.vol_popup_visible
             && has_spt
@@ -2592,7 +2560,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 if is_edge_now {
                     if state.media_info.duration_ms > 0
                         && state.edge_aura_h >= scale(48, dpi) as f32
-                        && state.hover_anim > 0.25
+                        && state.hover_anim > 0.18
                     {
                         let (tl_l, tl_t, tl_r, tl_b) =
                             edge_aura_progress_rect(state.win_w, state.win_h, dpi);
@@ -2645,6 +2613,39 @@ fn tick_frame(hwnd: HWND) -> f32 {
         };
         let snap = state.media_monitor.snapshot(pref);
         state.media_info = snap.current;
+
+        // Track active audio source so volume slider controls that app's session (not global Windows)
+        if state.media_info.process_id != state.vol_target_pid
+            || !state.media_info.app_name.eq_ignore_ascii_case(&state.vol_target_app)
+        {
+            state.vol_target_pid = state.media_info.process_id;
+            state.vol_target_app = state.media_info.app_name.clone();
+            state
+                .volume
+                .set_target(state.vol_target_pid, &state.vol_target_app);
+        }
+
+        // Local Repeat-One fallback for music players whose SMTC ignores TryChangeAutoRepeatModeAsync
+        state.repeat_seek_cd = (state.repeat_seek_cd - dt).max(0.0);
+        if state.media_info.repeat_is_local
+            && state.media_info.repeat_mode == RepeatMode::One
+            && state.media_info.is_playing
+            && state.media_info.duration_ms > 4_000
+            && state.repeat_seek_cd <= 0.0
+        {
+            let pos_ms = state.media_info.estimated_position_ms();
+            if pos_ms.saturating_add(1_300) >= state.media_info.duration_ms {
+                let target = if state.media_info.app_name.is_empty() {
+                    None
+                } else {
+                    Some(state.media_info.app_name.clone())
+                };
+                state
+                    .media_monitor
+                    .send_command(MediaCommand::Seek(0), target);
+                state.repeat_seek_cd = 3.5;
+            }
+        }
 
         // Smoothly blend album-cover palette colors in floating-point space
         let target_cov = state.media_info.cover_colors.unwrap_or_default();
@@ -3038,47 +3039,6 @@ fn apply_click_through(hwnd: HWND, enable: bool) {
     }
 }
 
-fn show_mode_menu(hwnd: HWND) {
-    let (cur_mode, auto_on) = with_state(|s| (s.settings.mode, s.settings.adaptive_mood))
-        .unwrap_or((VizMode::Bars, false));
-    unsafe {
-        let menu: HMENU = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let items = [
-            (ID_MODE_BARS, VizMode::Bars),
-            (ID_MODE_MIRROR, VizMode::Mirror),
-            (ID_MODE_RADIAL, VizMode::Radial),
-            (ID_MODE_PARTICLES, VizMode::Particles),
-            (ID_MODE_FERRO, VizMode::Ferrofluid),
-        ];
-        for (id, m) in items {
-            let label = to_wide(m.label());
-            let flag = if !auto_on && cur_mode == m {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-            AppendMenuW(menu, MF_STRING | flag, id, label.as_ptr());
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        let auto_lbl = to_wide("Авто (15 сек)");
-        AppendMenuW(
-            menu,
-            MF_STRING | if auto_on { MF_CHECKED } else { MF_UNCHECKED },
-            ID_MODE_AUTO,
-            auto_lbl.as_ptr(),
-        );
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-        TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, ptr::null());
-        PostMessageW(hwnd, 0, 0, 0);
-        DestroyMenu(menu);
-    }
-}
-
 fn show_tray_menu(hwnd: HWND) {
     let (visible, mini, form) = with_state(|s| (s.visible, s.settings.mini_mode, s.settings.window_form))
         .unwrap_or((true, false, WindowForm::Card));
@@ -3118,41 +3078,38 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_SETCURSOR => {
-            let (mini, anim, w, h, show_mc, j_on, d_on, form, has_dur) = with_state(|s| {
+            let (mini, anim, w, h, show_mc, show_rep, j_on, d_on, form, has_dur) = with_state(|s| {
                 (
                     s.settings.mini_mode,
                     s.hover_anim,
                     s.win_w,
                     s.win_h,
                     s.settings.show_media_controls,
+                    is_music_player(&s.media_info.app_name),
                     s.settings.joker_mode,
                     s.settings.dancer_mode,
                     s.settings.window_form,
                     s.media_info.duration_ms > 0,
                 )
             })
-            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, WindowForm::Card, false));
+            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, WindowForm::Card, false));
             let mut pt = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
                 let dpi = DPI_CELL.with(Cell::get);
                 let scale_f = dpi.max(72) as f32 / 96.0;
                 let on_edge_btn = form == WindowForm::EdgeAura
-                    && anim > 0.25
+                    && anim > 0.18
                     && ((show_mc && w >= 280 && {
-                        let m = edge_aura_media_rects(w, h, dpi);
+                        let m = edge_aura_media_rects(w, h, dpi, show_rep);
                         rect_hit(m.prev, pt.x, pt.y)
                             || rect_hit(m.play, pt.x, pt.y)
                             || rect_hit(m.next, pt.x, pt.y)
-                            || rect_hit(m.repeat, pt.x, pt.y)
+                            || m.repeat.is_some_and(|rr| rect_hit(rr, pt.x, pt.y))
                             || rect_hit(m.volume, pt.x, pt.y)
                     }) || (!show_mc && w >= 260 && {
-                        rect_hit(edge_aura_volume_rect(w, h, dpi, false), pt.x, pt.y)
-                    }) || (show_edge_aura_mode(w, dpi)
-                        && rect_hit(edge_aura_mode_rect(w, h, dpi), pt.x, pt.y))
-                        || (w >= scale(300, dpi)
-                            && rect_hit(edge_aura_form_rect(w, h, dpi), pt.x, pt.y))
-                        || (w >= scale(260, dpi)
-                            && rect_hit(edge_aura_gear_rect(w, h, dpi), pt.x, pt.y)));
+                        rect_hit(edge_aura_volume_rect(w, h, dpi, false, false), pt.x, pt.y)
+                    }) || (w >= scale(260, dpi)
+                        && rect_hit(edge_aura_gear_rect(w, h, dpi), pt.x, pt.y)));
                 let has_mc = show_mc && w >= scale(250, dpi);
                 let on_btn = on_edge_btn
                     || (form != WindowForm::EdgeAura
@@ -3162,13 +3119,13 @@ unsafe extern "system" fn wnd_proc(
                             || (w >= scale(250, dpi)
                                 && rect_hit(media_volume_rect(w, dpi, anim), pt.x, pt.y))
                             || (has_mc
-                                && (rect_hit(media_repeat_rect(w, dpi, anim), pt.x, pt.y)
-                                    || rect_hit(media_next_rect(w, dpi, anim), pt.x, pt.y)
-                                    || rect_hit(media_play_rect(w, dpi, anim), pt.x, pt.y)
-                                    || rect_hit(media_prev_rect(w, dpi, anim), pt.x, pt.y)))));
+                                && ((show_rep && rect_hit(media_repeat_rect(w, dpi, anim), pt.x, pt.y))
+                                    || rect_hit(media_next_rect(w, dpi, anim, show_rep), pt.x, pt.y)
+                                    || rect_hit(media_play_rect(w, dpi, anim, show_rep), pt.x, pt.y)
+                                    || rect_hit(media_prev_rect(w, dpi, anim, show_rep), pt.x, pt.y)))));
                 let on_timeline = has_dur
                     && ((form == WindowForm::EdgeAura
-                        && anim > 0.25
+                        && anim > 0.18
                         && h >= scale(48, dpi)
                         && rect_hit(edge_aura_progress_rect(w, h, dpi), pt.x, pt.y))
                         || (form != WindowForm::EdgeAura
@@ -3205,7 +3162,7 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
-            let (mini, anim, w, h, wx, wy, show_mc, is_edge) = with_state(|s| {
+            let (mini, anim, w, h, wx, wy, show_mc, show_rep, is_edge) = with_state(|s| {
                 (
                     s.settings.mini_mode,
                     s.hover_anim,
@@ -3214,10 +3171,11 @@ unsafe extern "system" fn wnd_proc(
                     s.win_x,
                     s.win_y,
                     s.settings.show_media_controls,
+                    is_music_player(&s.media_info.app_name),
                     s.settings.window_form == WindowForm::EdgeAura,
                 )
             })
-            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true, false));
+            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true, false, false));
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let mut cpt = pt;
@@ -3225,23 +3183,25 @@ unsafe extern "system" fn wnd_proc(
             let dpi = DPI_CELL.with(Cell::get);
             let scale_f = dpi.max(72) as f32 / 96.0;
 
-            if is_edge && anim > 0.25 {
+            if is_edge && anim > 0.18 {
                 if show_mc && w >= 280 {
-                    let m = edge_aura_media_rects(w, h, dpi);
-                    let cur_rep = with_state(|s| s.media_info.repeat_mode).unwrap_or(RepeatMode::Off);
+                    let m = edge_aura_media_rects(w, h, dpi, show_rep);
                     let cmd = if rect_hit(m.prev, cpt.x, cpt.y) {
                         Some(MediaCommand::Prev)
                     } else if rect_hit(m.play, cpt.x, cpt.y) {
                         Some(MediaCommand::PlayPause)
                     } else if rect_hit(m.next, cpt.x, cpt.y) {
                         Some(MediaCommand::Next)
-                    } else if rect_hit(m.repeat, cpt.x, cpt.y) {
-                        Some(MediaCommand::SetRepeat(cur_rep.next()))
+                    } else if m.repeat.is_some_and(|rr| rect_hit(rr, cpt.x, cpt.y)) {
+                        Some(MediaCommand::CycleRepeat)
                     } else {
                         None
                     };
                     if let Some(c) = cmd {
                         with_state(|s| {
+                            if matches!(c, MediaCommand::Prev | MediaCommand::Next) {
+                                s.repeat_seek_cd = 1.5;
+                            }
                             let target = if s.media_info.app_name.is_empty() {
                                 None
                             } else {
@@ -3261,7 +3221,7 @@ unsafe extern "system" fn wnd_proc(
                         return 0;
                     }
                 } else if w >= 260
-                    && rect_hit(edge_aura_volume_rect(w, h, dpi, show_mc), cpt.x, cpt.y)
+                    && rect_hit(edge_aura_volume_rect(w, h, dpi, show_mc, show_rep), cpt.x, cpt.y)
                 {
                     with_state(|s| {
                         let (lvl, mt) = s.volume.toggle_mute();
@@ -3269,17 +3229,6 @@ unsafe extern "system" fn wnd_proc(
                         s.volume_muted = mt;
                         s.vol_popup_grace = 0.25;
                     });
-                    return 0;
-                }
-                if show_edge_aura_mode(w, dpi)
-                    && rect_hit(edge_aura_mode_rect(w, h, dpi), cpt.x, cpt.y)
-                {
-                    show_mode_menu(hwnd);
-                    return 0;
-                }
-                if w >= scale(300, dpi) && rect_hit(edge_aura_form_rect(w, h, dpi), cpt.x, cpt.y) {
-                    set_window_form(WindowForm::Card);
-                    settings_ui::sync_settings_ui();
                     return 0;
                 }
                 if w >= scale(260, dpi) && rect_hit(edge_aura_gear_rect(w, h, dpi), cpt.x, cpt.y) {
@@ -3320,20 +3269,22 @@ unsafe extern "system" fn wnd_proc(
                 }
                 let has_mc = show_mc && w >= scale(250, dpi);
                 if has_mc {
-                    let cur_rep = with_state(|s| s.media_info.repeat_mode).unwrap_or(RepeatMode::Off);
-                    let cmd = if rect_hit(media_prev_rect(w, dpi, anim), cpt.x, cpt.y) {
+                    let cmd = if rect_hit(media_prev_rect(w, dpi, anim, show_rep), cpt.x, cpt.y) {
                         Some(MediaCommand::Prev)
-                    } else if rect_hit(media_play_rect(w, dpi, anim), cpt.x, cpt.y) {
+                    } else if rect_hit(media_play_rect(w, dpi, anim, show_rep), cpt.x, cpt.y) {
                         Some(MediaCommand::PlayPause)
-                    } else if rect_hit(media_next_rect(w, dpi, anim), cpt.x, cpt.y) {
+                    } else if rect_hit(media_next_rect(w, dpi, anim, show_rep), cpt.x, cpt.y) {
                         Some(MediaCommand::Next)
-                    } else if rect_hit(media_repeat_rect(w, dpi, anim), cpt.x, cpt.y) {
-                        Some(MediaCommand::SetRepeat(cur_rep.next()))
+                    } else if show_rep && rect_hit(media_repeat_rect(w, dpi, anim), cpt.x, cpt.y) {
+                        Some(MediaCommand::CycleRepeat)
                     } else {
                         None
                     };
                     if let Some(c) = cmd {
                         with_state(|s| {
+                            if matches!(c, MediaCommand::Prev | MediaCommand::Next) {
+                                s.repeat_seek_cd = 1.5;
+                            }
                             let target = if s.media_info.app_name.is_empty() {
                                 None
                             } else {
@@ -3700,12 +3651,6 @@ unsafe extern "system" fn wnd_proc(
                     settings_ui::sync_settings_ui();
                 }
                 ID_TRAY_SETTINGS => settings_ui::open_settings(hwnd),
-                ID_MODE_BARS => { set_mode(VizMode::Bars); settings_ui::sync_settings_ui(); }
-                ID_MODE_MIRROR => { set_mode(VizMode::Mirror); settings_ui::sync_settings_ui(); }
-                ID_MODE_RADIAL => { set_mode(VizMode::Radial); settings_ui::sync_settings_ui(); }
-                ID_MODE_PARTICLES => { set_mode(VizMode::Particles); settings_ui::sync_settings_ui(); }
-                ID_MODE_FERRO => { set_mode(VizMode::Ferrofluid); settings_ui::sync_settings_ui(); }
-                ID_MODE_AUTO => { set_adaptive_mood(true); settings_ui::sync_settings_ui(); }
                 ID_TRAY_EXIT => {
                     DestroyWindow(hwnd);
                 }

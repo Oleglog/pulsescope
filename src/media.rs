@@ -44,7 +44,7 @@ pub enum MediaCommand {
     Prev,
     PlayPause,
     Next,
-    SetRepeat(RepeatMode),
+    CycleRepeat,
     Seek(u64),
 }
 
@@ -55,6 +55,7 @@ pub struct MediaInfo {
     pub artist: String,
     pub is_playing: bool,
     pub repeat_mode: RepeatMode,
+    pub repeat_is_local: bool,
     pub is_visible: bool,
     pub z_rank: usize,
     pub position_ms: u64,
@@ -162,6 +163,7 @@ impl Default for MediaInfo {
             artist: String::new(),
             is_playing: false,
             repeat_mode: RepeatMode::Off,
+            repeat_is_local: false,
             is_visible: false,
             z_rank: usize::MAX,
             position_ms: 0,
@@ -225,6 +227,7 @@ pub fn friendly_app_name(aumid: &str) -> String {
         ("spotify", "Spotify"),
         ("yandexmusic", "Яндекс Музыка"),
         ("yandex.music", "Яндекс Музыка"),
+        ("yandex music", "Яндекс Музыка"),
         ("liner", "Liner"),
         ("thorium", "Thorium"),
         ("chrome", "Chrome"),
@@ -289,6 +292,30 @@ struct WindowScan {
     app_rects: HashMap<String, (i32, i32, i32, i32)>,
 }
 
+pub(crate) fn process_friendly_app(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok != 0 && len > 0 {
+            let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+            let app = friendly_app_name(&exe_path);
+            if !app.is_empty() {
+                return Some(app);
+            }
+        }
+    }
+    None
+}
+
 unsafe extern "system" fn enum_visible_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if IsWindowVisible(hwnd) == 0 {
         return 1;
@@ -299,22 +326,8 @@ unsafe extern "system" fn enum_visible_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let minimized = IsIconic(hwnd) != 0;
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid == 0 {
-        return 1;
-    }
-    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-    if handle.is_null() {
-        return 1;
-    }
-    let mut buf = [0u16; 260];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-    CloseHandle(handle);
-
-    if ok != 0 && len > 0 {
-        let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-        let app = friendly_app_name(&exe_path);
-        if !app.is_empty() && !app.eq_ignore_ascii_case("pulsescope") {
+    if let Some(app) = process_friendly_app(pid) {
+        if !app.eq_ignore_ascii_case("pulsescope") {
             let scan = &mut *(lparam as *mut WindowScan);
             let key = app.to_lowercase();
             scan.app_pids.entry(key.clone()).or_insert(pid);
@@ -675,20 +688,27 @@ fn read_thumbnail_palette(
 
 pub struct MediaMonitor {
     raw: Arc<Mutex<RawPoll>>,
+    local_repeat: Arc<Mutex<Option<String>>>,
     cmd_tx: mpsc::Sender<(MediaCommand, Option<String>)>,
 }
 
 impl MediaMonitor {
     pub fn start() -> Self {
         let raw = Arc::new(Mutex::new(RawPoll::default()));
+        let local_repeat = Arc::new(Mutex::new(None));
         let shared = Arc::clone(&raw);
+        let shared_rep = Arc::clone(&local_repeat);
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let _ = thread::Builder::new()
             .name("pulsescope-smtc".to_string())
-            .spawn(move || poll_loop(shared, cmd_rx));
+            .spawn(move || poll_loop(shared, shared_rep, cmd_rx));
 
-        Self { raw, cmd_tx }
+        Self {
+            raw,
+            local_repeat,
+            cmd_tx,
+        }
     }
 
     pub fn send_command(&self, cmd: MediaCommand, target_app: Option<String>) {
@@ -699,11 +719,25 @@ impl MediaMonitor {
         let Ok(guard) = self.raw.lock() else {
             return MediaSnapshot::default();
         };
-        let current = select_best_session(
+        let mut current = select_best_session(
             &guard.sessions,
             preferred_app,
             guard.windows_current_app.as_deref(),
         );
+        if is_music_player(&current.app_name) {
+            if let Ok(rep_guard) = self.local_repeat.lock() {
+                if rep_guard
+                    .as_deref()
+                    .is_some_and(|app| app.eq_ignore_ascii_case(&current.app_name))
+                {
+                    current.repeat_mode = RepeatMode::One;
+                    current.repeat_is_local = true;
+                }
+            }
+        } else {
+            current.repeat_mode = RepeatMode::Off;
+            current.repeat_is_local = false;
+        }
         MediaSnapshot {
             current,
             sessions: guard.sessions.clone(),
@@ -832,6 +866,7 @@ fn read_session(
         artist,
         is_playing,
         repeat_mode,
+        repeat_is_local: false,
         is_visible,
         z_rank,
         position_ms,
@@ -843,7 +878,11 @@ fn read_session(
     }
 }
 
-fn execute_media_command(cmd: MediaCommand, target_app: Option<&str>) {
+fn execute_media_command(
+    cmd: MediaCommand,
+    target_app: Option<&str>,
+    local_repeat: &Arc<Mutex<Option<String>>>,
+) {
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return;
     };
@@ -868,27 +907,100 @@ fn execute_media_command(cmd: MediaCommand, target_app: Option<&str>) {
     let Some(session) = target.or_else(|| manager.GetCurrentSession().ok()) else {
         return;
     };
-    let _ = match cmd {
-        MediaCommand::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
-        MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.get()),
-        MediaCommand::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
-        MediaCommand::SetRepeat(mode) => {
-            let target = match mode {
-                RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
-                RepeatMode::All => MediaPlaybackAutoRepeatMode::List,
-                RepeatMode::One => MediaPlaybackAutoRepeatMode::Track,
-            };
-            session
-                .TryChangeAutoRepeatModeAsync(target)
-                .and_then(|o| o.get())
+    let sess_app = session
+        .SourceAppUserModelId()
+        .map(|id| friendly_app_name(&id.to_string_lossy()))
+        .unwrap_or_default();
+    match cmd {
+        MediaCommand::Prev => {
+            let _ = session.TrySkipPreviousAsync().and_then(|o| o.get());
+        }
+        MediaCommand::PlayPause => {
+            let _ = session.TryTogglePlayPauseAsync().and_then(|o| o.get());
+        }
+        MediaCommand::Next => {
+            let _ = session.TrySkipNextAsync().and_then(|o| o.get());
+        }
+        MediaCommand::CycleRepeat => {
+            if !is_music_player(&sess_app) {
+                if let Ok(mut g) = local_repeat.lock() {
+                    *g = None;
+                }
+                return;
+            }
+            // Try native SMTC repeat first (Off -> Track -> List -> Off); fall back to local Repeat-One
+            let (native_ok, cur_native) = session
+                .GetPlaybackInfo()
+                .ok()
+                .map(|pi| {
+                    let enabled = pi
+                        .Controls()
+                        .and_then(|c| c.IsRepeatEnabled())
+                        .unwrap_or(false);
+                    let cur = pi
+                        .AutoRepeatMode()
+                        .and_then(|r| r.Value())
+                        .map(|m| match m {
+                            MediaPlaybackAutoRepeatMode::Track => RepeatMode::One,
+                            MediaPlaybackAutoRepeatMode::List => RepeatMode::All,
+                            _ => RepeatMode::Off,
+                        })
+                        .unwrap_or(RepeatMode::Off);
+                    (enabled, cur)
+                })
+                .unwrap_or((false, RepeatMode::Off));
+
+            let local_on = local_repeat
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|a| a.eq_ignore_ascii_case(&sess_app));
+
+            if native_ok && !local_on {
+                let next_mode = match cur_native {
+                    RepeatMode::Off => MediaPlaybackAutoRepeatMode::Track,
+                    RepeatMode::One => MediaPlaybackAutoRepeatMode::List,
+                    RepeatMode::All => MediaPlaybackAutoRepeatMode::None,
+                };
+                let applied = session
+                    .TryChangeAutoRepeatModeAsync(next_mode)
+                    .and_then(|o| o.get())
+                    .unwrap_or(false);
+                if applied {
+                    if let Ok(mut g) = local_repeat.lock() {
+                        *g = None;
+                    }
+                    return;
+                }
+                // Some players report IsRepeatEnabled=true yet reject List; retry Track/None
+                if next_mode == MediaPlaybackAutoRepeatMode::List
+                    && session
+                        .TryChangeAutoRepeatModeAsync(MediaPlaybackAutoRepeatMode::None)
+                        .and_then(|o| o.get())
+                        .unwrap_or(false)
+                {
+                    if let Ok(mut g) = local_repeat.lock() {
+                        *g = None;
+                    }
+                    return;
+                }
+            }
+
+            if let Ok(mut g) = local_repeat.lock() {
+                if local_on {
+                    *g = None;
+                } else {
+                    *g = Some(sess_app);
+                }
+            }
         }
         MediaCommand::Seek(pos_ms) => {
             let ticks = pos_ms.saturating_mul(10_000).min(i64::MAX as u64) as i64;
-            session
+            let _ = session
                 .TryChangePlaybackPositionAsync(ticks)
-                .and_then(|o| o.get())
+                .and_then(|o| o.get());
         }
-    };
+    }
 }
 
 fn poll_once(
@@ -949,6 +1061,7 @@ fn poll_once(
 
 fn poll_loop(
     shared: Arc<Mutex<RawPoll>>,
+    local_repeat: Arc<Mutex<Option<String>>>,
     cmd_rx: mpsc::Receiver<(MediaCommand, Option<String>)>,
 ) {
     unsafe {
@@ -964,9 +1077,9 @@ fn poll_loop(
         }
         match cmd_rx.recv_timeout(Duration::from_millis(400)) {
             Ok((cmd, target_app)) => {
-                execute_media_command(cmd, target_app.as_deref());
+                execute_media_command(cmd, target_app.as_deref(), &local_repeat);
                 while let Ok((c2, t2)) = cmd_rx.try_recv() {
-                    execute_media_command(c2, t2.as_deref());
+                    execute_media_command(c2, t2.as_deref(), &local_repeat);
                 }
                 thread::sleep(Duration::from_millis(60));
             }
