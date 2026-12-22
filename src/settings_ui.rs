@@ -2395,10 +2395,14 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             0.0,
             0.0,
             if settings.dock_to_player { 1.0 } else { 0.0 },
+            if settings.hotkeys.global_enabled { 1.0 } else { 0.0 },
+            if settings.hotkeys.pause_in_fullscreen { 1.0 } else { 0.0 },
+            if settings.hotkeys.require_safe_mods { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
         last_cover_rgb: ui::current_cover_colors(),
         last_update_rev: updater::state_rev(),
+        capturing_hk: -1,
     });
     hwnd
 }

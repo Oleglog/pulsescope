@@ -723,6 +723,8 @@ mod tests {
             gemini_api_key: "test-key".to_string(),
             groq_api_key: "test-groq-key".to_string(),
             preferred_source: "Spotify".to_string(),
+            source_filter: SourceFilter::MusicOnly,
+            hotkeys: HotkeysConfig::default(),
             topmost: false,
             mini_mode: true,
             joker_mode: true,
