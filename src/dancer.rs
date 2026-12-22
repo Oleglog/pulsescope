@@ -92,7 +92,7 @@ fn decode_gif(bytes: &[u8]) -> Option<SpriteAnim> {
             continue;
         }
         let raw = img.as_raw();
-        for (px_idx, px) in raw.chunks_exact(4).enumerate() {
+        for (px_idx, px) in raw.as_chunks::<4>().0.iter().enumerate() {
             if px[3] > ALPHA_THRESHOLD {
                 let x = px_idx % full_w;
                 let y = px_idx / full_w;
@@ -743,7 +743,9 @@ mod tests {
         let row_end = anim.height * anim.width * 4;
         anim.frames.iter().any(|f| {
             f.rgba[row_start..row_end]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|px| px[3] > ALPHA_THRESHOLD)
         })
     }
