@@ -25,8 +25,8 @@ use crate::scenes::{
 };
 use crate::settings_ui;
 use crate::theme::{
-    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, EdgeLayoutPreset, Palette, PaletteKind,
-    SourceFilter, SttProvider, VizMode, WindowForm,
+    lerp_rgb, rgb, AppSettings, CustomColors, DancerSide, EdgeLayoutPreset, FpsCap, Palette,
+    PaletteKind, SourceFilter, SttProvider, VizMode, WindowForm,
 };
 use crate::track_intel::{normalize_track_key, TrackGuidance, TrackMemoryStore};
 use crate::vad::LiveVadMonitor;
@@ -243,7 +243,6 @@ struct AppState {
     adaptive_crossfade: Option<(VizMode, f32)>,
     crossfade_buf: Vec<u32>,
     auto_timer_sec: f32,
-    saved_card_geom: Option<(i32, i32, i32, i32)>,
     collision_cd: f32,
     samples: [f32; FFT_SIZE],
     stereo_samples: [(f32, f32); FFT_SIZE],
@@ -458,7 +457,6 @@ impl AppState {
             adaptive_crossfade: None,
             crossfade_buf: Vec::new(),
             auto_timer_sec: 0.0,
-            saved_card_geom: None,
             collision_cd: 0.0,
             samples: [0.0; FFT_SIZE],
             stereo_samples: [(0.0, 0.0); FFT_SIZE],
@@ -569,20 +567,79 @@ pub fn set_mode(mode: VizMode) {
     });
 }
 
+fn is_stretched_card_size(w: i32, h: i32, mon_w: i32, dpi: i32) -> bool {
+    w >= mon_w - scale(60, dpi) && h <= scale(110, dpi)
+}
+
+fn sanitize_card_geom(
+    geom: Option<(i32, i32, i32, i32)>,
+    work: RECT,
+    mon_w: i32,
+    dpi: i32,
+    default_size: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let min_w = scale(MIN_WIDTH, dpi);
+    let min_h = scale(MIN_HEIGHT, dpi);
+    let work_w = (work.right - work.left).max(min_w);
+    let work_h = (work.bottom - work.top).max(min_h);
+    if let Some((gx, gy, gw, gh)) = geom {
+        if !is_stretched_card_size(gw, gh, mon_w, dpi) && gw >= min_w && gh >= min_h {
+            let dw = gw.clamp(min_w, work_w);
+            let dh = gh.clamp(min_h, work_h);
+            let dx = gx.clamp(work.left, (work.right - dw).max(work.left));
+            let dy = gy.clamp(work.top, (work.bottom - dh).max(work.top));
+            return (dx, dy, dw, dh);
+        }
+    }
+    let dw = default_size.0.clamp(min_w, work_w);
+    let dh = default_size.1.clamp(min_h, work_h);
+    let dx = work.left + ((work_w - dw) / 2).max(0);
+    let dy = (work.bottom - dh - scale(72, dpi)).clamp(work.top, (work.bottom - dh).max(work.top));
+    (dx, dy, dw, dh)
+}
+
+fn monitor_work_and_width(hwnd: HWND) -> (RECT, i32) {
+    unsafe {
+        if !hwnd.is_null() {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !mon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(mon, &mut mi) != 0 {
+                    return (mi.rcWork, (mi.rcMonitor.right - mi.rcMonitor.left).max(320));
+                }
+            }
+        }
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(320);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(240);
+        (RECT { left: 0, top: 0, right: sw, bottom: sh }, sw)
+    }
+}
+
 pub fn set_window_form(form: WindowForm) {
+    let hwnd = main_hwnd();
+    let dpi = DPI_CELL.with(Cell::get);
+    let (work, mon_w) = monitor_work_and_width(hwnd);
     with_state(|s| {
-        if s.settings.window_form == WindowForm::Card
-            && matches!(form, WindowForm::EdgeAura | WindowForm::DynamicIsland)
-        {
-            s.saved_card_geom = Some((s.win_x, s.win_y, s.win_w, s.win_h));
-        } else if matches!(s.settings.window_form, WindowForm::EdgeAura | WindowForm::DynamicIsland)
-            && form == WindowForm::Card
-        {
-            if let Some((gx, gy, gw, gh)) = s.saved_card_geom.take() {
-                s.win_x = gx;
-                s.win_y = gy;
-                s.win_w = gw;
-                s.win_h = gh;
+        if s.settings.window_form == WindowForm::Card && form != WindowForm::Card {
+            if !is_stretched_card_size(s.win_w, s.win_h, mon_w, dpi) {
+                s.settings.card_geom = Some((s.win_x, s.win_y, s.win_w, s.win_h));
+            }
+        } else if form == WindowForm::Card {
+            let def_sz = (scale(BASE_WIDTH, dpi), scale(BASE_HEIGHT, dpi));
+            let base_sz = if is_stretched_card_size(s.normal_size.0, s.normal_size.1, mon_w, dpi) {
+                def_sz
+            } else {
+                s.normal_size
+            };
+            let (gx, gy, gw, gh) =
+                sanitize_card_geom(s.settings.card_geom, work, mon_w, dpi, base_sz);
+            s.win_x = gx;
+            s.win_y = gy;
+            s.win_w = gw;
+            s.win_h = gh;
+            if !s.settings.mini_mode {
+                s.normal_size = (gw, gh);
             }
         }
         s.settings.window_form = form;
@@ -941,6 +998,20 @@ pub fn set_fullscreen_autohide(enabled: bool) {
             }
         }
     }
+}
+
+pub fn set_fs_fps_cap(cap: FpsCap) {
+    with_state(|s| {
+        s.settings.fs_fps_cap = cap;
+        s.save();
+    });
+}
+
+pub fn set_desktop_fps_cap(cap: FpsCap) {
+    with_state(|s| {
+        s.settings.desktop_fps_cap = cap;
+        s.save();
+    });
 }
 
 pub fn open_dancer_pack_folder() {
@@ -1484,9 +1555,9 @@ fn cursor_hover_state(
     win_h: i32,
     show_media_controls: bool,
     show_repeat: bool,
-    edge_cfg: (bool, bool, EdgeLayoutPreset, u8),
+    edge_cfg: (bool, EdgeLayoutPreset, u8),
 ) -> (bool, HoverButton) {
-    let (is_edge, edge_memes_on, edge_layout, edge_h_px) = edge_cfg;
+    let (is_edge, edge_layout, edge_h_px) = edge_cfg;
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
         if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
@@ -1499,11 +1570,8 @@ fn cursor_hover_state(
     }
     let dpi = DPI_CELL.with(Cell::get);
     if is_edge {
-        // Keep the transparent upper meme strip click-through when the ribbon is collapsed
-        if edge_memes_on
-            && hover_anim <= 0.18
-            && pt.y < win_h - scale(edge_h_px as i32 + 4, dpi)
-        {
+        // Keep the transparent upper area above the collapsed EdgeAura ribbon click-through
+        if hover_anim <= 0.18 && pt.y < win_h - scale(edge_h_px as i32 + 4, dpi) {
             return (false, HoverButton::None);
         }
         if hover_anim > 0.18 {
@@ -1748,14 +1816,12 @@ unsafe fn present_widget(hwnd: HWND) {
         let uw = w as usize;
         let uh = h as usize;
         let pal = state.settings.palette.colors_with_custom(eff_custom);
-        if edge_memes_on {
-            let min_rib = scale(state.settings.edge_height_px as i32, dpi) as f32;
-            let max_rib = scale((state.settings.edge_height_px as i32).max(68), dpi) as f32;
-            let rib_h = ((min_rib + (max_rib - min_rib) * state.hover_anim.clamp(0.0, 1.0))
-                .round() as usize)
-                .clamp(12, uh);
+        if is_edge {
+            let rib_h = (state.edge_aura_h.round() as usize).clamp(12, uh);
             let row_off = (uh - rib_h) * uw;
-            pixels[..row_off].fill(0);
+            if row_off > 0 {
+                pixels[..row_off].fill(0);
+            }
             render_frame_pixels_with_crossfade(&mut pixels[row_off..], uw, rib_h, &view, None);
         } else {
             let xfade = state
@@ -2077,7 +2143,8 @@ unsafe fn present_widget(hwnd: HWND) {
                         };
                         ((cx, (row_t + row_b) as f32 * 0.5), src)
                     } else {
-                        ((w as f32 * 0.5, h as f32 * 0.5), src_hud_opt)
+                        let rib_h = (state.edge_aura_h.round() as i32).clamp(12, h);
+                        ((w as f32 * 0.5, (h - rib_h / 2) as f32), src_hud_opt)
                     };
                     draw_volume_hud_overlay(
                         pixels,
@@ -2710,7 +2777,7 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_memes, edge_layout, edge_h_px, fs_hide_on, need_fs_check, visible) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_layout, edge_h_px, fs_hide_on, need_fs_check, visible) = with_state(|s| {
         let now = Instant::now();
         let want_fs = s.settings.fullscreen_autohide
             || s.settings.hotkeys.pause_in_fullscreen
@@ -2727,7 +2794,6 @@ fn tick_frame(hwnd: HWND) -> f32 {
             s.settings.show_media_controls,
             s.show_repeat_now(),
             s.settings.window_form == WindowForm::EdgeAura,
-            s.settings.dancer_mode || s.settings.joker_mode,
             s.settings.edge_layout,
             s.settings.edge_height_px,
             s.settings.fullscreen_autohide,
@@ -2735,7 +2801,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             s.visible,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, EdgeLayoutPreset::Center, 24, false, false, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, EdgeLayoutPreset::Center, 24, false, false, false));
 
     if need_fs_check {
         let fs_opt = unsafe {
@@ -2793,7 +2859,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
         win_h,
         show_mc,
         show_rep,
-        (is_edge, edge_memes, edge_layout, edge_h_px),
+        (is_edge, edge_layout, edge_h_px),
     );
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
@@ -3084,6 +3150,9 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
 
         state.analyzer.update(&state.samples, sr, dt, active);
+        let media_paused = !state.media_info.is_playing
+            && (!state.media_info.app_name.is_empty() || !state.media_info.title.is_empty());
+        let meme_audio = active && !media_paused;
         let inst_target: f32;
         {
             let pos_ms = state.media_info.estimated_position_ms();
@@ -3252,10 +3321,10 @@ fn tick_frame(hwnd: HWND) -> f32 {
             state.fx.step_scene_state(dt, state.viz_ai_fx);
 
             if state.settings.joker_mode {
-                state.joker.update(dt, &telemetry, active);
+                state.joker.update(dt, &telemetry, meme_audio);
             }
             if state.settings.dancer_mode {
-                state.dancer.update(dt, &telemetry, active);
+                state.dancer.update(dt, &telemetry, meme_audio);
             }
         }
 
@@ -3272,22 +3341,20 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 match state.settings.window_form {
                     WindowForm::EdgeAura => {
                         let edge_bounds = if state.fs_active { mi.rcMonitor } else { work };
-                        let has_memes = state.settings.dancer_mode || state.settings.joker_mode;
                         let base_h = state.settings.edge_height_px as i32;
+                        let max_h = scale(base_h.max(68), dpi);
                         let target_h = if state.hovered {
-                            scale(base_h.max(68), dpi) as f32
-                        } else if has_memes {
-                            scale(base_h.max(56), dpi) as f32
+                            max_h as f32
                         } else {
                             scale(base_h, dpi) as f32
                         };
                         target_edge_h = target_h;
                         state.edge_aura_h += (target_h - state.edge_aura_h) * (1.0 - (-12.0 * dt).exp());
-                        let aura_h = state.edge_aura_h.round().max(12.0) as i32;
+                        // Keep the layered window height constant at max_h to avoid GDI/DWM realloc stutter on hover
                         state.win_x = edge_bounds.left;
                         state.win_w = (edge_bounds.right - edge_bounds.left).max(200);
-                        state.win_h = aura_h;
-                        state.win_y = edge_bounds.bottom - aura_h;
+                        state.win_h = max_h;
+                        state.win_y = edge_bounds.bottom - max_h;
                     }
                     WindowForm::DynamicIsland => {
                         let target_exp = if state.hovered { 1.0 } else { 0.0 };
@@ -3399,9 +3466,12 @@ fn tick_frame(hwnd: HWND) -> f32 {
         let vol_key = (state.volume_level.to_bits(), state.volume_muted);
         let vol_changed = vol_key != state.prev_vol_key;
         let edge_memes_vis = is_edge_now && (state.settings.dancer_mode || state.settings.joker_mode);
-        let memes_vis = !is_coll_now
+        let memes_active_vis = !is_coll_now
             && (state.settings.dancer_mode || state.settings.joker_mode)
-            && (!is_edge_now || edge_memes_vis);
+            && (!is_edge_now || edge_memes_vis)
+            && (meme_audio
+                || (state.settings.joker_mode && !state.joker.is_settled())
+                || (state.settings.dancer_mode && !state.dancer.is_settled()));
         let audio_moving = active || state.analyzer.energy > 0.004 || state.analyzer.bass > 0.004;
         let animating = audio_moving
             || (target_anim - state.hover_anim).abs() > 0.005
@@ -3415,7 +3485,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
             || (is_edge_now && (state.edge_aura_h - target_edge_h).abs() > 0.6)
             || (state.settings.window_form == WindowForm::DynamicIsland
                 && (state.island_expand - target_island_exp).abs() > 0.005)
-            || memes_vis;
+            || memes_active_vis;
         let immediate = state.force_redraw
             || geom_changed
             || hover_changed
@@ -3425,17 +3495,20 @@ fn tick_frame(hwnd: HWND) -> f32 {
             || pos_sec_changed
             || lyric_changed
             || stt_changed;
-        let min_present_ms = if state.fs_active
+        let fps_cap = if state.fs_active
             && !state.hovered
             && state.volume_hud_timer <= 0.01
             && state.vol_popup_anim <= 0.01
         {
-            33u128
+            state.settings.fs_fps_cap
         } else {
-            16u128
+            state.settings.desktop_fps_cap
         };
         let draw_now = immediate
-            || (animating && now.duration_since(state.last_present).as_millis() >= min_present_ms);
+            || (animating
+                && fps_cap
+                    .min_frame_ms()
+                    .is_none_or(|ms| now.duration_since(state.last_present).as_millis() >= ms));
         if draw_now {
             state.last_present = now;
             state.force_redraw = false;
@@ -4027,6 +4100,15 @@ unsafe extern "system" fn wnd_proc(
                         s.save();
                         need_sync = true;
                     }
+                    DragAction::Move { .. } | DragAction::Resize { .. }
+                        if s.settings.window_form == WindowForm::Card =>
+                    {
+                        let (_, mon_w) = monitor_work_and_width(hwnd);
+                        if !is_stretched_card_size(s.win_w, s.win_h, mon_w, dpi) {
+                            s.settings.card_geom = Some((s.win_x, s.win_y, s.win_w, s.win_h));
+                            s.save();
+                        }
+                    }
                     DragAction::Move { .. } if s.settings.window_form == WindowForm::DynamicIsland => {
                         let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                         let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
@@ -4330,13 +4412,26 @@ pub fn run() {
 
         let normal_w = scale(BASE_WIDTH, dpi);
         let normal_h = scale(BASE_HEIGHT, dpi);
-        let (w, h) = if initial_mini {
-            (scale(MINI_WIDTH, dpi), scale(MINI_HEIGHT, dpi))
+        let (work, mon_w) = monitor_work_and_width(hwnd);
+        let initial_form = with_state(|s| s.settings.window_form).unwrap_or(WindowForm::Card);
+        let saved_card = with_state(|s| s.settings.card_geom).flatten();
+        let (x, y, w, h) = if initial_form == WindowForm::Card {
+            if initial_mini {
+                let (mw, mh) = (scale(MINI_WIDTH, dpi), scale(MINI_HEIGHT, dpi));
+                let (cx, cy, _, _) =
+                    sanitize_card_geom(saved_card, work, mon_w, dpi, (mw, mh));
+                (cx, cy, mw, mh)
+            } else {
+                sanitize_card_geom(saved_card, work, mon_w, dpi, (normal_w, normal_h))
+            }
         } else {
-            (normal_w, normal_h)
+            (
+                ((screen_w - normal_w) / 2).max(20),
+                (screen_h - normal_h - scale(72, dpi)).max(20),
+                normal_w,
+                normal_h,
+            )
         };
-        let x = ((screen_w - w) / 2).max(20);
-        let y = (screen_h - h - scale(72, dpi)).max(20);
 
         SetWindowPos(hwnd, ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         let font_title = create_font(13, FW_SEMIBOLD as i32, dpi, CLEARTYPE_QUALITY as u32);
@@ -4391,7 +4486,7 @@ pub fn run() {
             let dt = tick_frame(hwnd);
             settings_ui::tick_and_draw(dt);
 
-            let (is_vis, is_fs_hidden, is_idle, is_fs_active, is_interacting, poll_hk_fast) = with_state(|s| {
+            let (is_vis, is_fs_hidden, is_idle, is_fs_active, is_interacting, fs_fps_ms, poll_hk_fast) = with_state(|s| {
                 let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
                     || settings_ui::is_capturing_hotkey();
                 let needs_poll =
@@ -4407,10 +4502,11 @@ pub fn run() {
                     s.idle_settled,
                     s.fs_active,
                     interacting,
+                    s.settings.fs_fps_cap.min_frame_ms(),
                     needs_poll || fs_fast,
                 )
             })
-            .unwrap_or((false, false, true, false, false, false));
+            .unwrap_or((false, false, true, false, false, Some(33), false));
             if !is_vis && !poll_hk_fast {
                 WaitMessage();
             } else if poll_hk_fast && (is_fs_hidden || !is_vis) {
@@ -4420,9 +4516,12 @@ pub fn run() {
             } else if is_idle {
                 let sleep_ms = if poll_hk_fast { 40 } else { 100 };
                 std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-            } else if is_fs_active {
-                let sleep_ms = if is_interacting { 16 } else { 33 };
-                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            } else if is_fs_active && !is_interacting {
+                if let Some(ms) = fs_fps_ms {
+                    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+                } else {
+                    let _ = DwmFlush();
+                }
             } else {
                 let _ = DwmFlush();
             }
@@ -4440,5 +4539,18 @@ mod tests {
         assert!(rect_covers_monitor((-1, -1, 1921, 1081), (0, 0, 1920, 1080)));
         assert!(!rect_covers_monitor((100, 100, 1500, 900), (0, 0, 1920, 1080)));
         assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn sanitize_card_geom_rejects_stretched_edge_aura() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        let stretched = sanitize_card_geom(Some((0, 964, 1920, 68)), work, 1920, 96, (660, 250));
+        assert_eq!(stretched.2, 660);
+        assert_eq!(stretched.3, 250);
+        let valid = sanitize_card_geom(Some((120, 240, 540, 220)), work, 1920, 96, (660, 250));
+        assert_eq!(valid, (120, 240, 540, 220));
+        let offscreen = sanitize_card_geom(Some((2500, 1500, 500, 200)), work, 1920, 96, (660, 250));
+        assert!(offscreen.0 + offscreen.2 <= work.right);
+        assert!(offscreen.1 + offscreen.3 <= work.bottom);
     }
 }

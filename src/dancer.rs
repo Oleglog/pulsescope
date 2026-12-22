@@ -647,6 +647,14 @@ impl DancerState {
         }
     }
 
+    pub fn is_settled(&self) -> bool {
+        self.idle_level >= 0.98
+            && !self.grabbed
+            && self.hop_y <= 0.5
+            && self.toss_vx_norm.abs() < 0.02
+            && self.swap_fade <= 0.001
+    }
+
     pub fn update(&mut self, dt: f32, tel: &MusicTelemetry, active_audio: bool) {
         let dt = dt.clamp(0.0, 0.08);
         if dt <= 0.0 {
@@ -734,10 +742,12 @@ impl DancerState {
             }
         }
 
-        self.idle_phase = (self.idle_phase + dt * 2.1).rem_euclid(TAU);
+        if !is_idle_now {
+            self.idle_phase = (self.idle_phase + dt * 2.1).rem_euclid(TAU);
+        }
 
         let is_custom_idle = self.active_ref == SpriteRef::Custom(0);
-        if self.idle_level > 0.65 && !is_custom_idle && !self.grabbed {
+        if (!active_audio || (self.idle_level > 0.65 && !is_custom_idle)) && !self.grabbed {
             self.frame_idx = 0;
             self.frame_accum = 0.0;
         } else if let Some(anim) = resolve_anim_from(&self.custom_slots, self.active_ref) {
@@ -920,17 +930,19 @@ impl DancerState {
             self.tilt_rad += (target_tilt - self.tilt_rad) * k_tilt;
         }
 
-        // Smooth horizontal patrol state for compact EdgeAura ribbon mode
-        let patrol_speed = (0.018 + 0.045 * self.energy_smooth + 0.045 * self.drop_level)
-            * (1.0 - self.idle_level * 0.92);
-        if patrol_speed > 0.002 {
-            self.edge_x += self.edge_dir * patrol_speed * dt;
-            if self.edge_x > 0.92 {
-                self.edge_x = 0.92;
-                self.edge_dir = -1.0;
-            } else if self.edge_x < 0.08 {
-                self.edge_x = 0.08;
-                self.edge_dir = 1.0;
+        // Smooth horizontal patrol state for compact EdgeAura ribbon mode (paused when idle/track paused)
+        if !is_idle_now {
+            let patrol_speed = (0.018 + 0.045 * self.energy_smooth + 0.045 * self.drop_level)
+                * (1.0 - self.idle_level * 0.92);
+            if patrol_speed > 0.002 {
+                self.edge_x += self.edge_dir * patrol_speed * dt;
+                if self.edge_x > 0.92 {
+                    self.edge_x = 0.92;
+                    self.edge_dir = -1.0;
+                } else if self.edge_x < 0.08 {
+                    self.edge_x = 0.08;
+                    self.edge_dir = 1.0;
+                }
             }
         }
 

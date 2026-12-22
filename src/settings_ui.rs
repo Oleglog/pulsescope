@@ -1,7 +1,7 @@
 use crate::hotkeys::{is_pure_modifier_vk, HotkeyAction, HotkeyBind, RegStatus};
 use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
 use crate::theme::{
-    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, EdgeLayoutPreset, PaletteKind,
+    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, EdgeLayoutPreset, FpsCap, PaletteKind,
     SourceFilter, SttProvider, VizMode, WindowForm,
 };
 use crate::ui;
@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 const BASE_W: i32 = 528;
-const BASE_H: i32 = 776;
+const BASE_H: i32 = 828;
 
 const BG_TOP: (u8, u8, u8) = (9, 9, 11);
 const BG_BOT: (u8, u8, u8) = (9, 9, 11);
@@ -78,6 +78,8 @@ enum HoverTarget {
     EdgePreset(usize),
     EdgeIntSlider,
     EdgeHeightSlider,
+    DeskFps(usize),
+    FsFps(usize),
     SourcePreset(usize),
     SourceBox,
     HotkeyRow(usize),
@@ -202,6 +204,16 @@ fn hit_hover(
             }
             if lay.source_box.contains(x, y) {
                 return HoverTarget::SourceBox;
+            }
+            for (i, r) in lay.desk_fps_btns.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::DeskFps(i);
+                }
+            }
+            for (i, r) in lay.fs_fps_btns.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::FsFps(i);
+                }
             }
             if lay.exit_btn.contains(x, y) {
                 return HoverTarget::ExitBtn;
@@ -347,6 +359,10 @@ struct TabLayout {
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
     tog_autohide: BoxRc,
+    desk_fps_lbl: BoxRc,
+    desk_fps_btns: [BoxRc; 4],
+    fs_fps_lbl: BoxRc,
+    fs_fps_btns: [BoxRc; 4],
     exit_btn: BoxRc,
     // Tab 5: Hotkeys
     hk_top_card: BoxRc,
@@ -523,11 +539,27 @@ impl TabLayout {
         let edge_h_lbl_rc = BoxRc { l: mx, t: edge_int_slider.b + s(8), r: mx + m_inner, b: edge_int_slider.b + s(26) };
         let edge_h_slider = BoxRc { l: mx, t: edge_h_lbl_rc.b + s(2), r: mx + m_inner, b: edge_h_lbl_rc.b + s(22) };
 
-        let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(144) };
-        let wy = win_card.t + s(32);
-        let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(28) };
-        let tog_topmost = BoxRc { l: mx, t: wy + s(32), r: mx + m_inner, b: wy + s(60) };
-        let tog_autohide = BoxRc { l: mx, t: wy + s(64), r: mx + m_inner, b: wy + s(92) };
+        let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(196) };
+        let wy = win_card.t + s(26);
+        let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(26) };
+        let tog_topmost = BoxRc { l: mx, t: wy + s(28), r: mx + m_inner, b: wy + s(54) };
+        let tog_autohide = BoxRc { l: mx, t: wy + s(56), r: mx + m_inner, b: wy + s(82) };
+        let fbw = s(52);
+        let fgap = s(4);
+        let f_tot = fbw * 4 + fgap * 3;
+        let fx0 = mx + m_inner - f_tot;
+        let dfy = wy + s(88);
+        let desk_fps_lbl = BoxRc { l: mx, t: dfy, r: fx0 - s(8), b: dfy + s(26) };
+        let desk_fps_btns = std::array::from_fn(|i| {
+            let bl = fx0 + i as i32 * (fbw + fgap);
+            BoxRc { l: bl, t: dfy, r: bl + fbw, b: dfy + s(26) }
+        });
+        let ffy = wy + s(120);
+        let fs_fps_lbl = BoxRc { l: mx, t: ffy, r: fx0 - s(8), b: ffy + s(26) };
+        let fs_fps_btns = std::array::from_fn(|i| {
+            let bl = fx0 + i as i32 * (fbw + fgap);
+            BoxRc { l: bl, t: ffy, r: bl + fbw, b: ffy + s(26) }
+        });
 
         let exit_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
@@ -627,6 +659,10 @@ impl TabLayout {
             tog_mini,
             tog_topmost,
             tog_autohide,
+            desk_fps_lbl,
+            desk_fps_btns,
+            fs_fps_lbl,
+            fs_fps_btns,
             exit_btn,
             hk_top_card,
             tog_hk_global,
@@ -1259,11 +1295,24 @@ unsafe fn present_settings() {
                     }
                 }
 
-                // Window behavior card (3 toggles)
+                // Window behavior card (3 toggles + desktop & fullscreen FPS caps)
                 fill_round(buf, uw, uh, lay.win_card, CARD_BG, BORDER, sc(12));
                 draw_toggle_anim(buf, uw, uh, lay.tog_mini, cur.tog_anim[1], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_topmost, cur.tog_anim[2], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_autohide, cur.tog_anim[11], cur.dpi);
+                for (i, &cap) in FpsCap::ALL.iter().enumerate() {
+                    let on_d = settings.desktop_fps_cap == cap;
+                    let hov_d = cur.hover == HoverTarget::DeskFps(i);
+                    let fill_d = if on_d { ACCENT } else if hov_d { PILL_HOVER } else { PILL_BG };
+                    let bord_d = if on_d { ACCENT } else { BORDER };
+                    fill_round(buf, uw, uh, lay.desk_fps_btns[i], fill_d, bord_d, sc(6));
+
+                    let on_f = settings.fs_fps_cap == cap;
+                    let hov_f = cur.hover == HoverTarget::FsFps(i);
+                    let fill_f = if on_f { ACCENT } else if hov_f { PILL_HOVER } else { PILL_BG };
+                    let bord_f = if on_f { ACCENT } else { BORDER };
+                    fill_round(buf, uw, uh, lay.fs_fps_btns[i], fill_f, bord_f, sc(6));
+                }
 
                 let ehov = cur.hover == HoverTarget::ExitBtn;
                 fill_round(buf, uw, uh, lay.exit_btn, if ehov { EXIT_BG_HOVER } else { EXIT_BG }, EXIT_BORDER, sc(8));
@@ -1614,6 +1663,28 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер)", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Поверх всех окон", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Скрывать в полноэкранных играх", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "FPS на рабочем столе", lay.desk_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "FPS в полноэкранном (фон)", lay.fs_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                for (i, &cap) in FpsCap::ALL.iter().enumerate() {
+                    let on_d = settings.desktop_fps_cap == cap;
+                    draw_text(
+                        surf.dc,
+                        if on_d { cur.font_semi } else { cur.font_reg },
+                        cap.label(),
+                        lay.desk_fps_btns[i].to_rect(),
+                        if on_d { TEXT_DARK } else { TEXT_PRI },
+                        DT_CENTER,
+                    );
+                    let on_f = settings.fs_fps_cap == cap;
+                    draw_text(
+                        surf.dc,
+                        if on_f { cur.font_semi } else { cur.font_reg },
+                        cap.label(),
+                        lay.fs_fps_btns[i].to_rect(),
+                        if on_f { TEXT_DARK } else { TEXT_PRI },
+                        DT_CENTER,
+                    );
+                }
 
                 draw_text(surf.dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), EXIT_TEXT, DT_CENTER);
             }
@@ -2226,6 +2297,20 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
+                    for (i, &rc) in lay.desk_fps_btns.iter().enumerate() {
+                        if rc.contains(x, y) {
+                            ui::set_desktop_fps_cap(FpsCap::ALL[i]);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
+                    for (i, &rc) in lay.fs_fps_btns.iter().enumerate() {
+                        if rc.contains(x, y) {
+                            ui::set_fs_fps_cap(FpsCap::ALL[i]);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
                     if lay.exit_btn.contains(x, y) {
                         ui::request_exit();
                         return 0;
@@ -2799,6 +2884,16 @@ mod tests {
                 ("tog_mini", lay.tog_mini),
                 ("tog_top", lay.tog_topmost),
                 ("tog_autohide", lay.tog_autohide),
+                ("desk_fps_lbl", lay.desk_fps_lbl),
+                ("desk_fps0", lay.desk_fps_btns[0]),
+                ("desk_fps1", lay.desk_fps_btns[1]),
+                ("desk_fps2", lay.desk_fps_btns[2]),
+                ("desk_fps3", lay.desk_fps_btns[3]),
+                ("fs_fps_lbl", lay.fs_fps_lbl),
+                ("fs_fps0", lay.fs_fps_btns[0]),
+                ("fs_fps1", lay.fs_fps_btns[1]),
+                ("fs_fps2", lay.fs_fps_btns[2]),
+                ("fs_fps3", lay.fs_fps_btns[3]),
                 ("exit", lay.exit_btn),
             ];
             for (n, r) in tab4 {

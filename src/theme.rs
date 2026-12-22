@@ -324,6 +324,38 @@ impl EdgeLayoutPreset {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FpsCap {
+    Fps15,
+    #[default]
+    Fps30,
+    Fps60,
+    Unlimited,
+}
+
+impl FpsCap {
+    pub const ALL: [FpsCap; 4] = [Self::Fps15, Self::Fps30, Self::Fps60, Self::Unlimited];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fps15 => "15",
+            Self::Fps30 => "30",
+            Self::Fps60 => "60",
+            Self::Unlimited => "Макс",
+        }
+    }
+
+    pub fn min_frame_ms(self) -> Option<u128> {
+        match self {
+            Self::Fps15 => Some(66),
+            Self::Fps30 => Some(33),
+            Self::Fps60 => Some(16),
+            Self::Unlimited => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -346,6 +378,12 @@ pub struct AppSettings {
     pub adaptive_mood: bool,
     #[serde(default)]
     pub island_pos: Option<(i32, i32)>,
+    #[serde(default)]
+    pub card_geom: Option<(i32, i32, i32, i32)>,
+    #[serde(default = "default_fs_fps_cap")]
+    pub fs_fps_cap: FpsCap,
+    #[serde(default = "default_desktop_fps_cap")]
+    pub desktop_fps_cap: FpsCap,
     #[serde(default)]
     pub palette: PaletteKind,
     #[serde(default = "default_opacity_pct")]
@@ -414,6 +452,14 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_fs_fps_cap() -> FpsCap {
+    FpsCap::Fps30
+}
+
+fn default_desktop_fps_cap() -> FpsCap {
+    FpsCap::Fps60
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -427,6 +473,9 @@ impl Default for AppSettings {
             atmosphere_fx: true,
             adaptive_mood: false,
             island_pos: None,
+            card_geom: None,
+            fs_fps_cap: default_fs_fps_cap(),
+            desktop_fps_cap: default_desktop_fps_cap(),
             palette: PaletteKind::Mono,
             opacity_pct: default_opacity_pct(),
             show_media: true,
@@ -735,6 +784,9 @@ mod tests {
             atmosphere_fx: false,
             adaptive_mood: true,
             island_pos: Some((640, 24)),
+            card_geom: Some((200, 180, 660, 250)),
+            fs_fps_cap: FpsCap::Fps15,
+            desktop_fps_cap: FpsCap::Unlimited,
             palette: PaletteKind::Ocean,
             opacity_pct: 77,
             show_media: false,

@@ -735,9 +735,19 @@ impl JokerState {
         }
     }
 
+    pub fn is_settled(&self) -> bool {
+        self.idle_sadness >= 0.98
+            && !self.grabbed
+            && self.fling_timer <= 0.0
+            && self.speed_smooth <= 0.002
+            && self.micro_vy.abs() < 1.0
+    }
+
     pub fn update(&mut self, dt: f32, t: &MusicTelemetry, active_audio: bool) {
         let dt = dt.clamp(0.001, 0.08);
-        self.time += dt;
+        if active_audio {
+            self.time += dt;
+        }
         self.pattern_timer += dt;
         self.flip_cd = (self.flip_cd - dt).max(0.0);
         self.cam_zoom_cd = (self.cam_zoom_cd - dt).max(0.0);
@@ -992,7 +1002,9 @@ impl JokerState {
         } else {
             t.motion_scale.clamp(0.70, 1.30)
         };
-        let target_speed = if is_idle_signal {
+        let target_speed = if !active_audio {
+            0.0
+        } else if is_idle_signal {
             0.035
         } else if in_drop {
             ((1.18 + self.drop_level * 1.05) * tempo.max(0.92) + self.kick_surge * 0.55) * motion_scale
@@ -1017,6 +1029,9 @@ impl JokerState {
             1.0 - (-5.5 * dt).exp()
         };
         self.speed_smooth += (target_speed - self.speed_smooth) * speed_k;
+        if !active_audio && self.speed_smooth < 0.01 {
+            self.speed_smooth = 0.0;
+        }
 
         let mut hit_x = false;
         let mut hit_y = false;
