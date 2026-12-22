@@ -292,7 +292,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 struct SharedState {
     enabled: bool,
-    desired_key: String,
+    desired_raw_key: String,
+    desired_cache_key: String,
     desired_artist: String,
     desired_title: String,
     desired_duration_ms: u64,
@@ -306,7 +307,8 @@ impl Default for SharedState {
     fn default() -> Self {
         Self {
             enabled: true,
-            desired_key: String::new(),
+            desired_raw_key: String::new(),
+            desired_cache_key: String::new(),
             desired_artist: String::new(),
             desired_title: String::new(),
             desired_duration_ms: 0,
@@ -335,20 +337,36 @@ impl LyricsMonitor {
     pub fn update_track(&self, artist: &str, title: &str, duration_ms: u64, enabled: bool) {
         let a = artist.trim();
         let t = title.trim();
-        let key = if t.is_empty() {
+        let raw_key = if t.is_empty() {
             String::new()
         } else {
             format!("{}||{}", a.to_lowercase(), t.to_lowercase())
         };
+        let (norm_artist, norm_title) = normalize_track_identity(a, t);
+        let cache_key = if norm_title.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}||{}",
+                fold_cyrillic(&primary_artist(&norm_artist)),
+                fold_cyrillic(&clean_track_title(&norm_title))
+            )
+        };
         if let Ok(mut guard) = self.state.lock() {
             guard.enabled = enabled;
-            if guard.desired_key != key {
-                guard.desired_key = key;
-                guard.desired_artist = a.to_string();
-                guard.desired_title = t.to_string();
+            if guard.desired_raw_key != raw_key {
+                let same_norm = !cache_key.is_empty() && guard.desired_cache_key == cache_key;
+                guard.desired_raw_key = raw_key;
+                guard.desired_cache_key = cache_key;
+                guard.desired_artist = norm_artist;
+                guard.desired_title = norm_title;
                 guard.desired_duration_ms = duration_ms;
-                guard.active_lyrics = TrackLyrics::Empty;
-                guard.structure = LyricStructure::default();
+                if !same_norm {
+                    guard.active_lyrics = TrackLyrics::Empty;
+                    guard.structure = LyricStructure::default();
+                } else {
+                    guard.structure.track_key = guard.desired_raw_key.clone();
+                }
                 guard.structure_rev = guard.structure_rev.wrapping_add(1);
             } else if duration_ms > 0 && guard.desired_duration_ms == 0 {
                 guard.desired_duration_ms = duration_ms;
@@ -393,54 +411,113 @@ impl LyricsMonitor {
     }
 }
 
+enum FetchOutcome {
+    Found { lyrics: TrackLyrics, has_synced: bool, had_duration: bool },
+    NotFound { had_duration: bool },
+    TransientError,
+}
+
 fn worker_loop(state: Arc<Mutex<SharedState>>) {
-    let mut cache: HashMap<String, TrackLyrics> = HashMap::new();
-    let mut last_fetched_key = String::new();
+    let mut cache: HashMap<String, (TrackLyrics, bool, bool)> = HashMap::new();
+    let mut last_fetched_cache_key = String::new();
+    let mut last_fetched_had_dur = false;
+    let mut last_fetched_synced = false;
 
     loop {
         let req = state.lock().ok().and_then(|g| {
-            if !g.enabled || g.desired_key.is_empty() || g.desired_key == last_fetched_key {
+            if !g.enabled || g.desired_cache_key.is_empty() {
+                return None;
+            }
+            let has_dur = g.desired_duration_ms >= 10_000;
+            let same_key = g.desired_cache_key == last_fetched_cache_key;
+            // Retry once real duration arrives if previous attempt lacked duration and didn't find synced lyrics
+            let retry_for_dur = same_key && has_dur && !last_fetched_had_dur && !last_fetched_synced;
+            if same_key && !retry_for_dur {
                 None
             } else {
                 Some((
-                    g.desired_key.clone(),
+                    g.desired_raw_key.clone(),
+                    g.desired_cache_key.clone(),
                     g.desired_artist.clone(),
                     g.desired_title.clone(),
                     g.desired_duration_ms,
+                    retry_for_dur,
                 ))
             }
         });
 
-        let Some((key, artist, title, dur_ms)) = req else {
+        let Some((raw_key, cache_key, artist, title, dur_ms, retry_for_dur)) = req else {
             thread::sleep(Duration::from_millis(300));
             continue;
         };
 
-        last_fetched_key = key.clone();
-        let result = if let Some(cached) = cache.get(&key) {
-            cached.clone()
+        let has_dur = dur_ms >= 10_000;
+        let cached_opt = if retry_for_dur {
+            None
         } else {
-            let fetched = fetch_lrclib(&artist, &title, dur_ms);
-            if cache.len() > 64 {
-                cache.clear();
-            }
-            cache.insert(key.clone(), fetched.clone());
-            fetched
+            cache.get(&cache_key).cloned().filter(|(_, synced, had_dur)| {
+                *synced || *had_dur || !has_dur
+            })
         };
 
+        let result_opt = if let Some((lyrics, synced, had_dur)) = cached_opt {
+            Some((lyrics, synced, had_dur))
+        } else {
+            match fetch_lrclib(&artist, &title, dur_ms) {
+                FetchOutcome::Found {
+                    lyrics,
+                    has_synced,
+                    had_duration,
+                } => {
+                    if cache.len() > 96 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key.clone(), (lyrics.clone(), has_synced, had_duration));
+                    Some((lyrics, has_synced, had_duration))
+                }
+                FetchOutcome::NotFound { had_duration } => {
+                    if cache.len() > 96 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key.clone(), (TrackLyrics::Empty, false, had_duration));
+                    Some((TrackLyrics::Empty, false, had_duration))
+                }
+                FetchOutcome::TransientError => {
+                    // Do not poison cache or lock out retry on transient HTTP failure
+                    None
+                }
+            }
+        };
+
+        last_fetched_cache_key = cache_key.clone();
+        last_fetched_had_dur = has_dur;
+
+        let Some((result, synced, _)) = result_opt else {
+            // Brief backoff before allowing retry after a transient error
+            last_fetched_cache_key.clear();
+            thread::sleep(Duration::from_millis(1200));
+            continue;
+        };
+        last_fetched_synced = synced;
+
         if let Ok(mut g) = state.lock() {
-            if g.desired_key == key {
+            if g.desired_cache_key == cache_key {
                 let effective_dur = g.desired_duration_ms.max(dur_ms);
+                let struct_key = if g.desired_raw_key.is_empty() {
+                    raw_key
+                } else {
+                    g.desired_raw_key.clone()
+                };
                 let structure = match &result {
                     TrackLyrics::Synced { lines, .. } => {
-                        LyricStructure::from_synced_lines(key.clone(), lines, effective_dur)
+                        LyricStructure::from_synced_lines(struct_key.clone(), lines, effective_dur)
                     }
                     _ => LyricStructure {
-                        track_key: key.clone(),
+                        track_key: struct_key.clone(),
                         ..Default::default()
                     },
                 };
-                g.active_key = key;
+                g.active_key = struct_key;
                 g.active_lyrics = result;
                 g.structure = structure;
                 g.structure_rev = g.structure_rev.wrapping_add(1);
@@ -493,6 +570,90 @@ fn response_to_lyrics(resp: &LrcLibResponse) -> TrackLyrics {
     TrackLyrics::Empty
 }
 
+fn fold_cyrillic(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'ё' | 'Ё' => 'е',
+            other => other.to_lowercase().next().unwrap_or(other),
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_artist_noise(artist: &str) -> String {
+    let mut a = artist.trim();
+    for suffix in [" - Topic", " – Topic", " — Topic", " VEVO", "VEVO", " Official Channel", " Official"] {
+        if let Some(stripped) = a.strip_suffix(suffix) {
+            let t = stripped.trim();
+            if !t.is_empty() {
+                a = t;
+            }
+        }
+    }
+    a.to_string()
+}
+
+fn primary_artist(artist: &str) -> String {
+    let cleaned = strip_artist_noise(artist);
+    let mut cut = cleaned.len();
+    for sep in [",", ";", " feat.", " feat ", " ft.", " ft ", " featuring ", " & ", " x ", " × ", " / ", "/"] {
+        if let Some(pos) = find_ascii_ci(&cleaned, sep) {
+            if pos > 0 && pos < cut {
+                cut = pos;
+            }
+        }
+    }
+    let out = cleaned[..cut].trim();
+    if out.is_empty() {
+        cleaned
+    } else {
+        out.to_string()
+    }
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return Some(0);
+    }
+    let hb = haystack.as_bytes();
+    hb.windows(nb.len()).position(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn normalize_track_identity(artist: &str, title: &str) -> (String, String) {
+    let mut a = strip_artist_noise(artist);
+    let mut t = title.trim().to_string();
+
+    if a.is_empty() {
+        for sep in [" — ", " – ", " - "] {
+            if let Some((left, right)) = t.split_once(sep) {
+                let l = left.trim();
+                let r = right.trim();
+                if !l.is_empty() && !r.is_empty() {
+                    a = strip_artist_noise(l);
+                    t = r.to_string();
+                    break;
+                }
+            }
+        }
+    } else {
+        // Handle players like Liner/browser tabs that prepend "Artist - " onto the title
+        let a_fold = fold_cyrillic(&a);
+        for sep in [" — ", " – ", " - "] {
+            if let Some((left, right)) = t.split_once(sep) {
+                let l_fold = fold_cyrillic(left);
+                if !l_fold.is_empty() && (l_fold == a_fold || l_fold == fold_cyrillic(&primary_artist(&a))) && !right.trim().is_empty() {
+                    t = right.trim().to_string();
+                    break;
+                }
+            }
+        }
+    }
+    (a, t)
+}
+
 fn clean_track_title(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
     let mut depth_paren = 0usize;
@@ -507,18 +668,59 @@ fn clean_track_title(title: &str) -> String {
             _ => {}
         }
     }
-    let trimmed = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trimmed.is_empty() {
+    let mut cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    for marker in [" feat. ", " feat ", " ft. ", " ft "] {
+        if let Some(pos) = find_ascii_ci(&cleaned, marker) {
+            if pos > 0 {
+                cleaned = cleaned[..pos].trim().to_string();
+                break;
+            }
+        }
+    }
+    for sep in [" - ", " – ", " — "] {
+        if let Some((base, suffix)) = cleaned.rsplit_once(sep) {
+            let sl = suffix.to_lowercase();
+            let noisy = [
+                "remaster",
+                "single version",
+                "radio edit",
+                "album version",
+                "bonus track",
+                "deluxe",
+                "explicit",
+                "clean",
+                "from \"",
+                "from '",
+                "ost",
+                "soundtrack",
+                "prod.",
+                "official",
+                "music video",
+                "lyric",
+                "audio",
+                "202",
+                "201",
+                "200",
+                "199",
+            ];
+            if !base.trim().is_empty() && noisy.iter().any(|n| sl.contains(n)) {
+                cleaned = base.trim().to_string();
+                break;
+            }
+        }
+    }
+    if cleaned.is_empty() {
         title.trim().to_string()
     } else {
-        trimmed
+        cleaned
     }
 }
 
 fn tokenize_lower(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
+    fold_cyrillic(s)
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
@@ -531,10 +733,11 @@ fn score_lrclib_candidate(item: &LrcLibResponse, artist: &str, title: &str, dura
     }
 
     let mut score = 0i32;
-    let req_title = title.to_lowercase();
+    let req_title = fold_cyrillic(title);
     let req_title_tokens = tokenize_lower(&clean_track_title(title));
-    let cand_title = item.track_name.as_deref().unwrap_or("").to_lowercase();
-    let cand_title_tokens = tokenize_lower(&cand_title);
+    let cand_title_raw = item.track_name.as_deref().unwrap_or("");
+    let cand_title = fold_cyrillic(cand_title_raw);
+    let cand_title_tokens = tokenize_lower(&clean_track_title(cand_title_raw));
     if !req_title_tokens.is_empty() && !cand_title_tokens.is_empty() {
         let matched = req_title_tokens
             .iter()
@@ -542,26 +745,36 @@ fn score_lrclib_candidate(item: &LrcLibResponse, artist: &str, title: &str, dura
             .count();
         let ratio = matched as f32 / req_title_tokens.len() as f32;
         if ratio >= 0.99 {
-            score += 70;
+            score += 75;
+            if cand_title_tokens.len() == req_title_tokens.len() {
+                score += 15;
+            }
         } else if ratio >= 0.5 {
             score += 30;
         } else {
-            score -= 120;
+            score -= 140;
         }
     }
 
     let req_artist_tokens = tokenize_lower(artist);
-    let cand_artist = item.artist_name.as_deref().unwrap_or("").to_lowercase();
+    let req_primary_tokens = tokenize_lower(&primary_artist(artist));
+    let cand_artist = fold_cyrillic(item.artist_name.as_deref().unwrap_or(""));
     let cand_artist_tokens = tokenize_lower(&cand_artist);
     if !req_artist_tokens.is_empty() && !cand_artist_tokens.is_empty() {
-        let matched = req_artist_tokens
+        let prim_matched = req_primary_tokens
             .iter()
             .filter(|t| cand_artist_tokens.contains(*t))
             .count();
-        if matched > 0 {
-            score += 45;
+        let any_matched = req_artist_tokens
+            .iter()
+            .filter(|t| cand_artist_tokens.contains(*t))
+            .count();
+        if !req_primary_tokens.is_empty() && prim_matched == req_primary_tokens.len() {
+            score += 60;
+        } else if any_matched > 0 {
+            score += 42;
         } else {
-            score -= 90;
+            score -= 110;
         }
     }
 
@@ -592,13 +805,13 @@ fn score_lrclib_candidate(item: &LrcLibResponse, artist: &str, title: &str, dura
             if diff_ms <= 2_500 {
                 score += 120;
             } else if diff_ms <= 5_000 {
-                score += 75;
+                score += 80;
             } else if diff_ms <= 10_000 {
-                score += 25;
+                score += 30;
             } else if diff_ms > 30_000 {
-                score -= 200;
+                score -= 220;
             } else if diff_ms > 15_000 {
-                score -= 90;
+                score -= 100;
             }
         }
     }
@@ -621,69 +834,129 @@ fn score_lrclib_candidate(item: &LrcLibResponse, artist: &str, title: &str, dura
     score
 }
 
-fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
+fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> FetchOutcome {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
-        .user_agent("PulseScope/0.25.0 (https://github.com/Oleglog/pulsescope)")
+        .user_agent(concat!("PulseScope/", env!("CARGO_PKG_VERSION"), " (https://github.com/Oleglog/pulsescope)"))
         .build();
 
-    let mut candidates: Vec<LrcLibResponse> = Vec::new();
+    let (norm_artist, norm_title) = normalize_track_identity(artist, title);
+    let prim_artist = primary_artist(&norm_artist);
+    let cleaned_title = clean_track_title(&norm_title);
+    let had_duration = duration_ms >= 10_000;
 
-    if !artist.is_empty() {
+    let mut candidates: Vec<LrcLibResponse> = Vec::new();
+    let mut any_http_ok = false;
+
+    let try_get = |cands: &mut Vec<LrcLibResponse>, ok_flag: &mut bool, tn: &str, ar: &str| {
+        if tn.is_empty() || ar.is_empty() {
+            return;
+        }
         let mut url = format!(
             "https://lrclib.net/api/get?track_name={}&artist_name={}",
-            url_encode(title),
-            url_encode(artist),
+            url_encode(tn),
+            url_encode(ar),
         );
-        if duration_ms >= 10_000 {
+        if had_duration {
             url.push_str(&format!("&duration={}", duration_ms / 1000));
         }
-        if let Ok(resp) = agent.get(&url).call() {
-            if let Ok(parsed) = resp.into_json::<LrcLibResponse>() {
-                candidates.push(parsed);
+        match agent.get(&url).call() {
+            Ok(resp) => {
+                *ok_flag = true;
+                if let Ok(parsed) = resp.into_json::<LrcLibResponse>() {
+                    cands.push(parsed);
+                }
             }
+            Err(ureq::Error::Status(404, _)) => {
+                *ok_flag = true;
+            }
+            Err(_) => {}
         }
-    }
-
-    let query = if artist.is_empty() {
-        title.to_string()
-    } else {
-        format!("{artist} {title}")
     };
-    let search_url = format!("https://lrclib.net/api/search?q={}", url_encode(&query));
-    if let Ok(resp) = agent.get(&search_url).call() {
-        if let Ok(items) = resp.into_json::<Vec<LrcLibResponse>>() {
-            candidates.extend(items);
+
+    let try_search = |cands: &mut Vec<LrcLibResponse>, ok_flag: &mut bool, url: String| {
+        match agent.get(&url).call() {
+            Ok(resp) => {
+                *ok_flag = true;
+                if let Ok(items) = resp.into_json::<Vec<LrcLibResponse>>() {
+                    cands.extend(items);
+                }
+            }
+            Err(ureq::Error::Status(404, _)) => {
+                *ok_flag = true;
+            }
+            Err(_) => {}
+        }
+    };
+
+    // 1. Exact /api/get
+    try_get(&mut candidates, &mut any_http_ok, &norm_title, &norm_artist);
+    // 2. Cleaned title + primary artist /api/get (fixes Yandex "Artist1, Artist2" and "(Remastered)")
+    if cleaned_title != norm_title || prim_artist != norm_artist {
+        try_get(&mut candidates, &mut any_http_ok, &cleaned_title, &prim_artist);
+    }
+
+    let has_strong_synced = |cands: &[LrcLibResponse]| {
+        cands.iter().any(|c| {
+            c.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty())
+                && score_lrclib_candidate(c, &norm_artist, &norm_title, duration_ms) >= 180
+        })
+    };
+
+    // 3. Structured search by track_name + artist_name
+    if !has_strong_synced(&candidates) && !cleaned_title.is_empty() && !prim_artist.is_empty() {
+        let url = format!(
+            "https://lrclib.net/api/search?track_name={}&artist_name={}",
+            url_encode(&cleaned_title),
+            url_encode(&prim_artist),
+        );
+        try_search(&mut candidates, &mut any_http_ok, url);
+    }
+
+    // 4. Broad q search with primary artist + cleaned title
+    if !has_strong_synced(&candidates) {
+        let query = if prim_artist.is_empty() {
+            cleaned_title.clone()
+        } else {
+            format!("{prim_artist} {cleaned_title}")
+        };
+        if !query.trim().is_empty() {
+            let url = format!("https://lrclib.net/api/search?q={}", url_encode(&query));
+            try_search(&mut candidates, &mut any_http_ok, url);
         }
     }
 
-    // Retry with cleaned title (no "(feat. ...)" / "[Official Video]") if no synced match yet
-    let cleaned_title = clean_track_title(title);
-    let has_synced = candidates
+    // 5. Fallback title-only search when artist strings differ across players (translit/feat)
+    let has_any_synced = candidates
         .iter()
         .any(|c| c.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty()));
-    if !has_synced && cleaned_title != title.trim() && !cleaned_title.is_empty() {
-        let q2 = if artist.is_empty() {
-            cleaned_title
-        } else {
-            format!("{artist} {cleaned_title}")
-        };
-        let url2 = format!("https://lrclib.net/api/search?q={}", url_encode(&q2));
-        if let Ok(resp) = agent.get(&url2).call() {
-            if let Ok(items) = resp.into_json::<Vec<LrcLibResponse>>() {
-                candidates.extend(items);
-            }
+    if !has_any_synced && !prim_artist.is_empty() && !cleaned_title.is_empty() {
+        let url = format!("https://lrclib.net/api/search?q={}", url_encode(&cleaned_title));
+        try_search(&mut candidates, &mut any_http_ok, url);
+    }
+
+    candidates.sort_by_key(|c| -score_lrclib_candidate(c, &norm_artist, &norm_title, duration_ms));
+    for cand in &candidates {
+        let sc = score_lrclib_candidate(cand, &norm_artist, &norm_title, duration_ms);
+        if sc < 0 {
+            continue;
+        }
+        let lyr = response_to_lyrics(cand);
+        if !matches!(lyr, TrackLyrics::Empty) {
+            let has_synced = matches!(lyr, TrackLyrics::Synced { .. });
+            return FetchOutcome::Found {
+                lyrics: lyr,
+                has_synced,
+                had_duration,
+            };
         }
     }
 
-    candidates.sort_by_key(|c| -score_lrclib_candidate(c, artist, title, duration_ms));
-    for cand in &candidates {
-        let lyr = response_to_lyrics(cand);
-        if !matches!(lyr, TrackLyrics::Empty) {
-            return lyr;
-        }
+    if any_http_ok {
+        FetchOutcome::NotFound { had_duration }
+    } else {
+        FetchOutcome::TransientError
     }
-    TrackLyrics::Empty
 }
 
 fn parse_inline_words(raw: &str, line_start_ms: u64, offset_ms: i64) -> (String, Vec<(u64, String)>) {
@@ -1406,5 +1679,40 @@ mod tests {
             .collect();
         let st_many = LyricStructure::from_synced_lines("a||many".to_string(), &many, 130_000);
         assert_eq!(st_many.prompt_lines.len(), 40);
+    }
+
+    #[test]
+    fn normalizes_artist_title_and_cyrillic_across_players() {
+        assert_eq!(
+            normalize_track_identity("", "Артист — Песня"),
+            ("Артист".to_string(), "Песня".to_string())
+        );
+        assert_eq!(
+            normalize_track_identity("Скриптонит", "Скриптонит - Положение"),
+            ("Скриптонит".to_string(), "Положение".to_string())
+        );
+        assert_eq!(
+            primary_artist("Miyagi, Эндшпиль feat. Рем Дигга"),
+            "Miyagi".to_string()
+        );
+        assert_eq!(
+            strip_artist_noise("Artist Name - Topic"),
+            "Artist Name".to_string()
+        );
+        assert_eq!(
+            clean_track_title("Звезды (feat. Кто-то) - Remastered 2023"),
+            "Звезды".to_string()
+        );
+
+        let yo = LrcLibResponse {
+            track_name: Some("Звёзды".into()),
+            artist_name: Some("Артист".into()),
+            synced_lyrics: Some("[00:05.00] Привет".into()),
+            plain_lyrics: None,
+            duration: Some(180.0),
+            instrumental: Some(false),
+        };
+        let sc = score_lrclib_candidate(&yo, "Артист, Другой", "Звезды (Single Version)", 181_000);
+        assert!(sc >= 250, "expected strong match, got {sc}");
     }
 }

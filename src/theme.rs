@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VizMode {
     #[default]
@@ -13,8 +13,23 @@ pub enum VizMode {
     Radial,
     Particles,
     Ferrofluid,
-    Horizon,
-    Chladni,
+}
+
+impl<'de> Deserialize<'de> for VizMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer).unwrap_or_default();
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "mirror" => Self::Mirror,
+            "radial" => Self::Radial,
+            "particles" => Self::Particles,
+            "ferrofluid" => Self::Ferrofluid,
+            // Removed modes ("horizon", "chladni") and unknown values fall back to Bars
+            _ => Self::Bars,
+        })
+    }
 }
 
 impl VizMode {
@@ -24,9 +39,7 @@ impl VizMode {
             Self::Mirror => Self::Radial,
             Self::Radial => Self::Particles,
             Self::Particles => Self::Ferrofluid,
-            Self::Ferrofluid => Self::Horizon,
-            Self::Horizon => Self::Chladni,
-            Self::Chladni => Self::Bars,
+            Self::Ferrofluid => Self::Bars,
         }
     }
 
@@ -37,8 +50,6 @@ impl VizMode {
             Self::Radial => "Пульс",
             Self::Particles => "Искры",
             Self::Ferrofluid => "Ферро",
-            Self::Horizon => "Рельеф",
-            Self::Chladni => "Хладни",
         }
     }
 
@@ -49,8 +60,6 @@ impl VizMode {
             Self::Radial => "Круговой спектр с ударными волнами от басов",
             Self::Particles => "Поле неоновых частиц и мягкая волна снизу",
             Self::Ferrofluid => "Жидкий металл с бликами на саб, кик и снейр",
-            Self::Horizon => "Объёмные 3D-волны спектра с сеткой и светом",
-            Self::Chladni => "Стерео гониометр XY поверх фигур резонанса",
         }
     }
 }
@@ -317,8 +326,6 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub topmost: bool,
     #[serde(default)]
-    pub click_through: bool,
-    #[serde(default)]
     pub mini_mode: bool,
     #[serde(default)]
     pub joker_mode: bool,
@@ -372,7 +379,6 @@ impl Default for AppSettings {
             groq_api_key: String::new(),
             preferred_source: String::new(),
             topmost: true,
-            click_through: false,
             mini_mode: false,
             joker_mode: false,
             dancer_mode: false,
@@ -636,9 +642,12 @@ mod tests {
         assert_eq!(VizMode::Mirror.next(), VizMode::Radial);
         assert_eq!(VizMode::Radial.next(), VizMode::Particles);
         assert_eq!(VizMode::Particles.next(), VizMode::Ferrofluid);
-        assert_eq!(VizMode::Ferrofluid.next(), VizMode::Horizon);
-        assert_eq!(VizMode::Horizon.next(), VizMode::Chladni);
-        assert_eq!(VizMode::Chladni.next(), VizMode::Bars);
+        assert_eq!(VizMode::Ferrofluid.next(), VizMode::Bars);
+
+        for removed_mode in ["\"horizon\"", "\"chladni\"", "\"unknown\""] {
+            let m: VizMode = serde_json::from_str(removed_mode).unwrap();
+            assert_eq!(m, VizMode::Bars);
+        }
 
         assert_eq!(WindowForm::Card.next(), WindowForm::DynamicIsland);
         assert_eq!(WindowForm::DynamicIsland.next(), WindowForm::EdgeAura);
@@ -689,7 +698,6 @@ mod tests {
             groq_api_key: "test-groq-key".to_string(),
             preferred_source: "Spotify".to_string(),
             topmost: false,
-            click_through: false,
             mini_mode: true,
             joker_mode: true,
             dancer_mode: true,
@@ -705,8 +713,9 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert_eq!(loaded, s);
 
-        let legacy_json = r#"{"skin":"retrocrt","adaptive_pool":"modern","palette":"cyberpunk","speech_capsule":true,"anticipation_timeline":true,"custom_colors":{"stop_a":[1,2,3],"stop_b":[4,5,6],"stop_c":[7,8,9]}}"#;
+        let legacy_json = r#"{"mode":"horizon","click_through":true,"skin":"retrocrt","adaptive_pool":"modern","palette":"cyberpunk","speech_capsule":true,"anticipation_timeline":true,"custom_colors":{"stop_a":[1,2,3],"stop_b":[4,5,6],"stop_c":[7,8,9]}}"#;
         let legacy: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.mode, VizMode::Bars);
         assert_eq!(legacy.palette, PaletteKind::Mono);
         assert_eq!(legacy.window_form, WindowForm::Card);
     }

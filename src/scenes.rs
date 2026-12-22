@@ -1,11 +1,12 @@
 use crate::dsp::NUM_BANDS;
-use crate::render::{add_px, blend_px, pack_px, sd_round_rect, FxState, VizAiFx};
+use crate::render::{add_px, blend_px, sd_round_rect, FxState, VizAiFx};
 use crate::scene_pack::SceneReactivity;
 use crate::theme::{lerp_rgb, shade_color, CustomColors, Palette, PaletteKind};
-use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::f32::consts::{PI, TAU};
 
 pub struct SceneDrawCtx<'a> {
     pub bands: &'a [f32; NUM_BANDS],
+    #[allow(dead_code)]
     pub stereo: &'a [(f32, f32)],
     pub bass: f32,
     pub phase: f32,
@@ -351,317 +352,6 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
     }
 }
 
-/// 3D scrolling elevation landscape with true back-to-front layer occlusion, atmospheric sky glow,
-/// perspective grid lines, and smooth glowing horizon ridges.
-pub fn draw_horizon(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
-    let wf = w as f32;
-    let hf = h as f32;
-    let lift = ctx.ai.buildup * 0.06 + ctx.ai.drop * 0.04;
-    let bottom_y = (hf - 8.0 * ctx.scale_f - ctx.timeline_reserve).max(40.0);
-    let horizon_y = (bottom_y * (0.40 - lift)).clamp(28.0 * ctx.scale_f, bottom_y - 34.0);
-
-    // Smooth atmospheric sky dome glow above horizon
-    let sun_x = wf * 0.5;
-    let sun_y = horizon_y + 2.0 * ctx.scale_f;
-    let sun_r = (wf.min(bottom_y) * 0.26 + ctx.bass * 12.0 * ctx.scale_f).max(24.0);
-    let halo_r = sun_r * 2.1;
-    let sy0 = (sun_y - halo_r).floor().max(0.0) as i32;
-    let sy1 = horizon_y.ceil().min(hf - 1.0) as i32;
-    let sx0 = (sun_x - halo_r).floor().max(0.0) as i32;
-    let sx1 = (sun_x + halo_r).ceil().min(wf - 1.0) as i32;
-    let inv_halo = 1.0 / halo_r.max(1.0);
-    for y in sy0..=sy1 {
-        let dy = y as f32 - sun_y;
-        let vt = ((sun_y - y as f32) / sun_r).clamp(0.0, 1.0);
-        let core_col = lerp_rgb(ctx.pal.stop_a, ctx.pal.stop_c, vt);
-        // Soft atmospheric shimmer bands near base instead of hard cut holes
-        let band_dim = if vt < 0.42 {
-            0.78 + 0.22 * ((y as f32 / (5.5 * ctx.scale_f)).sin() * 0.5 + 0.5)
-        } else {
-            1.0
-        };
-        for x in sx0..=sx1 {
-            let dx = x as f32 - sun_x;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < sun_r {
-                let aa = (sun_r - dist).clamp(0.0, 1.0);
-                let rim = (1.0 - dist / sun_r).powf(0.55);
-                add_px(
-                    buf,
-                    w,
-                    h,
-                    x,
-                    y,
-                    lerp_rgb(core_col, (255, 240, 220), rim * 0.25),
-                    aa * band_dim * (0.36 + ctx.bass * 0.24 + ctx.ai.drop_flash * 0.18),
-                );
-            } else if dist < halo_r {
-                let g = (1.0 - dist * inv_halo).powf(2.2);
-                add_px(
-                    buf,
-                    w,
-                    h,
-                    x,
-                    y,
-                    core_col,
-                    g * (0.16 + ctx.bass * 0.14 + ctx.ai.drop_flash * 0.12),
-                );
-            }
-        }
-    }
-
-    // Subtle crisp horizon glow rule
-    let hy_i = horizon_y.round() as i32;
-    for x in 0..w {
-        let u = x as f32 / wf;
-        let env = (u * PI).sin().powf(0.6);
-        add_px(buf, w, h, x as i32, hy_i, ctx.pal.accent, env * 0.32);
-    }
-
-    // Perspective longitudinal grid lines converging toward horizon vanishing point
-    let vanish_x = wf * 0.5;
-    let grid_n = 14usize;
-    let grid_col = lerp_rgb(ctx.pal.border, ctx.pal.accent, 0.35);
-    for i in 0..=grid_n {
-        let u = i as f32 / grid_n as f32 - 0.5;
-        let bx = wf * 0.5 + u * wf * 1.45;
-        let tx = vanish_x + u * wf * 0.24;
-        draw_line_aa(buf, (w, h), (tx, horizon_y), (bx, bottom_y), grid_col, 0.14, true);
-    }
-
-    let layers = ctx.fx.horizon_rows.len().min(20);
-    if layers == 0 {
-        return;
-    }
-    const COLS: usize = 72;
-    let melody_x = ctx.ai.melody_pitch.clamp(0.06, 0.94);
-    let pad_x = wf * 0.025;
-    let span_w = (wf - pad_x * 2.0).max(20.0);
-    let bot_i = bottom_y.ceil().min(hf - 1.0) as i32;
-
-    // Back-to-front draw with solid shaded occlusion under each ridge
-    for layer in (0..layers).rev() {
-        let depth = 1.0 - (layer as f32 / layers.max(1) as f32);
-        let persp = depth.powf(1.55);
-        let base_y = horizon_y + (bottom_y - horizon_y) * persp;
-        let ridge_h = (16.0 + 48.0 * persp) * ctx.scale_f * (0.85 + ctx.ai.drop * 0.38);
-        let row_data = &ctx.fx.horizon_rows[layer];
-        let col_t = (1.0 - depth).clamp(0.0, 1.0);
-        let crest_base = ctx
-            .palette
-            .sample_base_color(ctx.custom_colors, col_t, ctx.phase);
-        let line_col = shade_color(crest_base, 0.38 + depth * 0.62);
-        let fill_top = lerp_rgb(ctx.pal.bg, crest_base, 0.14 + depth * 0.12);
-        let line_alpha = (0.30 + depth * 0.68).clamp(0.20, 0.96);
-
-        let mut ys = [base_y; COLS + 1];
-        for (c, y_slot) in ys.iter_mut().enumerate() {
-            let u = c as f32 / COLS as f32;
-            let fidx = u * (NUM_BANDS - 1) as f32;
-            let i0 = fidx.floor() as usize;
-            let i1 = (i0 + 1).min(NUM_BANDS - 1);
-            let frac = fidx - i0 as f32;
-            let amp = row_data[i0] * (1.0 - frac) + row_data[i1] * frac;
-            let peak_dist = (u - melody_x).abs();
-            let melody_ridge =
-                (-peak_dist * peak_dist * 36.0).exp() * (0.16 + ctx.ai.kick_pulse * 0.28);
-            let edge_env = (u * PI).sin().powf(0.42);
-            *y_slot = (base_y - (amp * 0.88 + melody_ridge) * ridge_h * edge_env)
-                .clamp(6.0, bottom_y);
-        }
-
-        // Occlusion fill + subtle atmospheric gradient underneath the ridge
-        let x0_i = pad_x.floor().max(0.0) as i32;
-        let x1_i = (pad_x + span_w).ceil().min(wf - 1.0) as i32;
-        for x in x0_i..=x1_i {
-            let u = ((x as f32 - pad_x) / span_w).clamp(0.0, 1.0);
-            let fc = u * COLS as f32;
-            let c0 = (fc.floor() as usize).min(COLS - 1);
-            let c1 = (c0 + 1).min(COLS);
-            let cf = fc - c0 as f32;
-            let ry = ys[c0] * (1.0 - cf) + ys[c1] * cf;
-            let y_top = ry.ceil() as i32;
-            if y_top <= bot_i {
-                let fill_span = (bot_i - y_top).max(1) as f32;
-                let fade_h = (22.0 * ctx.scale_f).min(fill_span).max(1.0);
-                for yy in y_top..=bot_i {
-                    let dy = (yy - y_top) as f32;
-                    let col = if dy < fade_h {
-                        lerp_rgb(fill_top, ctx.pal.bg, dy / fade_h)
-                    } else {
-                        ctx.pal.bg
-                    };
-                    let idx = yy as usize * w + x as usize;
-                    buf[idx] = pack_px(col.0, col.1, col.2);
-                }
-            }
-        }
-
-        // Crisp glowing ridge silhouette line
-        let mut prev_pt = (pad_x, ys[0]);
-        for (c, &yv) in ys.iter().enumerate().skip(1) {
-            let u = c as f32 / COLS as f32;
-            let cur_pt = (pad_x + u * span_w, yv);
-            draw_line_aa(buf, (w, h), prev_pt, cur_pt, line_col, line_alpha, false);
-            if depth > 0.35 {
-                draw_line_aa(
-                    buf,
-                    (w, h),
-                    (prev_pt.0, prev_pt.1 + 1.0),
-                    (cur_pt.0, cur_pt.1 + 1.0),
-                    crest_base,
-                    line_alpha * 0.30,
-                    true,
-                );
-            }
-            prev_pt = cur_pt;
-        }
-    }
-}
-
-/// Precision stereo XY vectorscope (L/R goniometer) layered over smooth Gaussian Chladni resonance contours.
-pub fn draw_chladni(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
-    let wf = w as f32;
-    let hf = h as f32;
-    let avail_h = (hf - ctx.timeline_reserve).max(60.0);
-    let cx = wf * 0.5;
-    let cy = avail_h * 0.54;
-    let min_dim = wf.min(avail_h);
-    let half = (min_dim * 0.41).max(28.0);
-
-    let n = ctx.fx.chladni_n;
-    let m = ctx.fx.chladni_m;
-    let x0 = ((cx - half).floor() as i32).max(0) as usize;
-    let x1 = ((cx + half).ceil() as i32).min(w as i32 - 1).max(0) as usize;
-    let y0 = ((cy - half).floor() as i32).max(0) as usize;
-    let y1 = ((cy + half).ceil() as i32).min(h as i32 - 1).max(0) as usize;
-
-    let shift = ctx.phase * 0.22 + ctx.ai.chord_shift * 0.25 * ctx.reactivity.chord_hue_shift;
-    let base_col = ctx.palette.sample_base_color(
-        ctx.custom_colors,
-        (0.35 + shift.sin() * 0.25).rem_euclid(1.0),
-        ctx.phase,
-    );
-    let line_w = 0.095 + ctx.bass * 0.07 + ctx.ai.drop * 0.05;
-    let inv_w2 = 1.0 / (line_w * line_w).max(0.001);
-
-    // Precompute 1D cosine LUTs along X and Y (fast full-resolution step=1, zero blockiness)
-    let span_x = x1.saturating_sub(x0) + 1;
-    let span_y = y1.saturating_sub(y0) + 1;
-    let mut cnx_n = vec![0.0f32; span_x];
-    let mut cnx_m = vec![0.0f32; span_x];
-    let mut cny_n = vec![0.0f32; span_y];
-    let mut cny_m = vec![0.0f32; span_y];
-    let mut nx_sq = vec![0.0f32; span_x];
-    let mut ny_sq = vec![0.0f32; span_y];
-
-    for i in 0..span_x {
-        let nx = ((x0 + i) as f32 + 0.5 - cx) / half;
-        nx_sq[i] = nx * nx;
-        cnx_n[i] = (n * PI * nx).cos();
-        cnx_m[i] = (m * PI * nx).cos();
-    }
-    for j in 0..span_y {
-        let ny = ((y0 + j) as f32 + 0.5 - cy) / half;
-        ny_sq[j] = ny * ny;
-        cny_n[j] = (n * PI * ny).cos();
-        cny_m[j] = (m * PI * ny).cos();
-    }
-
-    let gain_c = 0.26 + ctx.bass * 0.22 + ctx.ai.drop_flash * 0.20;
-    for j in 0..span_y {
-        let ry2 = ny_sq[j];
-        let yn = cny_n[j];
-        let ym = cny_m[j];
-        let py = (y0 + j) as i32;
-        for i in 0..span_x {
-            let rad2 = nx_sq[i] + ry2;
-            if rad2 <= 1.0 {
-                let f = cnx_n[i] * ym - cnx_m[i] * yn;
-                let g = (-f * f * inv_w2).exp();
-                if g > 0.04 {
-                    let fade = (1.0 - rad2).powf(0.65);
-                    add_px(buf, w, h, (x0 + i) as i32, py, base_col, g * fade * gain_c);
-                }
-            }
-        }
-    }
-
-    // Continuous smooth goniometer reticle + crosshairs + cardinal ticks + L/R 45 deg axes
-    let reticle_col = lerp_rgb(ctx.pal.border, ctx.pal.accent, 0.34);
-    draw_circle_outline_aa(buf, (w, h), (cx, cy), half, 0.85 * ctx.scale_f, reticle_col, 0.45, false);
-    draw_circle_outline_aa(buf, (w, h), (cx, cy), half * 0.55, 0.55 * ctx.scale_f, reticle_col, 0.16, false);
-
-    let diag = half * FRAC_1_SQRT_2;
-    draw_line_aa(buf, (w, h), (cx - diag, cy - diag), (cx + diag, cy + diag), reticle_col, 0.18, true);
-    draw_line_aa(buf, (w, h), (cx - diag, cy + diag), (cx + diag, cy - diag), reticle_col, 0.18, true);
-    draw_line_aa(buf, (w, h), (cx - half, cy), (cx + half, cy), reticle_col, 0.16, true);
-    draw_line_aa(buf, (w, h), (cx, cy - half), (cx, cy + half), reticle_col, 0.16, true);
-    for a in [0.0f32, PI * 0.5, PI, PI * 1.5] {
-        let tx0 = cx + a.cos() * (half - 4.0 * ctx.scale_f);
-        let ty0 = cy + a.sin() * (half - 4.0 * ctx.scale_f);
-        let tx1 = cx + a.cos() * (half + 3.0 * ctx.scale_f);
-        let ty1 = cy + a.sin() * (half + 3.0 * ctx.scale_f);
-        draw_line_aa(buf, (w, h), (tx0, ty0), (tx1, ty1), ctx.pal.accent, 0.55, false);
-    }
-
-    // Wide-window flanking stereo L/R balance arcs so wide frames look engineered, not empty
-    if wf > avail_h * 1.55 && ctx.stereo.len() >= 2 {
-        let mut l_rms = 0.0f32;
-        let mut r_rms = 0.0f32;
-        let step = (ctx.stereo.len() / 64).max(1);
-        let mut cnt = 0usize;
-        for &(l, r) in ctx.stereo.iter().step_by(step) {
-            l_rms += l * l;
-            r_rms += r * r;
-            cnt += 1;
-        }
-        let inv_n = 1.0 / cnt.max(1) as f32;
-        let l_lvl = (l_rms * inv_n).sqrt().clamp(0.0, 1.0);
-        let r_lvl = (r_rms * inv_n).sqrt().clamp(0.0, 1.0);
-        for (side, lvl, col) in [(-1.0f32, l_lvl, ctx.pal.stop_a), (1.0f32, r_lvl, ctx.pal.stop_c)] {
-            let arc_x = cx + side * (half + 26.0 * ctx.scale_f);
-            let max_h = half * 0.72;
-            let bar_h = (lvl * max_h).max(6.0 * ctx.scale_f);
-            for dy in 0..=max_h.round() as i32 {
-                let d = dy as f32;
-                let a = if d <= bar_h { 0.75 } else { 0.14 };
-                let c = if d <= bar_h { col } else { reticle_col };
-                let px = (arc_x + side * ((d / max_h) * 8.0 * ctx.scale_f)).round() as i32;
-                blend_px(buf, w, h, px, (cy - d).round() as i32, c, a);
-                blend_px(buf, w, h, px, (cy + d).round() as i32, c, a);
-                blend_px(buf, w, h, px + side as i32, (cy - d).round() as i32, c, a * 0.6);
-                blend_px(buf, w, h, px + side as i32, (cy + d).round() as i32, c, a * 0.6);
-            }
-        }
-    }
-
-    // Phosphor-style dual-layer real stereo XY Lissajous trace
-    if ctx.stereo.len() >= 2 {
-        let gain = half * (1.28 + ctx.bass * 0.42);
-        let trail_col = ctx.pal.stop_c;
-        let core_col = lerp_rgb(ctx.pal.accent, (255, 255, 255), 0.45);
-        let mut prev: Option<(f32, f32)> = None;
-        let stride = (ctx.stereo.len() / 240).max(1);
-        let total = (ctx.stereo.len() / stride).max(1) as f32;
-        for (i, &(l, r)) in ctx.stereo.iter().step_by(stride).enumerate() {
-            let side_v = (l - r) * FRAC_1_SQRT_2;
-            let mid_v = (l + r) * FRAC_1_SQRT_2;
-            let px = (cx + side_v * gain).clamp(cx - half + 2.0, cx + half - 2.0);
-            let py = (cy - mid_v * gain).clamp(cy - half + 2.0, cy + half - 2.0);
-            if let Some(p0) = prev {
-                let age = (i as f32 / total).clamp(0.0, 1.0);
-                let halo_a = 0.08 + age * age * 0.30;
-                draw_line_aa(buf, (w, h), p0, (px, py), trail_col, halo_a, true);
-                draw_line_aa(buf, (w, h), (p0.0, p0.1 + 0.8), (px, py + 0.8), trail_col, halo_a * 0.45, true);
-                let head_col = lerp_rgb(ctx.pal.accent, core_col, age);
-                draw_line_aa(buf, (w, h), p0, (px, py), head_col, 0.22 + age * 0.72, true);
-            }
-            prev = Some((px, py));
-        }
-    }
-}
-
 /// Subtle micro-weather atmosphere overlay (calm mist/rain, buildup embers, drop flash arc).
 pub fn draw_atmosphere(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
     let intensity = ctx.reactivity.atmosphere_intensity;
@@ -842,12 +532,12 @@ pub fn draw_default_frame_highlight(
     }
 }
 
-/// Polished ultra-thin Edge Aura ribbon anchored above taskbar (programmatic Ambilight).
+/// Vibrant Edge Aura ribbon anchored above the taskbar (programmatic Ambilight).
 pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
     buf.fill(0);
     let wf = w as f32;
     let hf = h as f32;
-    let pulse = (0.48 + ctx.bass * 0.42 + ctx.ai.drop * 0.30 + ctx.ai.drop_flash * 0.42).clamp(0.0, 1.0);
+    let pulse = (0.68 + ctx.bass * 0.48 + ctx.ai.kick_pulse * 0.28 + ctx.ai.drop * 0.35 + ctx.ai.drop_flash * 0.45).clamp(0.0, 1.25);
     let dur = ctx.ai.track_dur_ms.max(1) as f32;
     let play_u = (ctx.ai.track_pos_ms as f32 / dur).clamp(0.0, 1.0);
 
@@ -859,20 +549,33 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
         let i1 = (i0 + 1).min(NUM_BANDS - 1);
         let frac = fidx - i0 as f32;
         let amp = ctx.bands[i0] * (1.0 - frac) + ctx.bands[i1] * frac;
-        let col = ctx.palette.sample_base_color(ctx.custom_colors, u, ctx.phase);
+
+        // Animated gradient drift & shimmer along the bottom ribbon
+        let drift = (u + ctx.phase * 0.045).rem_euclid(1.0);
+        let shimmer = 0.86
+            + 0.14 * (u * 13.0 - ctx.phase * 2.6).sin()
+            + 0.08 * (u * 27.0 + ctx.phase * 3.4).sin();
+        let col = ctx.palette.sample_base_color(ctx.custom_colors, drift, ctx.phase);
         let d_play = (u - play_u).abs();
-        let play_glow = (-d_play * d_play * 1600.0).exp() * 0.42;
-        let played_floor = if u <= play_u { 0.14 } else { 0.0 };
-        let inten = ((0.20 + amp * 0.78 + played_floor) * pulse + play_glow).clamp(0.0, 1.0);
-        let col_mix = lerp_rgb(col, (255, 240, 200), (play_glow * 0.7).clamp(0.0, 0.8));
+        let play_glow = (-d_play * d_play * 1100.0).exp() * 0.62;
+        let played_floor = if u <= play_u { 0.24 } else { 0.06 };
+        let inten = (((0.34 + amp * 0.92 + played_floor) * pulse * shimmer) + play_glow).clamp(0.0, 1.0);
+        let col_mix = lerp_rgb(col, (255, 245, 225), (play_glow * 0.72 + amp * 0.18).clamp(0.0, 0.82));
 
         for y in 0..h {
             let v = (y as f32 + 0.5) / hf;
-            let cov = (v * v * inten).clamp(0.0, 1.0);
+            // Richer vertical falloff so the ribbon glows clearly instead of hiding in the last 3 px
+            let core_boost = if v > 0.82 { ((v - 0.82) / 0.18) * 0.35 } else { 0.0 };
+            let cov = (v.powf(1.28) * inten + core_boost * pulse * 0.45).clamp(0.0, 1.0);
+            let px_col = if v > 0.88 {
+                lerp_rgb(col_mix, (255, 255, 255), ((v - 0.88) / 0.12) * 0.42)
+            } else {
+                col_mix
+            };
             let a = (cov * 255.0).round() as u32;
-            let pr = (col_mix.0 as f32 * cov).round() as u32;
-            let pg = (col_mix.1 as f32 * cov).round() as u32;
-            let pb = (col_mix.2 as f32 * cov).round() as u32;
+            let pr = (px_col.0 as f32 * cov).round() as u32;
+            let pg = (px_col.1 as f32 * cov).round() as u32;
+            let pb = (px_col.2 as f32 * cov).round() as u32;
             buf[y * w + x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
         }
     }
@@ -951,7 +654,7 @@ mod tests {
     fn upgraded_scenes_skins_and_timeline_render_cleanly() {
         let w = 520usize;
         let h = 220usize;
-        let mut buf = vec![pack_px(10, 12, 18); w * h];
+        let mut buf = vec![0xFF0A_0C12; w * h];
         let bands = [0.55f32; NUM_BANDS];
         let stereo: Vec<(f32, f32)> = (0..256)
             .map(|i| {
@@ -959,13 +662,10 @@ mod tests {
                 (t.sin() * 0.6, (t + 0.9).sin() * 0.6)
             })
             .collect();
-        let mut fx = FxState::new();
-        fx.push_horizon_snapshot(&bands);
+        let fx = FxState::new();
         let ctx = sample_ctx(&bands, &stereo, &fx);
 
         draw_ferrofluid(&mut buf, w, h, &ctx);
-        draw_horizon(&mut buf, w, h, &ctx);
-        draw_chladni(&mut buf, w, h, &ctx);
         draw_atmosphere(&mut buf, w, h, &ctx);
         draw_instrumental_bloom(&mut buf, (w, h), (260.0, 90.0), 1.0, 1.0, ctx.pal, 0.8);
         draw_default_frame_highlight(&mut buf, w, h, &ctx);

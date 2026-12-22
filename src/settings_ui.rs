@@ -1,8 +1,10 @@
 use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
 use crate::theme::{
-    lerp_rgb, rgb, DancerKind, DancerSide, PaletteKind, SttProvider, VizMode, WindowForm,
+    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, PaletteKind, SttProvider, VizMode,
+    WindowForm,
 };
 use crate::ui;
+use crate::updater::{self, UpdateStatus};
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
@@ -29,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
-const BASE_W: i32 = 440;
+const BASE_W: i32 = 496;
 const BASE_H: i32 = 656;
 
 const BG_TOP: (u8, u8, u8) = (9, 9, 11);
@@ -68,6 +70,9 @@ enum HoverTarget {
     Form(usize),
     ResetIslandBtn,
     SourceBox,
+    UpdateCheckBtn,
+    UpdateInstallBtn,
+    UpdateOpenPageBtn,
     ExitBtn,
 }
 
@@ -78,6 +83,7 @@ struct VisibleFlags {
     lyrics_on: bool,
     stt_on: bool,
     form: WindowForm,
+    update_ready: bool,
 }
 
 fn hit_hover(
@@ -155,7 +161,7 @@ fn hit_hover(
                 }
             }
         }
-        _ => {
+        4 => {
             for (i, r) in lay.forms.iter().enumerate() {
                 if r.contains(x, y) {
                     return HoverTarget::Form(i);
@@ -169,6 +175,17 @@ fn hit_hover(
             }
             if lay.exit_btn.contains(x, y) {
                 return HoverTarget::ExitBtn;
+            }
+        }
+        _ => {
+            if lay.update_check_btn.contains(x, y) {
+                return HoverTarget::UpdateCheckBtn;
+            }
+            if vis.update_ready && lay.update_install_btn.contains(x, y) {
+                return HoverTarget::UpdateInstallBtn;
+            }
+            if lay.update_open_btn.contains(x, y) {
+                return HoverTarget::UpdateOpenPageBtn;
             }
         }
     }
@@ -219,10 +236,10 @@ struct TabLayout {
     header_h: i32,
     close_btn: BoxRc,
     tab_bar: BoxRc,
-    tabs: [BoxRc; 5],
+    tabs: [BoxRc; 6],
     // Tab 0: Scene
     mode_card: BoxRc,
-    modes: [BoxRc; 7],
+    modes: [BoxRc; 5],
     mode_desc_rc: BoxRc,
     tog_adaptive: BoxRc,
     adaptive_sub_rc: BoxRc,
@@ -280,9 +297,17 @@ struct TabLayout {
     win_card: BoxRc,
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
-    tog_ct: BoxRc,
     tog_autohide: BoxRc,
     exit_btn: BoxRc,
+    // Tab 5: Updates
+    update_card: BoxRc,
+    update_ver_rc: BoxRc,
+    update_status_rc: BoxRc,
+    update_notes_rc: BoxRc,
+    update_check_btn: BoxRc,
+    update_install_btn: BoxRc,
+    update_open_btn: BoxRc,
+    update_hint_rc: BoxRc,
 }
 
 impl TabLayout {
@@ -307,38 +332,36 @@ impl TabLayout {
             b: header_h + s(34),
         };
         let tab_pad = s(3);
-        let tw = (inner - tab_pad * 2) / 5;
+        let tw = (inner - tab_pad * 2) / 6;
         let tabs = [
             BoxRc { l: tab_bar.l + tab_pad, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw, b: tab_bar.b - tab_pad },
             BoxRc { l: tab_bar.l + tab_pad + tw, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 2, b: tab_bar.b - tab_pad },
             BoxRc { l: tab_bar.l + tab_pad + tw * 2, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 3, b: tab_bar.b - tab_pad },
             BoxRc { l: tab_bar.l + tab_pad + tw * 3, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 4, b: tab_bar.b - tab_pad },
-            BoxRc { l: tab_bar.l + tab_pad + tw * 4, t: tab_bar.t + tab_pad, r: tab_bar.r - tab_pad, b: tab_bar.b - tab_pad },
+            BoxRc { l: tab_bar.l + tab_pad + tw * 4, t: tab_bar.t + tab_pad, r: tab_bar.l + tab_pad + tw * 5, b: tab_bar.b - tab_pad },
+            BoxRc { l: tab_bar.l + tab_pad + tw * 5, t: tab_bar.t + tab_pad, r: tab_bar.r - tab_pad, b: tab_bar.b - tab_pad },
         ];
 
         let top = tab_bar.b + s(12);
         let m_inner = inner - s(24);
         let mx = pad + s(12);
-        let m4w = (m_inner - gap * 3) / 4;
+        let m5w = (m_inner - gap * 4) / 5;
         let m3w = (m_inner - gap * 2) / 3;
         let hw = (m_inner - gap) / 2;
 
-        // Tab 0: Scene (unified mode selector + 15s Auto + atmosphere & opacity)
-        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(220) };
+        // Tab 0: Scene (single clean row of 5 modes + 15s Auto + atmosphere & opacity)
+        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(178) };
         let my1 = mode_card.t + s(34);
-        let my2 = my1 + s(42);
         let modes = [
-            BoxRc { l: mx, t: my1, r: mx + m4w, b: my1 + s(34) },
-            BoxRc { l: mx + m4w + gap, t: my1, r: mx + m4w * 2 + gap, b: my1 + s(34) },
-            BoxRc { l: mx + (m4w + gap) * 2, t: my1, r: mx + m4w * 3 + gap * 2, b: my1 + s(34) },
-            BoxRc { l: mx + (m4w + gap) * 3, t: my1, r: mx + m_inner, b: my1 + s(34) },
-            BoxRc { l: mx, t: my2, r: mx + m3w, b: my2 + s(34) },
-            BoxRc { l: mx + m3w + gap, t: my2, r: mx + m3w * 2 + gap, b: my2 + s(34) },
-            BoxRc { l: mx + (m3w + gap) * 2, t: my2, r: mx + m_inner, b: my2 + s(34) },
+            BoxRc { l: mx, t: my1, r: mx + m5w, b: my1 + s(34) },
+            BoxRc { l: mx + m5w + gap, t: my1, r: mx + m5w * 2 + gap, b: my1 + s(34) },
+            BoxRc { l: mx + (m5w + gap) * 2, t: my1, r: mx + m5w * 3 + gap * 2, b: my1 + s(34) },
+            BoxRc { l: mx + (m5w + gap) * 3, t: my1, r: mx + m5w * 4 + gap * 3, b: my1 + s(34) },
+            BoxRc { l: mx + (m5w + gap) * 4, t: my1, r: mx + m_inner, b: my1 + s(34) },
         ];
-        let mode_desc_rc = BoxRc { l: mx, t: my2 + s(42), r: mx + m_inner, b: my2 + s(60) };
-        let tog_adaptive = BoxRc { l: mx, t: mode_card.t + s(158), r: mx + m_inner, b: mode_card.t + s(186) };
-        let adaptive_sub_rc = BoxRc { l: mx, t: tog_adaptive.b + s(2), r: mx + m_inner, b: mode_card.b - s(12) };
+        let mode_desc_rc = BoxRc { l: mx, t: my1 + s(42), r: mx + m_inner, b: my1 + s(60) };
+        let tog_adaptive = BoxRc { l: mx, t: mode_card.t + s(116), r: mx + m_inner, b: mode_card.t + s(144) };
+        let adaptive_sub_rc = BoxRc { l: mx, t: tog_adaptive.b + s(2), r: mx + m_inner, b: mode_card.b - s(10) };
 
         let extras_card = BoxRc { l: pad, t: mode_card.b + s(14), r: pad + inner, b: mode_card.b + s(158) };
         let tog_atmosphere = BoxRc { l: mx, t: extras_card.t + s(34), r: mx + m_inner, b: extras_card.t + s(64) };
@@ -424,14 +447,23 @@ impl TabLayout {
         let tog_dock = BoxRc { l: mx, t: form_desc_rc.b + s(8), r: mx + m_inner, b: form_desc_rc.b + s(42) };
         let reset_island_btn = tog_dock;
 
-        let win_card = BoxRc { l: pad, t: spatial_card.b + s(14), r: pad + inner, b: spatial_card.b + s(180) };
+        let win_card = BoxRc { l: pad, t: spatial_card.b + s(14), r: pad + inner, b: spatial_card.b + s(148) };
         let wy = win_card.t + s(34);
         let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(28) };
         let tog_topmost = BoxRc { l: mx, t: wy + s(32), r: mx + m_inner, b: wy + s(60) };
-        let tog_ct = BoxRc { l: mx, t: wy + s(64), r: mx + m_inner, b: wy + s(92) };
-        let tog_autohide = BoxRc { l: mx, t: wy + s(96), r: mx + m_inner, b: wy + s(124) };
+        let tog_autohide = BoxRc { l: mx, t: wy + s(64), r: mx + m_inner, b: wy + s(92) };
 
         let exit_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
+
+        // Tab 5: Updates from GitHub Releases
+        let update_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(248) };
+        let update_ver_rc = BoxRc { l: mx, t: update_card.t + s(36), r: mx + m_inner, b: update_card.t + s(64) };
+        let update_status_rc = BoxRc { l: mx, t: update_ver_rc.b + s(4), r: mx + m_inner, b: update_ver_rc.b + s(28) };
+        let update_notes_rc = BoxRc { l: mx, t: update_status_rc.b + s(6), r: mx + m_inner, b: update_status_rc.b + s(54) };
+        let update_check_btn = BoxRc { l: mx, t: update_notes_rc.b + s(12), r: mx + hw, b: update_notes_rc.b + s(48) };
+        let update_install_btn = BoxRc { l: mx + hw + gap, t: update_notes_rc.b + s(12), r: mx + m_inner, b: update_notes_rc.b + s(48) };
+        let update_open_btn = BoxRc { l: mx, t: update_check_btn.b + s(10), r: mx + m_inner, b: update_check_btn.b + s(44) };
+        let update_hint_rc = BoxRc { l: pad, t: update_card.b + s(14), r: pad + inner, b: update_card.b + s(38) };
 
         Self {
             pad,
@@ -494,9 +526,16 @@ impl TabLayout {
             win_card,
             tog_mini,
             tog_topmost,
-            tog_ct,
             tog_autohide,
             exit_btn,
+            update_card,
+            update_ver_rc,
+            update_status_rc,
+            update_notes_rc,
+            update_check_btn,
+            update_install_btn,
+            update_open_btn,
+            update_hint_rc,
         }
     }
 }
@@ -573,6 +612,8 @@ struct SettingsState {
     hover: HoverTarget,
     tog_anim: [f32; 19],
     drag: DragTarget,
+    last_cover_rgb: CustomColors,
+    last_update_rev: u64,
 }
 
 impl SettingsState {
@@ -600,6 +641,12 @@ impl SettingsState {
                 1.0, 0.0, 1.0, 1.0, 1.0, 0.0,
             ],
             drag: DragTarget::None,
+            last_cover_rgb: CustomColors {
+                stop_a: (124, 58, 237),
+                stop_b: (56, 189, 248),
+                stop_c: (52, 211, 153),
+            },
+            last_update_rev: 0,
         }
     }
 }
@@ -897,8 +944,6 @@ unsafe fn present_settings() {
             VizMode::Radial,
             VizMode::Particles,
             VizMode::Ferrofluid,
-            VizMode::Horizon,
-            VizMode::Chladni,
         ];
         let form_vals = [
             WindowForm::Card,
@@ -917,7 +962,7 @@ unsafe fn present_settings() {
                     let bcol = if on { ACCENT } else { BORDER };
                     fill_round(buf, uw, uh, lay.modes[i], fill, bcol, sc(8));
                 }
-                let mdiv_y = lay.mode_card.t + scale(148, cur.dpi);
+                let mdiv_y = lay.mode_card.t + scale(106, cur.dpi);
                 for x in lay.tog_adaptive.l..=lay.tog_adaptive.r {
                     blend_px(buf, uw, uh, x, mdiv_y, BORDER, 0.72);
                 }
@@ -1028,7 +1073,7 @@ unsafe fn present_settings() {
                     fill_round(buf, uw, uh, lay.clear_key_btn, if chov { EXIT_BG_HOVER } else { EXIT_BG }, EXIT_BORDER, sc(8));
                 }
             }
-            _ => {
+            4 => {
                 // Source card
                 fill_round(buf, uw, uh, lay.source_card, CARD_BG, BORDER, sc(12));
                 let sh = cur.hover == HoverTarget::SourceBox;
@@ -1056,15 +1101,47 @@ unsafe fn present_settings() {
                     WindowForm::EdgeAura => {}
                 }
 
-                // Window behavior card
+                // Window behavior card (3 toggles)
                 fill_round(buf, uw, uh, lay.win_card, CARD_BG, BORDER, sc(12));
                 draw_toggle_anim(buf, uw, uh, lay.tog_mini, cur.tog_anim[1], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_topmost, cur.tog_anim[2], cur.dpi);
-                draw_toggle_anim(buf, uw, uh, lay.tog_ct, cur.tog_anim[3], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_autohide, cur.tog_anim[11], cur.dpi);
 
                 let ehov = cur.hover == HoverTarget::ExitBtn;
                 fill_round(buf, uw, uh, lay.exit_btn, if ehov { EXIT_BG_HOVER } else { EXIT_BG }, EXIT_BORDER, sc(8));
+            }
+            _ => {
+                // Updates tab
+                let snap = updater::snapshot();
+                let ready = matches!(snap.status, UpdateStatus::Available { .. });
+                fill_round(buf, uw, uh, lay.update_card, CARD_BG, BORDER, sc(12));
+                let chov = cur.hover == HoverTarget::UpdateCheckBtn;
+                fill_round(
+                    buf,
+                    uw,
+                    uh,
+                    lay.update_check_btn,
+                    if chov { PILL_HOVER } else { PILL_BG },
+                    if chov { ACCENT } else { BORDER },
+                    sc(8),
+                );
+                let ihov = ready && cur.hover == HoverTarget::UpdateInstallBtn;
+                let (ifill, ibord) = if ready {
+                    (ACCENT, if ihov { TEXT_PRI } else { ACCENT })
+                } else {
+                    (PILL_BG, BORDER)
+                };
+                fill_round(buf, uw, uh, lay.update_install_btn, ifill, ibord, sc(8));
+                let ohov = cur.hover == HoverTarget::UpdateOpenPageBtn;
+                fill_round(
+                    buf,
+                    uw,
+                    uh,
+                    lay.update_open_btn,
+                    if ohov { PILL_HOVER } else { PILL_BG },
+                    if ohov { BORDER_STRONG } else { BORDER },
+                    sc(8),
+                );
             }
         }
 
@@ -1132,7 +1209,7 @@ unsafe fn present_settings() {
         );
         draw_text(surf.dc, cur.font_semi, "×", lay.close_btn.to_rect(), TEXT_PRI, DT_CENTER);
 
-        let tab_names = ["Сцена", "Цвет", "Герои", "Текст", "Окно"];
+        let tab_names = ["Сцена", "Цвет", "Герои", "Текст", "Окно", "Обновления"];
         for (i, name) in tab_names.iter().enumerate() {
             let on = cur.active_tab == i;
             draw_text(
@@ -1149,7 +1226,7 @@ unsafe fn present_settings() {
             0 => {
                 draw_text(surf.dc, cur.font_small, "Режим", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(8, cur.dpi), right: lay.mode_card.r - scale(56, cur.dpi), bottom: lay.mode_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 if let Some(rc) = kbd_mode {
-                    draw_text(surf.dc, cur.font_mono, "1–7", rc.to_rect(), TEXT_MUTED, DT_CENTER);
+                    draw_text(surf.dc, cur.font_mono, "1–5", rc.to_rect(), TEXT_MUTED, DT_CENTER);
                 }
                 for (i, &m) in mode_vals.iter().enumerate() {
                     let on = !settings.adaptive_mood && settings.mode == m;
@@ -1314,7 +1391,7 @@ unsafe fn present_settings() {
                 let hint = ui::intel_status_label();
                 draw_text(surf.dc, cur.font_small, &hint, lay.intel_status_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
-            _ => {
+            4 => {
                 draw_text(surf.dc, cur.font_small, "Источник трека", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 let src_text = if settings.preferred_source.is_empty() {
                     "Авто (видимое окно)"
@@ -1344,17 +1421,85 @@ unsafe fn present_settings() {
                         draw_text(surf.dc, cur.font_small, "Вернуть остров в верхний центр", lay.reset_island_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                     }
                     WindowForm::EdgeAura => {
-                        draw_text(surf.dc, cur.font_small, "Наведите на полосу, чтобы увидеть трек и время", lay.tog_dock.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                        draw_text(surf.dc, cur.font_small, "Наведите на полосу: трек, время и кнопки управления", lay.tog_dock.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                     }
                 }
 
                 draw_text(surf.dc, cur.font_small, "Поведение окна", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(8, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер) [F]", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Поверх всех окон [T]", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Сквозные клики", RECT { left: lay.tog_ct.l, top: lay.tog_ct.t, right: lay.tog_ct.r - scale(48, cur.dpi), bottom: lay.tog_ct.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Скрывать в полноэкранных играх", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
                 draw_text(surf.dc, cur.font_semi, "Выход из PulseScope", lay.exit_btn.to_rect(), EXIT_TEXT, DT_CENTER);
+            }
+            _ => {
+                let snap = updater::snapshot();
+                draw_text(surf.dc, cur.font_small, "Обновления GitHub (Oleglog/pulsescope)", RECT { left: lay.update_card.l + scale(12, cur.dpi), top: lay.update_card.t + scale(8, cur.dpi), right: lay.update_card.r - scale(12, cur.dpi), bottom: lay.update_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_mono, &format!("Текущая версия: v{}", snap.current), lay.update_ver_rc.to_rect(), TEXT_PRI, DT_LEFT);
+
+                let (status_line, notes_line, status_col, install_lbl, install_fg) = match &snap.status {
+                    UpdateStatus::Idle => (
+                        "Нажмите «Проверить», чтобы найти новый релиз".to_string(),
+                        String::new(),
+                        TEXT_MUTED,
+                        "Скачать и обновить".to_string(),
+                        TEXT_MUTED,
+                    ),
+                    UpdateStatus::Checking => (
+                        "Проверка последнего релиза на GitHub…".to_string(),
+                        String::new(),
+                        TEXT_PRI,
+                        "Проверка…".to_string(),
+                        TEXT_MUTED,
+                    ),
+                    UpdateStatus::UpToDate { latest } => (
+                        format!("Установлена актуальная версия (v{latest})"),
+                        String::new(),
+                        TEXT_PRI,
+                        "Обновлений нет".to_string(),
+                        TEXT_MUTED,
+                    ),
+                    UpdateStatus::Available { latest, notes, asset_size, .. } => {
+                        let mb = *asset_size as f32 / (1024.0 * 1024.0);
+                        (
+                            format!("Доступно обновление: v{latest} ({mb:.1} МБ)"),
+                            notes.clone(),
+                            TEXT_PRI,
+                            "Скачать и обновить".to_string(),
+                            TEXT_DARK,
+                        )
+                    }
+                    UpdateStatus::Downloading { latest, pct } => (
+                        format!("Загрузка v{latest}: {pct}%"),
+                        "После проверки SHA256 приложение перезапустится автоматически".to_string(),
+                        TEXT_PRI,
+                        format!("Загрузка {pct}%"),
+                        TEXT_MUTED,
+                    ),
+                    UpdateStatus::Installing { latest } => (
+                        format!("Установка v{latest} и перезапуск…"),
+                        String::new(),
+                        TEXT_PRI,
+                        "Перезапуск…".to_string(),
+                        TEXT_MUTED,
+                    ),
+                    UpdateStatus::Error(err) => (
+                        format!("Ошибка: {err}"),
+                        String::new(),
+                        EXIT_TEXT,
+                        "Повторить позже".to_string(),
+                        TEXT_MUTED,
+                    ),
+                };
+
+                draw_text(surf.dc, cur.font_semi, &status_line, lay.update_status_rc.to_rect(), status_col, DT_LEFT | DT_END_ELLIPSIS);
+                if !notes_line.is_empty() {
+                    draw_text(surf.dc, cur.font_small, &notes_line, lay.update_notes_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                }
+                draw_text(surf.dc, cur.font_semi, "Проверить", lay.update_check_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_text(surf.dc, cur.font_semi, &install_lbl, lay.update_install_btn.to_rect(), install_fg, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Открыть страницу релизов GitHub", lay.update_open_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_text(surf.dc, cur.font_small, "Перед заменой проверяется SHA256 и создаётся копия .bak", lay.update_hint_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
         }
 
@@ -1387,6 +1532,11 @@ unsafe fn present_settings() {
 }
 
 pub fn tick_and_draw(dt: f32) {
+    if updater::take_exit_request() {
+        ui::request_exit();
+        return;
+    }
+
     let mut cur = st();
     if cur.hwnd.is_null() || !cur.visible {
         return;
@@ -1395,6 +1545,24 @@ pub fn tick_and_draw(dt: f32) {
     let (settings, _) = ui::current_settings_and_sources();
     let k = 1.0 - (-18.0 * dt).exp();
     let mut needs_paint = cur.dirty;
+
+    // Live-refresh the Cover palette card even when the settings window is unfocused
+    if cur.active_tab == 1 {
+        let cov_now = ui::current_cover_colors();
+        if cov_now != cur.last_cover_rgb {
+            cur.last_cover_rgb = cov_now;
+            needs_paint = true;
+        }
+    }
+
+    // Live-refresh the Updates tab when background GitHub check/download advances
+    let upd_rev = updater::state_rev();
+    if upd_rev != cur.last_update_rev {
+        cur.last_update_rev = upd_rev;
+        if cur.active_tab == 5 {
+            needs_paint = true;
+        }
+    }
 
     let tab_target = cur.active_tab as f32;
     if (cur.tab_anim - tab_target).abs() > 0.002 {
@@ -1408,7 +1576,7 @@ pub fn tick_and_draw(dt: f32) {
         if settings.show_media { 1.0 } else { 0.0 },
         if settings.mini_mode { 1.0 } else { 0.0 },
         if settings.topmost { 1.0 } else { 0.0 },
-        if settings.click_through { 1.0 } else { 0.0 },
+        0.0,
         if settings.show_lyrics { 1.0 } else { 0.0 },
         if settings.show_stt { 1.0 } else { 0.0 },
         if settings.joker_mode { 1.0 } else { 0.0 },
@@ -1446,6 +1614,7 @@ pub fn tick_and_draw(dt: f32) {
                     lyrics_on: settings.show_lyrics,
                     stt_on: settings.show_stt,
                     form: settings.window_form,
+                    update_ready: matches!(updater::snapshot().status, UpdateStatus::Available { .. }),
                 };
                 let next_hover = hit_hover(&lay, cur.active_tab, vis, cur.win_w, cur.win_h, pt.x, pt.y);
                 if next_hover != cur.hover {
@@ -1533,8 +1702,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         VizMode::Radial,
                         VizMode::Particles,
                         VizMode::Ferrofluid,
-                        VizMode::Horizon,
-                        VizMode::Chladni,
                     ];
                     for (i, &m) in mode_vals.iter().enumerate() {
                         if lay.modes[i].contains(x, y) {
@@ -1690,7 +1857,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                 }
-                _ => {
+                4 => {
                     if lay.source_prev.contains(x, y) {
                         cycle_source(-1);
                         sync_settings_ui();
@@ -1751,11 +1918,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
-                    if lay.tog_ct.contains(x, y) {
-                        ui::set_click_through(!settings.click_through);
-                        sync_settings_ui();
-                        return 0;
-                    }
                     if lay.tog_autohide.contains(x, y) {
                         ui::set_fullscreen_autohide(!settings.fullscreen_autohide);
                         sync_settings_ui();
@@ -1763,6 +1925,22 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     if lay.exit_btn.contains(x, y) {
                         ui::request_exit();
+                        return 0;
+                    }
+                }
+                _ => {
+                    if lay.update_check_btn.contains(x, y) {
+                        updater::check_for_updates();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.update_install_btn.contains(x, y) {
+                        updater::download_and_install();
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if lay.update_open_btn.contains(x, y) {
+                        updater::open_releases_page();
                         return 0;
                     }
                 }
@@ -1938,7 +2116,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.show_media { 1.0 } else { 0.0 },
             if settings.mini_mode { 1.0 } else { 0.0 },
             if settings.topmost { 1.0 } else { 0.0 },
-            if settings.click_through { 1.0 } else { 0.0 },
+            0.0,
             if settings.show_lyrics { 1.0 } else { 0.0 },
             if settings.show_stt { 1.0 } else { 0.0 },
             if settings.joker_mode { 1.0 } else { 0.0 },
@@ -1956,6 +2134,8 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.dock_to_player { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
+        last_cover_rgb: ui::current_cover_colors(),
+        last_update_rev: updater::state_rev(),
     });
     hwnd
 }
@@ -2042,6 +2222,7 @@ mod tests {
             lyrics_on: true,
             stt_on: true,
             form: WindowForm::DynamicIsland,
+            update_ready: true,
         };
         let all_off = VisibleFlags {
             joker_on: false,
@@ -2049,6 +2230,7 @@ mod tests {
             lyrics_on: false,
             stt_on: false,
             form: WindowForm::Card,
+            update_ready: false,
         };
 
         assert_eq!(hit_hover(&lay, 0, all_on, w, h, -10, 20), HoverTarget::None);
@@ -2086,6 +2268,14 @@ mod tests {
         assert_eq!(hit_hover(&lay, 4, all_off, w, h, rix, riy), HoverTarget::None);
         let (ex, ey) = center(lay.exit_btn);
         assert_eq!(hit_hover(&lay, 4, all_on, w, h, ex, ey), HoverTarget::ExitBtn);
+
+        let (ucx, ucy) = center(lay.update_check_btn);
+        assert_eq!(hit_hover(&lay, 5, all_on, w, h, ucx, ucy), HoverTarget::UpdateCheckBtn);
+        let (uix, uiy) = center(lay.update_install_btn);
+        assert_eq!(hit_hover(&lay, 5, all_on, w, h, uix, uiy), HoverTarget::UpdateInstallBtn);
+        assert_eq!(hit_hover(&lay, 5, all_off, w, h, uix, uiy), HoverTarget::None);
+        let (uox, uoy) = center(lay.update_open_btn);
+        assert_eq!(hit_hover(&lay, 5, all_on, w, h, uox, uoy), HoverTarget::UpdateOpenPageBtn);
     }
 
     #[test]
@@ -2103,8 +2293,6 @@ mod tests {
                 ("mode2", lay.modes[2]),
                 ("mode3", lay.modes[3]),
                 ("mode4", lay.modes[4]),
-                ("mode5", lay.modes[5]),
-                ("mode6", lay.modes[6]),
                 ("mode_desc", lay.mode_desc_rc),
                 ("tog_adaptive", lay.tog_adaptive),
                 ("adaptive_sub", lay.adaptive_sub_rc),
@@ -2188,7 +2376,6 @@ mod tests {
                 ("tog_dock", lay.tog_dock),
                 ("tog_mini", lay.tog_mini),
                 ("tog_top", lay.tog_topmost),
-                ("tog_ct", lay.tog_ct),
                 ("tog_autohide", lay.tog_autohide),
                 ("exit", lay.exit_btn),
             ];
@@ -2196,6 +2383,22 @@ mod tests {
                 assert_in_bounds(r, w, h, n);
             }
             assert_no_overlaps(&tab4);
+
+            let tab5 = [
+                ("close", lay.close_btn),
+                ("tab_bar", lay.tab_bar),
+                ("upd_ver", lay.update_ver_rc),
+                ("upd_status", lay.update_status_rc),
+                ("upd_notes", lay.update_notes_rc),
+                ("upd_check", lay.update_check_btn),
+                ("upd_install", lay.update_install_btn),
+                ("upd_open", lay.update_open_btn),
+                ("upd_hint", lay.update_hint_rc),
+            ];
+            for (n, r) in tab5 {
+                assert_in_bounds(r, w, h, n);
+            }
+            assert_no_overlaps(&tab5);
         }
     }
 }

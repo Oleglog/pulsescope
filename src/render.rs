@@ -1,18 +1,16 @@
 use crate::dsp::NUM_BANDS;
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
-    draw_atmosphere, draw_chladni, draw_default_frame_highlight, draw_edge_aura, draw_ferrofluid,
-    draw_horizon, draw_island_pill_bars, draw_progress_bar, SceneDrawCtx,
+    draw_atmosphere, draw_default_frame_highlight, draw_edge_aura, draw_ferrofluid,
+    draw_island_pill_bars, draw_progress_bar, SceneDrawCtx,
 };
 use crate::theme::{
     lerp_rgb, shade_color, CustomColors, Palette, PaletteKind, VizMode, WindowForm,
 };
-use std::collections::VecDeque;
 use std::f32::consts::PI;
 
 const MAX_PARTICLES: usize = 52;
 const MAX_RINGS: usize = 4;
-const HORIZON_LAYERS: usize = 20;
 
 #[derive(Clone, Copy)]
 struct Particle {
@@ -36,13 +34,6 @@ pub struct FxState {
     rings: [ShockRing; MAX_RINGS],
     prev_bass: f32,
     ring_cooldown: f32,
-    pub horizon_rows: VecDeque<[f32; NUM_BANDS]>,
-    horizon_accum: f32,
-    pub chladni_n: f32,
-    pub chladni_m: f32,
-    chladni_target_n: f32,
-    chladni_target_m: f32,
-    chladni_mode_idx: usize,
     pub rain: [(f32, f32, f32); 28],
 }
 
@@ -68,6 +59,7 @@ pub enum HoverButton {
     Mini,
     MediaPrev,
     MediaPlay,
+    MediaStop,
     MediaNext,
 }
 
@@ -94,15 +86,11 @@ impl FxState {
             p.alpha = 0.25 + ((i * 37) % 100) as f32 / 100.0 * 0.55;
         }
 
-        let mut horizon_rows = VecDeque::with_capacity(HORIZON_LAYERS);
-        for _ in 0..HORIZON_LAYERS {
-            horizon_rows.push_back([0.04; NUM_BANDS]);
-        }
         let mut rain = [(0.0f32, 0.0f32, 0.3f32); 28];
         for (i, d) in rain.iter_mut().enumerate() {
             d.0 = ((i * 67 + 13) % 1000) as f32 / 1000.0;
             d.1 = ((i * 113 + 29) % 1000) as f32 / 1000.0;
-            d.2 = 0.22 + ((i * 37) % 100) as f32 / 100.0 * 0.45;
+            d.2 = 0.22 + ((i * 37) % 100) as f32 / 1000.0 * 0.45;
         }
 
         Self {
@@ -113,37 +101,11 @@ impl FxState {
             }; MAX_RINGS],
             prev_bass: 0.0,
             ring_cooldown: 0.0,
-            horizon_rows,
-            horizon_accum: 0.0,
-            chladni_n: 2.0,
-            chladni_m: 3.0,
-            chladni_target_n: 2.0,
-            chladni_target_m: 3.0,
-            chladni_mode_idx: 0,
             rain,
         }
     }
 
-    pub fn push_horizon_snapshot(&mut self, bands: &[f32; NUM_BANDS]) {
-        if self.horizon_rows.len() >= HORIZON_LAYERS {
-            let _ = self.horizon_rows.pop_back();
-        }
-        self.horizon_rows.push_front(*bands);
-    }
-
-    pub fn step_scene_state(
-        &mut self,
-        dt: f32,
-        bands: &[f32; NUM_BANDS],
-        ai: VizAiFx,
-        chord_changed: bool,
-    ) {
-        let speed = 1.0 + ai.drop * 1.4 + ai.buildup * 0.8;
-        self.horizon_accum += dt * speed;
-        if self.horizon_accum >= 0.045 {
-            self.horizon_accum = 0.0;
-            self.push_horizon_snapshot(bands);
-        }
+    pub fn step_scene_state(&mut self, dt: f32, ai: VizAiFx) {
         for d in &mut self.rain {
             d.1 += d.2 * dt * (0.45 + ai.buildup * 1.45);
             if d.1 > 1.05 {
@@ -151,23 +113,6 @@ impl FxState {
                 d.0 = (d.0 + 0.31).rem_euclid(1.0);
             }
         }
-        if chord_changed {
-            const MODES: [(f32, f32); 6] = [
-                (2.0, 3.0),
-                (3.0, 5.0),
-                (1.0, 4.0),
-                (4.0, 7.0),
-                (2.0, 5.0),
-                (3.0, 4.0),
-            ];
-            self.chladni_mode_idx = (self.chladni_mode_idx + 1) % MODES.len();
-            let (n, m) = MODES[self.chladni_mode_idx];
-            self.chladni_target_n = n;
-            self.chladni_target_m = m;
-        }
-        let mk = 1.0 - (-2.8 * dt).exp();
-        self.chladni_n += (self.chladni_target_n - self.chladni_n) * mk;
-        self.chladni_m += (self.chladni_target_m - self.chladni_m) * mk;
     }
 
     pub fn update_with_ai(&mut self, dt: f32, bass: f32, energy: f32, ai: VizAiFx) {
@@ -283,6 +228,117 @@ pub fn media_prev_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32
     let (pl, pt, _, pb) = media_play_rect(w, dpi, hover_anim);
     let left = pl - gap - size;
     (left, pt, left + size, pb)
+}
+
+/// Returns `(prev, play_pause, stop, next)` hit rects anchored right inside expanded EdgeAura.
+pub fn edge_aura_media_rects(
+    w: i32,
+    h: i32,
+    dpi: i32,
+) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    let scale_f = (dpi.max(72) as f32) / 96.0;
+    let size = (28.0 * scale_f).round() as i32;
+    let gap = (6.0 * scale_f).round() as i32;
+    let margin = (18.0 * scale_f).round() as i32;
+    let top = ((h - size) / 2 + (3.0 * scale_f).round() as i32).max(2);
+    let bottom = top + size;
+    let next_l = w - margin - size;
+    let stop_l = next_l - gap - size;
+    let play_l = stop_l - gap - size;
+    let prev_l = play_l - gap - size;
+    (
+        (prev_l, top, prev_l + size, bottom),
+        (play_l, top, play_l + size, bottom),
+        (stop_l, top, stop_l + size, bottom),
+        (next_l, top, next_l + size, bottom),
+    )
+}
+
+pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
+    let anim = ((view.hover_anim - 0.18) / 0.82).clamp(0.0, 1.0);
+    if anim <= 0.02 || !view.show_media_controls || w < 220 {
+        return;
+    }
+    let scale_f = (view.dpi.max(72) as f32) / 96.0;
+    let pal = view.palette.colors_with_custom(view.custom_colors);
+    let (prev_r, play_r, stop_r, next_r) = edge_aura_media_rects(w as i32, h as i32, view.dpi);
+
+    let (vcx, vcy, vcol) = draw_hover_button_bg(
+        buf,
+        (w, h),
+        prev_r,
+        view.hover_btn == HoverButton::MediaPrev,
+        false,
+        anim,
+        pal,
+        scale_f,
+    );
+    draw_skip_icon(buf, (w, h), (vcx, vcy), -1.0, scale_f, vcol, anim);
+
+    let (pcx, pcy, pcol) = draw_hover_button_bg(
+        buf,
+        (w, h),
+        play_r,
+        view.hover_btn == HoverButton::MediaPlay,
+        view.is_playing,
+        anim,
+        pal,
+        scale_f,
+    );
+    draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim);
+
+    let (scx, scy, scol) = draw_hover_button_bg(
+        buf,
+        (w, h),
+        stop_r,
+        view.hover_btn == HoverButton::MediaStop,
+        false,
+        anim,
+        pal,
+        scale_f,
+    );
+    draw_stop_icon(buf, (w, h), (scx, scy), scale_f, scol, anim);
+
+    let (ncx, ncy, ncol) = draw_hover_button_bg(
+        buf,
+        (w, h),
+        next_r,
+        view.hover_btn == HoverButton::MediaNext,
+        false,
+        anim,
+        pal,
+        scale_f,
+    );
+    draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim);
+}
+
+fn draw_stop_icon(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    center: (f32, f32),
+    scale_f: f32,
+    col: (u8, u8, u8),
+    anim: f32,
+) {
+    let (w, h) = dims;
+    let (cx, cy) = center;
+    let hs = 4.1 * scale_f;
+    let rad = 1.0 * scale_f;
+    let r = (6.0 * scale_f).ceil() as i32;
+    let y0 = (cy as i32 - r).max(0);
+    let y1 = (cy as i32 + r).min(h as i32 - 1);
+    let x0 = (cx as i32 - r).max(0);
+    let x1 = (cx as i32 + r).min(w as i32 - 1);
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let d = sd_round_rect(dx, dy, 0.0, 0.0, hs, hs, rad);
+            if d < 0.7 {
+                blend_px(buf, w, h, x, y, col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.95);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -1418,8 +1474,6 @@ fn render_mode_layer(
         VizMode::Radial => draw_radial(buf, w, h, view, scale_f, tr),
         VizMode::Particles => draw_particles(buf, w, h, view, scale_f, tr),
         VizMode::Ferrofluid => draw_ferrofluid(buf, w, h, scene_ctx),
-        VizMode::Horizon => draw_horizon(buf, w, h, scene_ctx),
-        VizMode::Chladni => draw_chladni(buf, w, h, scene_ctx),
     }
 }
 
@@ -1568,8 +1622,6 @@ mod tests {
             VizMode::Radial,
             VizMode::Particles,
             VizMode::Ferrofluid,
-            VizMode::Horizon,
-            VizMode::Chladni,
         ];
         let pals = [
             PaletteKind::Mono,
@@ -1640,8 +1692,6 @@ mod tests {
             VizMode::Radial,
             VizMode::Particles,
             VizMode::Ferrofluid,
-            VizMode::Horizon,
-            VizMode::Chladni,
         ] {
             let view = FrameView {
                 bands: &bands,
@@ -1759,6 +1809,16 @@ mod tests {
                 for pair in rects.windows(2) {
                     assert!(pair[0].2 <= pair[1].0, "overlap between {pair:?}");
                 }
+            }
+            let ew = (1920 * dpi + 48) / 96;
+            let eh = (56 * dpi + 48) / 96;
+            let (ep, epl, es, en) = edge_aura_media_rects(ew, eh, dpi);
+            let erects = [ep, epl, es, en];
+            for &(l, t, r, b) in &erects {
+                assert!(l >= 0 && t >= 0 && r <= ew && b <= eh && l < r && t < b);
+            }
+            for pair in erects.windows(2) {
+                assert!(pair[0].2 <= pair[1].0, "EdgeAura overlap between {pair:?}");
             }
         }
     }

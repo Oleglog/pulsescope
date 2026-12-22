@@ -24,6 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub enum MediaCommand {
     Prev,
     PlayPause,
+    Stop,
     Next,
     Seek(u64),
 }
@@ -203,6 +204,7 @@ pub fn friendly_app_name(aumid: &str) -> String {
         ("spotify", "Spotify"),
         ("yandexmusic", "Яндекс Музыка"),
         ("yandex.music", "Яндекс Музыка"),
+        ("liner", "Liner"),
         ("thorium", "Thorium"),
         ("chrome", "Chrome"),
         ("msedge", "Edge"),
@@ -417,15 +419,28 @@ pub fn extract_cover_palette(rgba: &[u8], w: u32, h: u32) -> Option<CustomColors
         val_sum: f32,
     }
 
-    let mut buckets = [Bucket::default(); 12];
-    let step_x = (wu / 32).max(1);
-    let step_y = (hu / 32).max(1);
+    const BINS: usize = 36;
+    let mut buckets = [Bucket::default(); BINS];
+    let step_x = (wu / 64).max(1);
+    let step_y = (hu / 64).max(1);
+
+    let mut total_pixels = 0.0f32;
+    let mut chrom_weight = 0.0f32;
+    let mut gray_lum_sum = 0.0f32;
+    let mut gray_wt_sum = 0.0f32;
+
+    let cx = (wu as f32 - 1.0) * 0.5;
+    let cy = (hu as f32 - 1.0) * 0.5;
+    let inv_rx = if cx > 0.5 { 1.0 / cx } else { 0.0 };
+    let inv_ry = if cy > 0.5 { 1.0 / cy } else { 0.0 };
 
     let mut y = 0usize;
     while y < hu {
+        let ny = if inv_ry > 0.0 { (y as f32 - cy) * inv_ry } else { 0.0 };
         let row = y * wu * 4;
         let mut x = 0usize;
         while x < wu {
+            let nx = if inv_rx > 0.0 { (x as f32 - cx) * inv_rx } else { 0.0 };
             let idx = row + x * 4;
             let a = rgba[idx + 3];
             if a >= 128 {
@@ -433,9 +448,23 @@ pub fn extract_cover_palette(rgba: &[u8], w: u32, h: u32) -> Option<CustomColors
                 let g = rgba[idx + 1];
                 let b = rgba[idx + 2];
                 let (hue, sat, val) = rgb_to_hsv((r, g, b));
-                if val >= 0.14 && !(val > 0.96 && sat < 0.10) && sat >= 0.12 {
-                    let wt = sat.powf(1.4) * (0.25 + 0.75 * val);
-                    let bi = ((hue / 30.0).floor() as usize).min(11);
+                // Gently favor core artwork over white/black letterboxing edges
+                let r2 = (nx * nx + ny * ny).min(2.0);
+                let center_wt = 1.0 - 0.16 * r2;
+                total_pixels += center_wt;
+
+                let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+                gray_lum_sum += lum * center_wt;
+                gray_wt_sum += center_wt;
+
+                let near_pure_white = val > 0.97 && sat < 0.08;
+                if val >= 0.10 && sat >= 0.10 && !near_pure_white {
+                    // Balanced weight: large dominant areas beat tiny neon specks,
+                    // while vivid accents still register cleanly.
+                    let wt = (0.35 + 0.65 * sat.powf(0.85))
+                        * (0.30 + 0.70 * val.powf(0.65))
+                        * center_wt;
+                    let bi = ((hue / (360.0 / BINS as f32)).floor() as usize).min(BINS - 1);
                     let rad = hue.to_radians();
                     let bk = &mut buckets[bi];
                     bk.weight += wt;
@@ -443,6 +472,7 @@ pub fn extract_cover_palette(rgba: &[u8], w: u32, h: u32) -> Option<CustomColors
                     bk.cos_sum += rad.cos() * wt;
                     bk.sat_sum += sat * wt;
                     bk.val_sum += val * wt;
+                    chrom_weight += wt;
                 }
             }
             x += step_x;
@@ -450,51 +480,84 @@ pub fn extract_cover_palette(rgba: &[u8], w: u32, h: u32) -> Option<CustomColors
         y += step_y;
     }
 
-    let mut ranked: Vec<(f32, f32, f32, f32)> = buckets
-        .iter()
-        .filter(|b| b.weight > 0.01)
-        .map(|b| {
-            let hue = b.sin_sum.atan2(b.cos_sum).to_degrees().rem_euclid(360.0);
-            let sat = (b.sat_sum / b.weight).clamp(0.58, 0.92);
-            let val = (b.val_sum / b.weight).clamp(0.76, 0.98);
-            (b.weight, hue, sat, val)
-        })
-        .collect();
+    if total_pixels <= 0.0 {
+        return None;
+    }
+
+    // Honest neutral fallback for black-and-white / monochrome covers
+    if chrom_weight < total_pixels * 0.03 {
+        let avg = (gray_lum_sum / gray_wt_sum.max(1e-4)).clamp(0.18, 0.85);
+        let lo = ((avg * 0.72).clamp(0.26, 0.62) * 255.0).round() as u8;
+        let mid = ((avg.max(0.56)).clamp(0.56, 0.82) * 255.0).round() as u8;
+        let hi = ((avg.max(0.72) + 0.16).clamp(0.78, 0.96) * 255.0).round() as u8;
+        return Some(CustomColors {
+            stop_a: (lo, lo, lo.saturating_add(4)),
+            stop_b: (mid, mid, mid.saturating_add(4)),
+            stop_c: (hi, hi, hi),
+        });
+    }
+
+    // Merge immediate neighboring bins into smoothed hue clusters (triangular 3-bin kernel)
+    let mut ranked: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for i in 0..BINS {
+        let prev = buckets[(i + BINS - 1) % BINS];
+        let cur = buckets[i];
+        let next = buckets[(i + 1) % BINS];
+        let sw = prev.weight * 0.35 + cur.weight + next.weight * 0.35;
+        if sw <= 0.02 || cur.weight <= 0.01 {
+            continue;
+        }
+        let sin_s = prev.sin_sum * 0.35 + cur.sin_sum + next.sin_sum * 0.35;
+        let cos_s = prev.cos_sum * 0.35 + cur.cos_sum + next.cos_sum * 0.35;
+        let sat_s = prev.sat_sum * 0.35 + cur.sat_sum + next.sat_sum * 0.35;
+        let val_s = prev.val_sum * 0.35 + cur.val_sum + next.val_sum * 0.35;
+        let hue = sin_s.atan2(cos_s).to_degrees().rem_euclid(360.0);
+        // Preserve authentic saturation/mood without forcing pastel/muted covers into neon
+        let sat = (sat_s / sw).clamp(0.28, 0.92);
+        let val = (val_s / sw).clamp(0.62, 0.96);
+        ranked.push((sw, hue, sat, val));
+    }
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     let Some(&(top_w, h_b, s_b, v_b)) = ranked.first() else {
-        return Some(CustomColors {
-            stop_a: (148, 163, 184),
-            stop_b: (203, 213, 225),
-            stop_c: (125, 211, 252),
-        });
+        return None;
     };
-    if top_w < 0.5 {
-        return Some(CustomColors {
-            stop_a: (148, 163, 184),
-            stop_b: (203, 213, 225),
-            stop_c: (125, 211, 252),
-        });
-    }
 
     let hue_dist = |a: f32, b: f32| -> f32 {
         let d = (a - b).abs().rem_euclid(360.0);
         d.min(360.0 - d)
     };
 
-    let (h_a, s_a, v_a) = ranked
+    // Only accept secondary hues that carry real visual weight (>= 10% of dominant cluster)
+    let min_sec = top_w * 0.10;
+    let sec_a = ranked
         .iter()
         .skip(1)
-        .find(|&&(_, h, _, _)| hue_dist(h, h_b) >= 38.0)
-        .map(|&(_, h, s, v)| (h, s, v))
-        .unwrap_or(((h_b - 42.0).rem_euclid(360.0), s_b, (v_b * 0.95).clamp(0.76, 0.98)));
+        .find(|&&(w, h, _, _)| w >= min_sec && hue_dist(h, h_b) >= 26.0)
+        .map(|&(_, h, s, v)| (h, s, v));
 
-    let (h_c, s_c, v_c) = ranked
+    let (h_a, s_a, v_a) = sec_a.unwrap_or_else(|| {
+        // Monochromatic artwork: derive deeper tonal anchor of the same hue
+        (h_b, (s_b * 1.05).clamp(0.32, 0.92), (v_b * 0.66).clamp(0.42, 0.78))
+    });
+
+    let sec_c = ranked
         .iter()
         .skip(1)
-        .find(|&&(_, h, _, _)| hue_dist(h, h_b) >= 38.0 && hue_dist(h, h_a) >= 38.0)
-        .map(|&(_, h, s, v)| (h, s, v))
-        .unwrap_or(((h_b + 48.0).rem_euclid(360.0), (s_b * 0.94).clamp(0.58, 0.92), v_b));
+        .find(|&&(w, h, _, _)| {
+            w >= min_sec && hue_dist(h, h_b) >= 26.0 && hue_dist(h, h_a) >= 26.0
+        })
+        .map(|&(_, h, s, v)| (h, s, v));
+
+    let (h_c, s_c, v_c) = sec_c.unwrap_or_else(|| {
+        if sec_a.is_some() {
+            // Two distinct cover colors: bridge into a bright highlight tint of the primary
+            (h_b, (s_b * 0.72).clamp(0.22, 0.80), (v_b * 1.12).clamp(0.80, 0.98))
+        } else {
+            // Single-hue cover: derive airy highlight tonal stop of the same hue
+            (h_b, (s_b * 0.65).clamp(0.18, 0.74), (v_b * 1.18).clamp(0.82, 0.98))
+        }
+    });
 
     Some(CustomColors {
         stop_a: hsv_to_rgb(h_a, s_a, v_a),
@@ -569,7 +632,7 @@ fn read_session(
     app_pids: &HashMap<String, u32>,
     app_rects: &HashMap<String, (i32, i32, i32, i32)>,
     anchors: &mut HashMap<String, TimelineAnchor>,
-    cover_cache: &mut HashMap<String, Option<CustomColors>>,
+    cover_cache: &mut HashMap<String, (Option<CustomColors>, u8)>,
 ) -> MediaInfo {
     let aumid = session
         .SourceAppUserModelId()
@@ -599,7 +662,10 @@ fn read_session(
         .as_ref()
         .map(|props| {
             let t = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
-            let a = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
+            let mut a = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
+            if a.trim().is_empty() {
+                a = props.AlbumArtist().map(|s| s.to_string_lossy()).unwrap_or_default();
+            }
             (t, a)
         })
         .unwrap_or_default();
@@ -608,14 +674,17 @@ fn read_session(
         .GetTimelineProperties()
         .ok()
         .map(|tl| {
-            let pos = tl
-                .Position()
-                .map(|t| (t.Duration.max(0) as u64) / 10_000)
-                .unwrap_or(0);
-            let dur = tl
-                .EndTime()
-                .map(|t| (t.Duration.max(0) as u64) / 10_000)
-                .unwrap_or(0);
+            let start_100ns = tl.StartTime().map(|t| t.Duration.max(0)).unwrap_or(0);
+            let pos_100ns = tl.Position().map(|t| t.Duration.max(0)).unwrap_or(0);
+            let end_100ns = tl.EndTime().map(|t| t.Duration.max(0)).unwrap_or(0);
+            let (pos, dur) = if start_100ns > 0 && end_100ns >= start_100ns {
+                (
+                    (pos_100ns.saturating_sub(start_100ns) as u64) / 10_000,
+                    ((end_100ns - start_100ns) as u64) / 10_000,
+                )
+            } else {
+                ((pos_100ns as u64) / 10_000, (end_100ns as u64) / 10_000)
+            };
             let updated = tl
                 .LastUpdatedTime()
                 .map(|dt| dt.UniversalTime)
@@ -627,15 +696,19 @@ fn read_session(
     let anchor_key = app_name.to_lowercase();
     let track_key = format!("{}||{}", artist.trim().to_lowercase(), title.trim().to_lowercase());
     let cover_colors = if !title.trim().is_empty() || !artist.trim().is_empty() {
-        if let Some(&cached) = cover_cache.get(&track_key) {
-            cached
-        } else {
-            let extracted = media_props.as_ref().and_then(read_thumbnail_palette);
-            if cover_cache.len() > 64 {
-                cover_cache.clear();
+        let cache_entry = cover_cache.get(&track_key).copied();
+        match cache_entry {
+            Some((Some(cols), _)) => Some(cols),
+            Some((None, tries)) if tries >= 10 => None,
+            prev => {
+                let extracted = media_props.as_ref().and_then(read_thumbnail_palette);
+                if cover_cache.len() > 64 {
+                    cover_cache.clear();
+                }
+                let next_tries = prev.map(|(_, t)| t.saturating_add(1)).unwrap_or(1);
+                cover_cache.insert(track_key.clone(), (extracted, next_tries));
+                extracted
             }
-            cover_cache.insert(track_key.clone(), extracted);
-            extracted
         }
     } else {
         None
@@ -697,6 +770,7 @@ fn execute_media_command(cmd: MediaCommand, target_app: Option<&str>) {
     let _ = match cmd {
         MediaCommand::Prev => session.TrySkipPreviousAsync().and_then(|o| o.get()),
         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.get()),
+        MediaCommand::Stop => session.TryStopAsync().and_then(|o| o.get()),
         MediaCommand::Next => session.TrySkipNextAsync().and_then(|o| o.get()),
         MediaCommand::Seek(pos_ms) => {
             let ticks = pos_ms.saturating_mul(10_000).min(i64::MAX as u64) as i64;
@@ -709,7 +783,7 @@ fn execute_media_command(cmd: MediaCommand, target_app: Option<&str>) {
 
 fn poll_once(
     anchors: &mut HashMap<String, TimelineAnchor>,
-    cover_cache: &mut HashMap<String, Option<CustomColors>>,
+    cover_cache: &mut HashMap<String, (Option<CustomColors>, u8)>,
 ) -> Option<RawPoll> {
     let scan = collect_window_app_info();
 
@@ -772,7 +846,7 @@ fn poll_loop(
     }
 
     let mut anchors: HashMap<String, TimelineAnchor> = HashMap::new();
-    let mut cover_cache: HashMap<String, Option<CustomColors>> = HashMap::new();
+    let mut cover_cache: HashMap<String, (Option<CustomColors>, u8)> = HashMap::new();
     loop {
         let next = poll_once(&mut anchors, &mut cover_cache).unwrap_or_default();
         if let Ok(mut guard) = shared.lock() {
@@ -956,6 +1030,26 @@ mod tests {
 
         let gray: Vec<u8> = [120u8, 120, 120, 255].repeat((w * h) as usize);
         let gray_pal = extract_cover_palette(&gray, w, h).expect("grayscale fallback");
-        assert_eq!(gray_pal.stop_b, (203, 213, 225));
+        let is_neutral = |c: (u8, u8, u8)| {
+            (c.0 as i32 - c.1 as i32).abs() <= 6 && (c.1 as i32 - c.2 as i32).abs() <= 6
+        };
+        assert!(is_neutral(gray_pal.stop_a));
+        assert!(is_neutral(gray_pal.stop_b));
+        assert!(is_neutral(gray_pal.stop_c));
+
+        // Dominant deep red cover with a tiny green sticker keeps red as primary stop_b
+        let mut red_dom = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if x == 0 && y == 0 {
+                    red_dom.extend_from_slice(&[0, 255, 40, 255]);
+                } else {
+                    red_dom.extend_from_slice(&[190, 42, 48, 255]);
+                }
+            }
+        }
+        let red_pal = extract_cover_palette(&red_dom, w, h).expect("red dominant");
+        assert!(red_pal.stop_b.0 > red_pal.stop_b.1 + 60);
+        assert!(red_pal.stop_b.0 > red_pal.stop_b.2 + 50);
     }
 }

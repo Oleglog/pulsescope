@@ -16,6 +16,7 @@ mod settings_ui;
 mod theme;
 mod track_intel;
 mod ui;
+mod updater;
 mod vad;
 
 use std::ptr;

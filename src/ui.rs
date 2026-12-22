@@ -9,9 +9,9 @@ use crate::media::{MediaCommand, MediaInfo, MediaMonitor};
 use crate::music_ai::{MusicAi, MusicMood};
 use crate::render::{
     apply_rounded_alpha_premul_with_text_rows, blend_px, composite_karaoke_mask,
-    composite_text_mask, draw_bottom_scrim, gear_button_rect, media_next_rect, media_play_rect,
-    media_prev_rect, mini_button_rect, render_frame_pixels_with_crossfade, sd_round_rect,
-    FrameView, FxState, HoverButton, VizAiFx,
+    composite_text_mask, draw_bottom_scrim, draw_edge_aura_controls, edge_aura_media_rects,
+    gear_button_rect, media_next_rect, media_play_rect, media_prev_rect, mini_button_rect,
+    render_frame_pixels_with_crossfade, sd_round_rect, FrameView, FxState, HoverButton, VizAiFx,
 };
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{draw_instrumental_bloom, progress_bar_rect, timeline_seek_ms};
@@ -49,17 +49,16 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetDesktopWindow,
-    GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, WaitMessage, GWL_EXSTYLE, HICON, HMENU,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowRect, IsIconic,
+    IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindow, WaitMessage, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP, WS_VISIBLE,
 };
 
@@ -644,14 +643,6 @@ pub fn set_topmost(topmost: bool) {
     apply_topmost(main_hwnd(), topmost);
 }
 
-pub fn set_click_through(enabled: bool) {
-    with_state(|s| {
-        s.settings.click_through = enabled;
-        s.save();
-    });
-    apply_click_through(main_hwnd(), enabled);
-}
-
 pub fn set_mini_mode(enabled: bool) {
     let dpi = DPI_CELL.with(Cell::get);
     with_state(|s| {
@@ -822,19 +813,6 @@ fn apply_topmost(hwnd: HWND, topmost: bool) {
     }
 }
 
-fn apply_click_through(hwnd: HWND, enabled: bool) {
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_ex = if enabled {
-            ex | WS_EX_TRANSPARENT as isize
-        } else {
-            ex & !(WS_EX_TRANSPARENT as isize)
-        };
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
-        SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-}
-
 fn toggle_visibility(hwnd: HWND) {
     let now_visible = with_state(|s| {
         s.visible = !s.visible;
@@ -956,6 +934,7 @@ fn cursor_hover_state(
     win_w: i32,
     win_h: i32,
     show_media_controls: bool,
+    is_edge: bool,
 ) -> (bool, HoverButton) {
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
@@ -968,6 +947,24 @@ fn cursor_hover_state(
         return (false, HoverButton::None);
     }
     let dpi = DPI_CELL.with(Cell::get);
+    if is_edge {
+        if show_media_controls && hover_anim > 0.25 && win_w >= 220 {
+            let (pr, pl, st, nx) = edge_aura_media_rects(win_w, win_h, dpi);
+            if rect_hit(nx, pt.x, pt.y) {
+                return (true, HoverButton::MediaNext);
+            }
+            if rect_hit(st, pt.x, pt.y) {
+                return (true, HoverButton::MediaStop);
+            }
+            if rect_hit(pl, pt.x, pt.y) {
+                return (true, HoverButton::MediaPlay);
+            }
+            if rect_hit(pr, pt.x, pt.y) {
+                return (true, HoverButton::MediaPrev);
+            }
+        }
+        return (true, HoverButton::None);
+    }
     if rect_hit(gear_button_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
         return (true, HoverButton::Gear);
     }
@@ -1142,54 +1139,60 @@ unsafe fn present_widget(hwnd: HWND) {
         let uh = h as usize;
 
         if is_edge {
-            if state.settings.show_media
-                && state.edge_aura_h >= scale(30, dpi) as f32
-                && state.hover_anim > 0.25
-            {
-                let media_text = state.media_info.format_display();
-                if !media_text.is_empty() {
-                    if let Some(scratch) = state.text_scratch.as_ref() {
-                        let dur = state.media_info.duration_ms;
-                        let label = if dur > 0 {
-                            format!(
-                                "{media_text}  ·  {} / {}",
-                                format_mm_ss(state.media_info.estimated_position_ms()),
-                                format_mm_ss(dur)
-                            )
-                        } else {
-                            media_text
-                        };
-                        let pad_x = scale(24, dpi);
-                        let max_w = (w - pad_x * 2).max(40);
-                        let (tl, tw) = rasterize_centered_mask(
-                            scratch,
-                            state.font_stt,
-                            &label,
-                            pad_x,
-                            max_w,
-                        );
-                        let mw = scratch.w as usize;
-                        let mh = scratch.h as usize;
-                        let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
-                        let alpha = ((state.hover_anim - 0.25) / 0.75).clamp(0.0, 1.0) * 0.95;
-                        composite_text_mask(
-                            pixels,
-                            uw,
-                            uh,
-                            mask,
-                            mw,
-                            mh,
-                            h / 2 - scratch.h / 2 + scale(4, dpi),
-                            0,
-                            h,
-                            (tl - 2).max(0) as usize,
-                            (tl + tw + 2).max(0) as usize,
-                            (245, 248, 255),
-                            alpha,
-                            Some((0, 0, 0)),
-                        );
+            if state.edge_aura_h >= scale(32, dpi) as f32 && state.hover_anim > 0.25 {
+                let controls_w = if state.settings.show_media_controls && w >= 220 {
+                    let (prev_r, _, _, _) = edge_aura_media_rects(w, h, dpi);
+                    (w - prev_r.0 + scale(12, dpi)).max(0)
+                } else {
+                    scale(24, dpi)
+                };
+                if state.settings.show_media {
+                    let media_text = state.media_info.format_display();
+                    if !media_text.is_empty() {
+                        if let Some(scratch) = state.text_scratch.as_ref() {
+                            let dur = state.media_info.duration_ms;
+                            let label = if dur > 0 {
+                                format!(
+                                    "{media_text}  ·  {} / {}",
+                                    format_mm_ss(state.media_info.estimated_position_ms()),
+                                    format_mm_ss(dur)
+                                )
+                            } else {
+                                media_text
+                            };
+                            let pad_x = scale(24, dpi);
+                            let max_w = (w - pad_x - controls_w).max(40);
+                            let (tl, tw) = rasterize_centered_mask(
+                                scratch,
+                                state.font_stt,
+                                &label,
+                                pad_x,
+                                max_w,
+                            );
+                            let mw = scratch.w as usize;
+                            let mh = scratch.h as usize;
+                            let mask = std::slice::from_raw_parts(scratch.bits, mw * mh);
+                            let alpha = ((state.hover_anim - 0.25) / 0.75).clamp(0.0, 1.0) * 0.96;
+                            composite_text_mask(
+                                pixels,
+                                uw,
+                                uh,
+                                mask,
+                                mw,
+                                mh,
+                                h / 2 - scratch.h / 2 + scale(3, dpi),
+                                0,
+                                h,
+                                (tl - 2).max(0) as usize,
+                                (tl + tw + 2).max(0) as usize,
+                                (245, 248, 255),
+                                alpha,
+                                Some((0, 0, 0)),
+                            );
+                        }
                     }
                 }
+                draw_edge_aura_controls(pixels, uw, uh, &view);
             }
             let pt_dst = POINT { x: state.win_x, y: state.win_y };
             let size = SIZE { cx: w, cy: h };
@@ -1685,7 +1688,7 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, fs_on, need_fs_check, visible) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, is_edge, fs_on, need_fs_check, visible) = with_state(|s| {
         let now = Instant::now();
         let due = s.settings.fullscreen_autohide
             && s.visible
@@ -1698,12 +1701,13 @@ fn tick_frame(hwnd: HWND) -> f32 {
             s.win_w,
             s.win_h,
             s.settings.show_media_controls,
+            s.settings.window_form == WindowForm::EdgeAura,
             s.settings.fullscreen_autohide,
             due,
             s.visible,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, false));
 
     if need_fs_check && fs_on && visible {
         let is_fs = unsafe {
@@ -1728,7 +1732,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
         }
     }
 
-    let (hovered, hover_btn) = cursor_hover_state(hwnd, prev_anim, win_w, win_h, show_mc);
+    let (hovered, hover_btn) = cursor_hover_state(hwnd, prev_anim, win_w, win_h, show_mc, is_edge);
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
 
@@ -2014,10 +2018,7 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 }
             }
 
-            let chord_changed = telemetry.chord_change > 0.35;
-            state
-                .fx
-                .step_scene_state(dt, &state.analyzer.bands, state.viz_ai_fx, chord_changed);
+            state.fx.step_scene_state(dt, state.viz_ai_fx);
 
             if state.settings.joker_mode {
                 state.joker.update(dt, &telemetry, active);
@@ -2038,12 +2039,12 @@ fn tick_frame(hwnd: HWND) -> f32 {
                 match state.settings.window_form {
                     WindowForm::EdgeAura => {
                         let target_h = if state.hovered {
-                            scale(46, dpi) as f32
+                            scale(56, dpi) as f32
                         } else {
-                            scale(18, dpi) as f32
+                            scale(24, dpi) as f32
                         };
                         state.edge_aura_h += (target_h - state.edge_aura_h) * (1.0 - (-12.0 * dt).exp());
-                        let aura_h = state.edge_aura_h.round().max(12.0) as i32;
+                        let aura_h = state.edge_aura_h.round().max(18.0) as i32;
                         state.win_x = work.left;
                         state.win_w = (work.right - work.left).max(200);
                         state.win_h = aura_h;
@@ -2181,10 +2182,9 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_SETCURSOR => {
-            let (mini, ct, anim, w, h, show_mc, j_on, d_on, form, has_dur) = with_state(|s| {
+            let (mini, anim, w, h, show_mc, j_on, d_on, form, has_dur) = with_state(|s| {
                 (
                     s.settings.mini_mode,
-                    s.settings.click_through,
                     s.hover_anim,
                     s.win_w,
                     s.win_h,
@@ -2195,23 +2195,32 @@ unsafe extern "system" fn wnd_proc(
                     s.media_info.duration_ms > 0,
                 )
             })
-            .unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, WindowForm::Card, false));
-            if ct {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            }
+            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, WindowForm::Card, false));
             let mut pt = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
                 let dpi = DPI_CELL.with(Cell::get);
                 let scale_f = dpi.max(72) as f32 / 96.0;
-                let on_btn = form != WindowForm::EdgeAura
+                let on_edge_btn = form == WindowForm::EdgeAura
+                    && show_mc
                     && anim > 0.25
-                    && (rect_hit(gear_button_rect(w, dpi, anim), pt.x, pt.y)
-                        || rect_hit(mini_button_rect(w, dpi, anim), pt.x, pt.y)
-                        || (show_mc
-                            && w >= scale(250, dpi)
-                            && (rect_hit(media_next_rect(w, dpi, anim), pt.x, pt.y)
-                                || rect_hit(media_play_rect(w, dpi, anim), pt.x, pt.y)
-                                || rect_hit(media_prev_rect(w, dpi, anim), pt.x, pt.y))));
+                    && w >= 220
+                    && {
+                        let (pr, pl, st, nx) = edge_aura_media_rects(w, h, dpi);
+                        rect_hit(pr, pt.x, pt.y)
+                            || rect_hit(pl, pt.x, pt.y)
+                            || rect_hit(st, pt.x, pt.y)
+                            || rect_hit(nx, pt.x, pt.y)
+                    };
+                let on_btn = on_edge_btn
+                    || (form != WindowForm::EdgeAura
+                        && anim > 0.25
+                        && (rect_hit(gear_button_rect(w, dpi, anim), pt.x, pt.y)
+                            || rect_hit(mini_button_rect(w, dpi, anim), pt.x, pt.y)
+                            || (show_mc
+                                && w >= scale(250, dpi)
+                                && (rect_hit(media_next_rect(w, dpi, anim), pt.x, pt.y)
+                                    || rect_hit(media_play_rect(w, dpi, anim), pt.x, pt.y)
+                                    || rect_hit(media_prev_rect(w, dpi, anim), pt.x, pt.y)))));
                 let on_timeline = has_dur
                     && form != WindowForm::EdgeAura
                     && h >= scale(110, dpi)
@@ -2247,9 +2256,8 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
-            let (ct, mini, anim, w, h, wx, wy, show_mc, is_edge) = with_state(|s| {
+            let (mini, anim, w, h, wx, wy, show_mc, is_edge) = with_state(|s| {
                 (
-                    s.settings.click_through,
                     s.settings.mini_mode,
                     s.hover_anim,
                     s.win_w,
@@ -2260,16 +2268,39 @@ unsafe extern "system" fn wnd_proc(
                     s.settings.window_form == WindowForm::EdgeAura,
                 )
             })
-            .unwrap_or((false, false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true, false));
-            if ct {
-                return 0;
-            }
+            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, 0, 0, true, false));
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let mut cpt = pt;
             ScreenToClient(hwnd, &mut cpt);
             let dpi = DPI_CELL.with(Cell::get);
             let scale_f = dpi.max(72) as f32 / 96.0;
+
+            if is_edge && anim > 0.25 && show_mc && w >= 220 {
+                let (pr, pl, st, nx) = edge_aura_media_rects(w, h, dpi);
+                let cmd = if rect_hit(pr, cpt.x, cpt.y) {
+                    Some(MediaCommand::Prev)
+                } else if rect_hit(pl, cpt.x, cpt.y) {
+                    Some(MediaCommand::PlayPause)
+                } else if rect_hit(st, cpt.x, cpt.y) {
+                    Some(MediaCommand::Stop)
+                } else if rect_hit(nx, cpt.x, cpt.y) {
+                    Some(MediaCommand::Next)
+                } else {
+                    None
+                };
+                if let Some(c) = cmd {
+                    with_state(|s| {
+                        let target = if s.media_info.app_name.is_empty() {
+                            None
+                        } else {
+                            Some(s.media_info.app_name.clone())
+                        };
+                        s.media_monitor.send_command(c, target);
+                    });
+                    return 0;
+                }
+            }
 
             if anim > 0.25 && !is_edge {
                 if rect_hit(gear_button_rect(w, dpi, anim), cpt.x, cpt.y) {
@@ -2562,8 +2593,6 @@ unsafe extern "system" fn wnd_proc(
                 0x33 => { set_mode(VizMode::Radial); settings_ui::sync_settings_ui(); }
                 0x34 => { set_mode(VizMode::Particles); settings_ui::sync_settings_ui(); }
                 0x35 => { set_mode(VizMode::Ferrofluid); settings_ui::sync_settings_ui(); }
-                0x36 => { set_mode(VizMode::Horizon); settings_ui::sync_settings_ui(); }
-                0x37 => { set_mode(VizMode::Chladni); settings_ui::sync_settings_ui(); }
                 0x20 | 0x09 => {
                     let m = with_state(|s| s.settings.mode.next()).unwrap_or(VizMode::Bars);
                     set_mode(m);
@@ -2706,7 +2735,6 @@ unsafe extern "system" fn wnd_proc(
 pub fn run() {
     let initial = AppState::new();
     let initial_topmost = initial.settings.topmost;
-    let initial_ct = initial.settings.click_through;
     let initial_mini = initial.settings.mini_mode;
 
     APP_STATE.with(|cell| {
@@ -2793,9 +2821,6 @@ pub fn run() {
         });
 
         apply_topmost(hwnd, initial_topmost);
-        if initial_ct {
-            apply_click_through(hwnd, true);
-        }
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
