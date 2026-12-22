@@ -9,7 +9,6 @@ mod joker;
 mod lyrics;
 mod media;
 mod music_ai;
-mod poster;
 mod render;
 mod scene_pack;
 mod scenes;

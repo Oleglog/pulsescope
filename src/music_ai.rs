@@ -62,14 +62,9 @@ pub struct MusicTelemetry {
     pub melody_delta: f32,
     pub chord_change: f32,
     pub motion_scale: f32,
-    pub lufs_db: f32,
     pub side_ratio: f32,
     pub is_speech_gated: bool,
     pub silero_speech_prob: f32,
-    pub drop_eta_sec: Option<f32>,
-    pub drop_eta_confident: bool,
-    pub in_chorus: bool,
-    pub chorus_eta_sec: Option<f32>,
     pub in_instrumental: bool,
     pub instrumental_eta_sec: Option<f32>,
     pub energy_class_hint: u8,
@@ -109,14 +104,9 @@ impl Default for MusicTelemetry {
             melody_delta: 0.0,
             chord_change: 0.0,
             motion_scale: 1.0,
-            lufs_db: -60.0,
             side_ratio: 0.0,
             is_speech_gated: false,
             silero_speech_prob: 0.0,
-            drop_eta_sec: None,
-            drop_eta_confident: false,
-            in_chorus: false,
-            chorus_eta_sec: None,
             in_instrumental: false,
             instrumental_eta_sec: None,
             energy_class_hint: 1,
@@ -484,7 +474,6 @@ pub struct MusicAi {
     lufs_ring: [f32; LUFS_LONG_HOPS],
     lufs_head: usize,
     lufs_count: usize,
-    last_lufs_db: f32,
     side_ratio: f32,
 
     // SuperFlux + HPSS state
@@ -760,7 +749,6 @@ impl MusicAi {
         self.lufs_ring = [0.0; LUFS_LONG_HOPS];
         self.lufs_head = 0;
         self.lufs_count = 0;
-        self.last_lufs_db = -60.0;
         self.side_ratio = 0.0;
         self.prev_mag_1.fill(0.0);
         self.prev_phase_1.fill(0.0);
@@ -882,11 +870,8 @@ impl MusicAi {
         }
     }
 
-    pub fn track_sample(&self, is_silent: bool, drop_erupted: bool) -> TrackSample {
+    pub fn track_sample(&self, is_silent: bool) -> TrackSample {
         TrackSample {
-            energy: self.energy,
-            drop_intensity: self.drop_intensity,
-            drop_erupted,
             total_db: self.total_db_fast,
             low_db: self.low_db_fast,
             bpm: self.bpm,
@@ -1018,15 +1003,13 @@ impl MusicAi {
         let bar_slot = (self.bar_beat + 4 - self.downbeat_slot) % 4;
         let bar_phase = (bar_slot as f32 + self.pred_beat_phase) * 0.25;
         let silero_prob = self.guidance.silero_speech_prob.unwrap_or(0.0).clamp(0.0, 1.0);
-        let energy_class_hint = self.guidance.ai_energy_class.unwrap_or_else(|| {
-            if self.energy < 0.34 {
-                0
-            } else if self.energy > 0.68 || self.mood == MusicMood::Drop {
-                2
-            } else {
-                1
-            }
-        });
+        let energy_class_hint = if self.energy < 0.34 {
+            0
+        } else if self.energy > 0.68 || self.mood == MusicMood::Drop {
+            2
+        } else {
+            1
+        };
 
         let out = if speech_gated {
             MusicTelemetry {
@@ -1045,15 +1028,10 @@ impl MusicAi {
                 sub_sustain: 0.0,
                 melody_pitch: self.melody_pitch.clamp(0.0, 1.0),
                 chord_change: (self.chord_change * 0.2).clamp(0.0, 1.0),
-                motion_scale: self.guidance.speed_bias.clamp(0.70, 1.30),
-                lufs_db: self.last_lufs_db,
+                motion_scale: 1.0,
                 side_ratio: self.side_ratio,
                 is_speech_gated: true,
                 silero_speech_prob: silero_prob,
-                drop_eta_sec: self.guidance.drop_eta_sec,
-                drop_eta_confident: self.guidance.drop_eta_confident,
-                in_chorus: self.guidance.in_chorus,
-                chorus_eta_sec: self.guidance.chorus_eta_sec,
                 in_instrumental: self.guidance.in_instrumental,
                 instrumental_eta_sec: self.guidance.instrumental_eta_sec,
                 energy_class_hint,
@@ -1091,15 +1069,10 @@ impl MusicAi {
                 melody_note_onset: self.pending_melody_onset.clamp(0.0, 1.0),
                 melody_delta: self.pending_melody_delta.clamp(-1.0, 1.0),
                 chord_change: self.chord_change.clamp(0.0, 1.0),
-                motion_scale: self.guidance.speed_bias.clamp(0.70, 1.30),
-                lufs_db: self.last_lufs_db,
+                motion_scale: 1.0,
                 side_ratio: self.side_ratio,
                 is_speech_gated: false,
                 silero_speech_prob: silero_prob,
-                drop_eta_sec: self.guidance.drop_eta_sec,
-                drop_eta_confident: self.guidance.drop_eta_confident,
-                in_chorus: self.guidance.in_chorus,
-                chorus_eta_sec: self.guidance.chorus_eta_sec,
                 in_instrumental: self.guidance.in_instrumental,
                 instrumental_eta_sec: self.guidance.instrumental_eta_sec,
                 energy_class_hint,
@@ -1158,7 +1131,6 @@ impl MusicAi {
         }
         let lufs_mom = self.lufs_window_db(LUFS_MOM_HOPS);
         let lufs_short = self.lufs_window_db(LUFS_LONG_HOPS);
-        self.last_lufs_db = lufs_mom;
 
         // Apply Hann window, compute RMS and zero-crossing rate.
         let mut rms_acc = 0.0f32;
@@ -1819,36 +1791,6 @@ impl MusicAi {
             self.buildup_charge *= (-hop_dt / 0.85).exp();
         }
 
-        // Track memory & LRCLIB structural lookahead anticipation
-        if music_active && self.silence_timer < 0.45 {
-            if let Some(eta) = self.guidance.drop_eta_sec {
-                if (1.3..=3.2).contains(&eta) && self.mood != MusicMood::Drop {
-                    let boost = if self.guidance.drop_eta_confident {
-                        0.52
-                    } else {
-                        0.38
-                    };
-                    self.buildup_charge = self.buildup_charge.max(boost);
-                    self.buildup_hold = self.buildup_hold.max(1.2);
-                } else if (0.05..=1.25).contains(&eta)
-                    && self.mood != MusicMood::Drop
-                    && (self.guidance.drop_eta_confident || self.buildup_charge > 0.30)
-                {
-                    self.pre_drop_arm = self.pre_drop_arm.max(0.85);
-                    self.pre_drop_hold = self.pre_drop_hold.max(0.85);
-                }
-            }
-            if self.guidance.future_energy_delta > 0.28 && self.mood != MusicMood::Drop {
-                self.buildup_charge = (self.buildup_charge + hop_dt * 0.22).min(0.75);
-            }
-            if self.guidance.chorus_eta_sec.is_some_and(|e| e <= 1.5)
-                && self.mood == MusicMood::Calm
-                && self.energy > 0.22
-            {
-                self.buildup_charge = (self.buildup_charge + hop_dt * 0.18).min(0.50);
-            }
-        }
-
         let low_vs_peak = ((self.low_db_fast - (self.track_peak_low_db - 9.0)) / 9.0).clamp(0.0, 1.0);
         let low_floor_gate = ((self.low_ratio_smooth - 0.08) / 0.14).clamp(0.0, 1.0);
         let chorus_contrast = track_spread > 4.0 && total_vs_med > 1.8;
@@ -1864,27 +1806,17 @@ impl MusicAi {
             bass_presence
         };
 
-        // 3-Path Non-Choking Drop Detector.
+        // 3-Path Non-Choking Live Audio Drop Detector.
         let bass_impact = kick_hit || sf_sub > 0.45 || sf_kick > 0.55 || odf > 1.2;
-        let predicted_drop_window = self.guidance.drop_eta_confident
-            && self
-                .guidance
-                .drop_eta_sec
-                .is_some_and(|e| (-0.20..=0.45).contains(&e));
-        let path_a_standard = (self.buildup_charge > 0.28
+        let path_a = (self.buildup_charge > 0.28
             || self.pre_drop_arm > 0.35
             || self.quiet_bass_mem > 0.35)
-            && (sub_vs_recent > 3.8 || low_vs_recent > 3.5 || total_vs_recent > 4.2)
+            && (sub_vs_recent > 3.2 || low_vs_recent > 3.0 || total_vs_recent > 3.6)
             && (effective_bass > 0.28
                 || self.low_ratio_smooth > 0.22
-                || (total_vs_recent > 4.5 && low_vs_recent > 3.5 && self.low_ratio_smooth > 0.11))
+                || (total_vs_recent > 4.2 && low_vs_recent > 3.2 && self.low_ratio_smooth > 0.11))
             && bass_impact
             && music_active;
-        let path_a_predicted = predicted_drop_window
-            && (sub_vs_recent > 1.8 || low_vs_recent > 1.8 || total_vs_recent > 2.0)
-            && bass_impact
-            && music_active;
-        let path_a = path_a_standard || path_a_predicted;
 
         let low_lift = if mem_ready {
             ((low_vs_med + 3.0) / 6.0).clamp(0.0, 1.0)
@@ -1995,16 +1927,9 @@ impl MusicAi {
             }
         }
 
-        // Hysteretic mood classification driven by MusicAiConfig + TrackGuidance thresholds.
-        let sens = self.guidance.drop_sensitivity.clamp(0.65, 1.35);
-        let chorus_bonus = if self.guidance.in_chorus && music_active {
-            0.04
-        } else {
-            0.0
-        };
-        let eff_drop_enter = (self.config.drop_enter_threshold / sens - chorus_bonus).clamp(0.36, 0.78);
-        let eff_drop_exit =
-            (self.config.drop_exit_threshold / sens - chorus_bonus * 0.5).clamp(0.24, 0.62);
+        // Hysteretic mood classification driven purely by live audio thresholds.
+        let eff_drop_enter = self.config.drop_enter_threshold.clamp(0.36, 0.78);
+        let eff_drop_exit = self.config.drop_exit_threshold.clamp(0.24, 0.62);
         let prev_mood = self.mood;
         let in_drop = if prev_mood == MusicMood::Drop && self.breakdown_timer < 0.26 {
             self.drop_intensity >= eff_drop_exit
@@ -2881,80 +2806,6 @@ mod tests {
             sing_conf > 0.45,
             "expected singing over beat preserved > 0.45, got {sing_conf}"
         );
-    }
-
-    #[test]
-    fn track_memory_lookahead_arms_predrop_and_erupts_on_known_drop() {
-        let sr = 48_000u32;
-        let mut ai = MusicAi::new();
-        ai.set_guidance(TrackGuidance {
-            known_peak_db: Some(-6.0),
-            known_peak_low_db: Some(-9.0),
-            drop_eta_sec: Some(0.8),
-            drop_eta_confident: true,
-            ..Default::default()
-        });
-        let intro: Vec<f32> = (0..(sr as usize))
-            .map(|i| {
-                let t = i as f32 / sr as f32;
-                0.18 * (TAU * 320.0 * t).sin() + 0.12 * (TAU * 640.0 * t).sin()
-            })
-            .collect();
-        let pre_frames = feed_signal(&mut ai, &intro, sr);
-        assert!(
-            pre_frames.last().unwrap().pre_drop_armed,
-            "expected known drop ETA 0.8s to arm pre_drop"
-        );
-
-        ai.set_guidance(TrackGuidance {
-            known_peak_db: Some(-6.0),
-            known_peak_low_db: Some(-9.0),
-            drop_eta_sec: Some(0.05),
-            drop_eta_confident: true,
-            ..Default::default()
-        });
-        let hit = render_phonk_loop(sr, 0.8, 138.0);
-        let hit_frames = feed_signal(&mut ai, &hit, sr);
-        assert!(
-            hit_frames.iter().any(|f| f.drop_erupted),
-            "expected drop_erupted on known drop window"
-        );
-    }
-
-    #[test]
-    fn ai_profile_drop_sensitivity_moderates_ballads_and_sharpens_bangers() {
-        let sr = 48_000u32;
-        let mid_groove: Vec<f32> = render_phonk_loop(sr, 4.5, 128.0)
-            .into_iter()
-            .map(|s| s * 0.45)
-            .collect();
-
-        let mut ai_ballad = MusicAi::new();
-        ai_ballad.set_guidance(TrackGuidance {
-            drop_sensitivity: 0.65,
-            speed_bias: 0.78,
-            ..Default::default()
-        });
-        let ballad_frames = feed_signal(&mut ai_ballad, &mid_groove, sr);
-        assert!(
-            (ballad_frames.last().unwrap().motion_scale - 0.78).abs() < 0.01,
-            "expected motion_scale 0.78"
-        );
-
-        let mut ai_banger = MusicAi::new();
-        ai_banger.set_guidance(TrackGuidance {
-            drop_sensitivity: 1.35,
-            speed_bias: 1.25,
-            ..Default::default()
-        });
-        let banger_frames = feed_signal(&mut ai_banger, &mid_groove, sr);
-        let banger_drops = banger_frames.iter().filter(|f| f.mood == MusicMood::Drop).count();
-        let ballad_drops = ballad_frames.iter().filter(|f| f.mood == MusicMood::Drop).count();
-        assert!(
-            banger_drops >= ballad_drops,
-            "expected banger drops ({banger_drops}) >= ballad drops ({ballad_drops})"
-        );
-        assert!((banger_frames.last().unwrap().motion_scale - 1.25).abs() < 0.01);
     }
 
     #[test]

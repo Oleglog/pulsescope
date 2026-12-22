@@ -81,6 +81,7 @@ pub struct SpectrumAnalyzer {
     pub peaks: [f32; NUM_BANDS],
     peak_vel: [f32; NUM_BANDS],
     peak_hold: [f32; NUM_BANDS],
+    prev_norm: [f32; NUM_BANDS],
     pub bass: f32,
     pub energy: f32,
     agc_peak: f32,
@@ -101,6 +102,7 @@ impl SpectrumAnalyzer {
             peaks: [0.0; NUM_BANDS],
             peak_vel: [0.0; NUM_BANDS],
             peak_hold: [0.0; NUM_BANDS],
+            prev_norm: [0.0; NUM_BANDS],
             bass: 0.0,
             energy: 0.0,
             agc_peak: 0.05,
@@ -163,7 +165,7 @@ impl SpectrumAnalyzer {
                 }
             }
 
-            let tilt = 1.0 + (b as f32 / NUM_BANDS as f32) * 1.15;
+            let tilt = 1.0 + (b as f32 / NUM_BANDS as f32).powf(0.85) * 1.45;
             let val = max_mag * tilt;
             *slot = val;
             if val > frame_max {
@@ -171,37 +173,52 @@ impl SpectrumAnalyzer {
             }
         }
 
-        // Smooth framerate-independent AGC
-        let agc_up = exp_smooth_factor(14.0, dt);
-        let agc_down = exp_smooth_factor(1.2, dt);
+        // Smooth framerate-independent AGC tuned to preserve punchy dynamics
+        let agc_up = exp_smooth_factor(10.5, dt);
+        let agc_down = exp_smooth_factor(2.4, dt);
         if frame_max > self.agc_peak {
             self.agc_peak += (frame_max - self.agc_peak) * agc_up;
         } else {
-            self.agc_peak += (frame_max.max(0.06) - self.agc_peak) * agc_down;
+            self.agc_peak += (frame_max.max(0.045) - self.agc_peak) * agc_down;
         }
 
-        let norm = self.agc_peak.max(0.06);
+        let norm = self.agc_peak.max(0.045);
         let mut normalized = [0.0f32; NUM_BANDS];
+        let mut flux = [0.0f32; NUM_BANDS];
         for b in 0..NUM_BANDS {
-            normalized[b] = (raw[b] / norm).sqrt().clamp(0.0, 1.0);
+            let nval = (raw[b] / norm).clamp(0.0, 1.0).powf(0.68);
+            flux[b] = (nval - self.prev_norm[b]).max(0.0);
+            self.prev_norm[b] = nval;
+            normalized[b] = nval;
         }
 
-        // 3-tap spatial smoothing so neighboring bands flow smoothly together
+        // 3-tap spatial smoothing so neighboring bands stay defined yet fluid
         let mut smoothed = [0.0f32; NUM_BANDS];
         for b in 0..NUM_BANDS {
             let left = normalized[b.saturating_sub(1)];
             let center = normalized[b];
             let right = normalized[(b + 1).min(NUM_BANDS - 1)];
-            smoothed[b] = left * 0.18 + center * 0.64 + right * 0.18;
+            smoothed[b] = (left * 0.16 + center * 0.68 + right * 0.16 + flux[b] * 0.36).clamp(0.0, 1.0);
         }
 
-        let attack = exp_smooth_factor(24.0, dt);
-        let release = exp_smooth_factor(8.0, dt);
-        let mut bass_sum = 0.0f32;
+        let attack_bass = exp_smooth_factor(32.0, dt);
+        let release_bass = exp_smooth_factor(9.5, dt);
+        let attack_mid = exp_smooth_factor(25.0, dt);
+        let release_mid = exp_smooth_factor(8.5, dt);
+        let attack_high = exp_smooth_factor(34.0, dt);
+        let release_high = exp_smooth_factor(13.0, dt);
+        let mut bass_sq_sum = 0.0f32;
         let mut energy_sum = 0.0f32;
 
         for b in 0..NUM_BANDS {
             let target = smoothed[b];
+            let (attack, release) = if b < 10 {
+                (attack_bass, release_bass)
+            } else if b < 32 {
+                (attack_mid, release_mid)
+            } else {
+                (attack_high, release_high)
+            };
             let k = if target > self.bands[b] {
                 attack
             } else {
@@ -211,13 +228,13 @@ impl SpectrumAnalyzer {
             self.update_peak(b, dt);
 
             if b < 8 {
-                bass_sum += self.bands[b];
+                bass_sq_sum += self.bands[b] * self.bands[b];
             }
             energy_sum += self.bands[b];
         }
 
-        let bass_target = bass_sum / 8.0;
-        let bass_k = exp_smooth_factor(if bass_target > self.bass { 20.0 } else { 7.0 }, dt);
+        let bass_target = (bass_sq_sum / 8.0).sqrt();
+        let bass_k = exp_smooth_factor(if bass_target > self.bass { 30.0 } else { 8.5 }, dt);
         self.bass += (bass_target - self.bass) * bass_k;
         self.energy = energy_sum / NUM_BANDS as f32;
     }
@@ -248,6 +265,7 @@ impl SpectrumAnalyzer {
                 + 0.04 * (x * 6.5 + self.phase).sin().abs()
                 + 0.025 * (x * 11.0 - self.phase * 1.35).cos().abs();
             self.bands[b] += (wave - self.bands[b]) * release;
+            self.prev_norm[b] *= (1.0 - release).max(0.0);
             self.update_peak(b, dt);
             sum += self.bands[b];
         }

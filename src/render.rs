@@ -1,13 +1,12 @@
 use crate::dsp::NUM_BANDS;
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
-    draw_anticipation_timeline, draw_atmosphere, draw_chladni, draw_edge_aura, draw_ferrofluid,
-    draw_horizon, draw_island_pill_bars, draw_skin_overlay, draw_speech_capsule, SceneDrawCtx,
+    draw_atmosphere, draw_chladni, draw_edge_aura, draw_ferrofluid, draw_horizon,
+    draw_island_pill_bars, draw_progress_bar, draw_skin_overlay, draw_speech_capsule, SceneDrawCtx,
 };
 use crate::theme::{
     lerp_rgb, shade_color, CustomColors, DesignSkin, Palette, PaletteKind, VizMode, WindowForm,
 };
-use crate::track_intel::TimelineSnapshot;
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
@@ -57,8 +56,6 @@ pub struct VizAiFx {
     pub snare_ripple: f32,
     pub hihat_roll: f32,
     pub melody_pitch: f32,
-    pub lufs_db: f32,
-    pub drop_eta_sec: Option<f32>,
     pub silero_prob: f32,
     pub track_pos_ms: u64,
     pub track_dur_ms: u64,
@@ -233,10 +230,9 @@ pub struct FrameView<'a> {
     pub is_playing: bool,
     pub mini_mode: bool,
     pub atmosphere_fx: bool,
-    pub anticipation_timeline: bool,
+    pub show_progress_bar: bool,
     pub timeline_hover: f32,
     pub timeline_hover_x: Option<i32>,
-    pub timeline: &'a TimelineSnapshot,
     pub reactivity: SceneReactivity,
     pub speech_morph: f32,
     pub island_expand: f32,
@@ -1449,26 +1445,17 @@ pub fn render_frame_pixels_with_crossfade(
     let mut pal = view.palette.colors_with_custom(view.custom_colors);
     match view.skin {
         DesignSkin::Default => {}
-        DesignSkin::FieldInstrument => {
-            pal.bg = (20, 22, 26);
-            pal.border = (108, 114, 128);
-            pal.glow = lerp_rgb(pal.glow, (251, 146, 60), 0.25);
-        }
         DesignSkin::RetroCrt => {
             pal.bg = (6, 13, 9);
             pal.accent = lerp_rgb(pal.accent, (108, 255, 158), 0.58);
             pal.glow = lerp_rgb(pal.glow, (64, 255, 138), 0.45);
         }
-        DesignSkin::EditorialGlass => {
-            pal.bg = lerp_rgb(pal.bg, (28, 34, 52), 0.44);
-            pal.border = lerp_rgb(pal.border, (226, 232, 248), 0.42);
-        }
     }
     let is_edge = view.window_form == WindowForm::EdgeAura;
     let island_collapsed =
         view.window_form == WindowForm::DynamicIsland && view.island_expand < 0.35;
-    let timeline_reserve = if view.anticipation_timeline && !is_edge && !island_collapsed && h >= 110 {
-        22.0 * scale_f
+    let timeline_reserve = if view.show_progress_bar && !is_edge && !island_collapsed && h >= 110 {
+        10.0 * scale_f
     } else {
         0.0
     };
@@ -1553,14 +1540,14 @@ pub fn render_frame_pixels_with_crossfade(
         dancer.draw(buf, w, h, scale_f, pal);
     }
 
-    if view.anticipation_timeline {
-        draw_anticipation_timeline(
+    if view.show_progress_bar {
+        draw_progress_bar(
             buf,
             w,
             h,
             view.dpi,
-            view.timeline,
-            view.ai_fx,
+            view.ai_fx.track_pos_ms,
+            view.ai_fx.track_dur_ms,
             pal,
             view.timeline_hover,
             view.timeline_hover_x,
@@ -1611,7 +1598,6 @@ mod tests {
             PaletteKind::Custom,
         ];
         let custom = CustomColors::default();
-        let empty_tl = TimelineSnapshot::default();
 
         for mode in modes {
             for pal in pals {
@@ -1633,10 +1619,9 @@ mod tests {
                     is_playing: true,
                     mini_mode: false,
                     atmosphere_fx: false,
-                    anticipation_timeline: false,
+                    show_progress_bar: false,
                     timeline_hover: 0.0,
                     timeline_hover_x: None,
-                    timeline: &empty_tl,
                     reactivity: SceneReactivity::default(),
                     speech_morph: 0.0,
                     island_expand: 1.0,
@@ -1669,7 +1654,6 @@ mod tests {
         let mut fx = FxState::new();
         fx.update_with_ai(0.016, 0.7, 0.6, VizAiFx::default());
 
-        let empty_tl = TimelineSnapshot::default();
         for mode in [
             VizMode::Bars,
             VizMode::Mirror,
@@ -1685,7 +1669,7 @@ mod tests {
                 stereo: &[],
                 bass: 0.7,
                 mode,
-                skin: DesignSkin::EditorialGlass,
+                skin: DesignSkin::RetroCrt,
                 window_form: WindowForm::Card,
                 palette: PaletteKind::Aurora,
                 custom_colors: CustomColors::default(),
@@ -1697,14 +1681,17 @@ mod tests {
                 is_playing: false,
                 mini_mode: false,
                 atmosphere_fx: true,
-                anticipation_timeline: true,
+                show_progress_bar: true,
                 timeline_hover: 0.7,
                 timeline_hover_x: Some(800),
-                timeline: &empty_tl,
                 reactivity: SceneReactivity::default(),
                 speech_morph: 0.0,
                 island_expand: 1.0,
-                ai_fx: VizAiFx::default(),
+                ai_fx: VizAiFx {
+                    track_pos_ms: 45_000,
+                    track_dur_ms: 180_000,
+                    ..Default::default()
+                },
                 fx: &fx,
                 joker: None,
                 dancer: None,
@@ -1741,7 +1728,6 @@ mod tests {
         let bands = [0.65f32; NUM_BANDS];
         let peaks = [0.75f32; NUM_BANDS];
         let fx = FxState::new();
-        let empty_tl = TimelineSnapshot::default();
         let view = FrameView {
             bands: &bands,
             peaks: &peaks,
@@ -1760,10 +1746,9 @@ mod tests {
             is_playing: false,
             mini_mode: false,
             atmosphere_fx: false,
-            anticipation_timeline: false,
+            show_progress_bar: false,
             timeline_hover: 0.0,
             timeline_hover_x: None,
-            timeline: &empty_tl,
             reactivity: SceneReactivity::default(),
             speech_morph: 0.0,
             island_expand: 1.0,

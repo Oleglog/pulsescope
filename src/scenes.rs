@@ -2,7 +2,6 @@ use crate::dsp::NUM_BANDS;
 use crate::render::{add_px, blend_px, pack_px, sd_round_rect, FxState, VizAiFx};
 use crate::scene_pack::SceneReactivity;
 use crate::theme::{lerp_rgb, shade_color, CustomColors, DesignSkin, Palette, PaletteKind};
-use crate::track_intel::TimelineSnapshot;
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 pub struct SceneDrawCtx<'a> {
@@ -20,12 +19,12 @@ pub struct SceneDrawCtx<'a> {
     pub fx: &'a FxState,
 }
 
-/// Returns the generous clickable bounding box `(left, top, right, bottom)` for the Anticipation Timeline.
-pub fn anticipation_timeline_rect(w: i32, h: i32, dpi: i32) -> (i32, i32, i32, i32) {
+/// Returns the clickable bounding box `(left, top, right, bottom)` for the minimal progress/seek bar.
+pub fn progress_bar_rect(w: i32, h: i32, dpi: i32) -> (i32, i32, i32, i32) {
     let s = |v: i32| (v * dpi + 48) / 96;
     let pad_x = s(22);
-    let bar_h = s(26).max(20);
-    let bottom = h - s(6);
+    let bar_h = s(16).max(14);
+    let bottom = h - s(5);
     let top = (bottom - bar_h).max(0);
     (pad_x, top, (w - pad_x).max(pad_x + 20), bottom)
 }
@@ -41,7 +40,7 @@ pub fn timeline_seek_ms(
     if duration_ms == 0 {
         return None;
     }
-    let (l, t, r, b) = anticipation_timeline_rect(w, h, dpi);
+    let (l, t, r, b) = progress_bar_rect(w, h, dpi);
     if x < l || x > r || y < t || y > b {
         return None;
     }
@@ -128,34 +127,6 @@ fn draw_circle_outline_aa(
         } else {
             for x in lx0..=rx1 {
                 shade(x);
-            }
-        }
-    }
-}
-
-fn draw_diamond_aa(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    center: (f32, f32),
-    r: f32,
-    col: (u8, u8, u8),
-    alpha: f32,
-) {
-    let (w, h) = dims;
-    let (cx, cy) = center;
-    let span = (r + 1.5).ceil() as i32;
-    let y0 = (cy.round() as i32 - span).max(0);
-    let y1 = (cy.round() as i32 + span).min(h as i32 - 1);
-    let x0 = (cx.round() as i32 - span).max(0);
-    let x1 = (cx.round() as i32 + span).min(w as i32 - 1);
-    for y in y0..=y1 {
-        let dy = (y as f32 + 0.5 - cy).abs();
-        for x in x0..=x1 {
-            let dx = (x as f32 + 0.5 - cx).abs();
-            let md = dx + dy;
-            if md < r + 0.85 {
-                let cov = (r + 0.85 - md).clamp(0.0, 1.0) * alpha;
-                blend_px(buf, w, h, x, y, col, cov);
             }
         }
     }
@@ -777,198 +748,78 @@ pub fn draw_instrumental_bloom(
     }
 }
 
-/// Sleek auto-minimal Anticipation Timeline: calm slim silhouette at rest, expands gracefully on hover
-/// with diamond drop markers, glowing chorus ribbon, burning fuse, and interactive seek hairline.
+/// Minimal honest playback progress/seek bar: hairline at rest, gently expands on hover.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_anticipation_timeline(
+pub fn draw_progress_bar(
     buf: &mut [u32],
     w: usize,
     h: usize,
     dpi: i32,
-    timeline: &TimelineSnapshot,
-    ai: VizAiFx,
+    pos_ms: u64,
+    dur_ms: u64,
     pal: Palette,
     hover_expand: f32,
     hover_x: Option<i32>,
 ) {
-    if h < 110 {
+    if h < 110 || dur_ms == 0 {
         return;
     }
     let scale_f = dpi.max(72) as f32 / 96.0;
     let exp = hover_expand.clamp(0.0, 1.0);
-    let (l, _hit_t, r, b) = anticipation_timeline_rect(w as i32, h as i32, dpi);
+    let (l, _hit_t, r, b) = progress_bar_rect(w as i32, h as i32, dpi);
     let tw = (r - l).max(1) as f32;
-    let vis_h = (7.0 + exp * 16.0) * scale_f;
-    let bottom = b as f32 - 1.0 * scale_f;
-    let top = (bottom - vis_h).max(0.0);
-    let cy = (top + bottom) * 0.5;
-    let half_h = (vis_h * 0.44).max(2.0);
-    let dur = timeline.duration_ms.max(ai.track_dur_ms).max(1) as f32;
-    let play_frac = (ai.track_pos_ms as f32 / dur).clamp(0.0, 1.0);
+    let cy = b as f32 - 4.0 * scale_f;
+    let track_hh = (1.0 + exp * 1.8) * scale_f;
+    let play_frac = (pos_ms as f32 / dur_ms.max(1) as f32).clamp(0.0, 1.0);
     let play_x = l as f32 + play_frac * tw;
 
-    // Soft translucent pill container when hovered so timeline blends into the card naturally
-    if exp > 0.03 {
-        let p_cx = (l + r) as f32 * 0.5;
-        let p_cy = cy;
-        let p_hw = tw * 0.5 + 8.0 * scale_f;
-        let p_hh = vis_h * 0.5 + 3.0 * scale_f;
-        let pr = p_hh.min(10.0 * scale_f);
-        let y0 = (p_cy - p_hh - 1.0).floor().max(0.0) as i32;
-        let y1 = (p_cy + p_hh + 1.0).ceil().min(h as f32 - 1.0) as i32;
-        let x0 = (p_cx - p_hw - 1.0).floor().max(0.0) as i32;
-        let x1 = (p_cx + p_hw + 1.0).ceil().min(w as f32 - 1.0) as i32;
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, p_cx, p_cy, p_hw, p_hh, pr);
-                if d < 0.8 {
-                    blend_px(buf, w, h, x, y, pal.bg, (0.8 - d).clamp(0.0, 1.0) * 0.62 * exp);
-                }
-                if d.abs() < 0.8 {
-                    blend_px(buf, w, h, x, y, pal.border, (1.0 - d.abs() / 0.8) * 0.36 * exp);
-                }
-            }
-        }
-    }
+    let y0 = (cy - track_hh - 1.5).floor().max(0.0) as i32;
+    let y1 = (cy + track_hh + 1.5).ceil().min(h as f32 - 1.0) as i32;
+    let cx_all = (l + r) as f32 * 0.5;
+    let hw_all = tw * 0.5;
 
-    // Subtle baseline groove
-    for x in l..=r {
-        blend_px(buf, w, h, x, cy.round() as i32, pal.border, 0.24 + exp * 0.16);
-    }
-
-    // Chorus highlight ribbon underneath the energy contour
-    let rib_y = (bottom - 1.5 * scale_f).round() as i32;
-    for &(s, e) in &timeline.chorus_spans {
-        let x0 = (l as f32 + (s as f32 / dur).clamp(0.0, 1.0) * tw).round() as i32;
-        let x1 = (l as f32 + (e as f32 / dur).clamp(0.0, 1.0) * tw).round() as i32;
-        for x in x0..=x1 {
-            add_px(buf, w, h, x, rib_y, pal.stop_b, 0.28 + exp * 0.26);
-            if exp > 0.2 {
-                add_px(buf, w, h, x, rib_y - 1, pal.stop_b, 0.16 * exp);
-            }
-        }
-    }
-    for &(s, e) in &timeline.instrumental_gaps {
-        let x0 = (l as f32 + (s as f32 / dur).clamp(0.0, 1.0) * tw).round() as i32;
-        let x1 = (l as f32 + (e as f32 / dur).clamp(0.0, 1.0) * tw).round() as i32;
-        for x in (x0..=x1).step_by(3) {
-            blend_px(buf, w, h, x, rib_y, pal.stop_c, 0.26 + exp * 0.20);
-        }
-    }
-
-    // Smooth interpolated silhouette wave (replaces harsh picket-fence bars)
-    let bins_len = timeline.bins.len();
-    if bins_len >= 2 {
-        let mut prev_top: Option<(f32, f32)> = None;
-        let mut prev_bot: Option<(f32, f32)> = None;
+    for y in y0..=y1 {
+        let fy = y as f32 + 0.5;
         for x in l..=r {
-            let u = (x - l) as f32 / tw;
-            let fidx = u * (bins_len - 1) as f32;
-            let i0 = fidx.floor() as usize;
-            let i1 = (i0 + 1).min(bins_len - 1);
-            let frac = fidx - i0 as f32;
-            let im = i0.saturating_sub(1);
-            let ip = (i1 + 1).min(bins_len - 1);
-            let e_mid = timeline.bins[i0].0 as f32 * (1.0 - frac) + timeline.bins[i1].0 as f32 * frac;
-            let e_sm = (timeline.bins[im].0 as f32 + e_mid * 2.0 + timeline.bins[ip].0 as f32) * 0.25;
-            let d_val = (timeline.bins[i0].1 as f32 * (1.0 - frac) + timeline.bins[i1].1 as f32 * frac) / 255.0;
-            let amp = (e_sm / 255.0).max(0.14);
-            let span = amp * half_h;
-            let passed = u <= play_frac;
-            let col = if passed {
-                pal.accent
-            } else {
-                lerp_rgb(pal.muted, pal.stop_c, d_val)
-            };
-            let fill_a = if passed { 0.34 + exp * 0.22 } else { 0.14 + exp * 0.12 };
-            let sy0 = (cy - span).ceil() as i32;
-            let sy1 = (cy + span).floor() as i32;
-            for yy in sy0..=sy1 {
-                let d_rel = ((yy as f32 - cy).abs() / span.max(1.0)).clamp(0.0, 1.0);
-                blend_px(buf, w, h, x, yy, col, fill_a * (0.55 + d_rel * 0.45));
-            }
-            let cur_top = (x as f32, cy - span);
-            let cur_bot = (x as f32, cy + span);
-            if let (Some(pt), Some(pb)) = (prev_top, prev_bot) {
-                let edge_a = if passed { 0.65 + exp * 0.22 } else { 0.25 + exp * 0.20 };
-                draw_line_aa(buf, (w, h), pt, cur_top, col, edge_a, passed);
-                draw_line_aa(buf, (w, h), pb, cur_bot, col, edge_a * 0.65, passed);
-            }
-            prev_top = Some(cur_top);
-            prev_bot = Some(cur_bot);
-        }
-    } else if play_x > l as f32 {
-        let px_end = (play_x as i32).min(r);
-        let thick: i32 = if exp > 0.2 { 2 } else { 1 };
-        for x in l..=px_end {
-            for dy in -thick..=thick {
-                let fall = 1.0 - (dy.abs() as f32 / (thick as f32 + 1.0));
-                blend_px(buf, w, h, x, cy.round() as i32 + dy, pal.accent, 0.72 * fall);
+            let fx = x as f32 + 0.5;
+            let d = sd_round_rect(fx, fy, cx_all, cy, hw_all, track_hh, track_hh);
+            if d < 0.8 {
+                let cov = (0.8 - d).clamp(0.0, 1.0);
+                if fx <= play_x {
+                    blend_px(buf, w, h, x, y, pal.accent, cov * (0.76 + exp * 0.20));
+                } else {
+                    blend_px(buf, w, h, x, y, pal.border, cov * (0.38 + exp * 0.24));
+                }
             }
         }
     }
 
-    // Glowing anticipation fuse connecting playhead to an upcoming drop (final 3.8 s)
-    if let Some(eta) = ai.drop_eta_sec {
-        if (0.0..=3.8).contains(&eta) {
-            let urgency = (1.0 - eta / 3.8).clamp(0.0, 1.0);
-            let target_x = (play_x + (eta * 1000.0 / dur) * tw).clamp(l as f32, r as f32);
-            let fx0 = play_x.min(target_x) as i32;
-            let fx1 = play_x.max(target_x) as i32;
-            let fuse_col = lerp_rgb((229, 192, 123), (246, 222, 176), urgency);
-            let cy_i = cy.round() as i32;
-            for x in fx0..=fx1 {
-                add_px(buf, w, h, x, cy_i, fuse_col, 0.55 + urgency * 0.45);
-                add_px(buf, w, h, x, cy_i - 1, fuse_col, 0.30 + urgency * 0.38);
-                add_px(buf, w, h, x, cy_i + 1, fuse_col, 0.30 + urgency * 0.38);
-            }
-        }
-    }
-
-    // Clean diamond markers for known drops (no jarring white spikes)
-    for &dm in &timeline.drop_markers_ms {
-        let u = (dm as f32 / dur).clamp(0.0, 1.0);
-        let dx = l as f32 + u * tw;
-        let diff_ms = dm as i64 - ai.track_pos_ms as i64;
-        let upcoming = (0..=3_800).contains(&diff_ms);
-        let dr = (if upcoming { 4.2 } else { 2.6 + exp * 1.1 }) * scale_f;
-        let dcol = if upcoming {
-            (246, 222, 176)
-        } else {
-            lerp_rgb(pal.stop_c, (244, 244, 245), 0.32)
-        };
-        if upcoming {
-            draw_diamond_aa(buf, (w, h), (dx, cy), dr + 2.5 * scale_f, (229, 192, 123), 0.34);
-        }
-        draw_diamond_aa(buf, (w, h), (dx, cy), dr, dcol, if upcoming { 0.96 } else { 0.62 + exp * 0.25 });
-    }
-
-    // Hover seek hairline
+    // Subtle hover scrub hairline
     if let Some(hx) = hover_x {
         if hx >= l && hx <= r && exp > 0.1 {
-            let y0 = (cy - half_h - 1.5 * scale_f).round() as i32;
-            let y1 = (cy + half_h + 1.5 * scale_f).round() as i32;
-            for yy in y0..=y1 {
-                blend_px(buf, w, h, hx, yy, (255, 255, 255), 0.45 * exp);
+            let sy0 = (cy - track_hh - 2.0 * scale_f).round() as i32;
+            let sy1 = (cy + track_hh + 2.0 * scale_f).round() as i32;
+            for yy in sy0..=sy1 {
+                blend_px(buf, w, h, hx, yy, (255, 255, 255), 0.50 * exp);
             }
         }
     }
 
-    // Sleek glowing playhead dot
-    let ph_r = (2.6 + exp * 1.2) * scale_f;
-    let ph_x0 = (play_x - ph_r - 2.0).floor() as i32;
-    let ph_x1 = (play_x + ph_r + 2.0).ceil() as i32;
-    let ph_y0 = (cy - ph_r - 2.0).floor() as i32;
-    let ph_y1 = (cy + ph_r + 2.0).ceil() as i32;
-    for yy in ph_y0..=ph_y1 {
-        let dy = yy as f32 + 0.5 - cy;
-        for xx in ph_x0..=ph_x1 {
-            let dx = xx as f32 + 0.5 - play_x;
-            let d = (dx * dx + dy * dy).sqrt() - ph_r;
-            if d < 0.8 {
-                blend_px(buf, w, h, xx, yy, (255, 255, 255), (0.8 - d).clamp(0.0, 1.0) * 0.95);
-            } else if d < 2.8 {
-                add_px(buf, w, h, xx, yy, pal.accent, (1.0 - d / 2.8) * 0.35);
+    // Playhead dot appears smoothly on hover
+    if exp > 0.05 {
+        let ph_r = (2.0 + exp * 2.2) * scale_f;
+        let ph_x0 = (play_x - ph_r - 2.0).floor().max(0.0) as i32;
+        let ph_x1 = (play_x + ph_r + 2.0).ceil().min(w as f32 - 1.0) as i32;
+        let ph_y0 = (cy - ph_r - 2.0).floor().max(0.0) as i32;
+        let ph_y1 = (cy + ph_r + 2.0).ceil().min(h as f32 - 1.0) as i32;
+        for yy in ph_y0..=ph_y1 {
+            let dy = yy as f32 + 0.5 - cy;
+            for xx in ph_x0..=ph_x1 {
+                let dx = xx as f32 + 0.5 - play_x;
+                let d = (dx * dx + dy * dy).sqrt() - ph_r;
+                if d < 0.8 {
+                    blend_px(buf, w, h, xx, yy, (255, 255, 255), (0.8 - d).clamp(0.0, 1.0) * 0.96 * exp);
+                }
             }
         }
     }
@@ -1030,7 +881,7 @@ pub fn draw_speech_capsule(
     }
 }
 
-/// Transformative design-language overlays for all 4 skins (`Default`, `FieldInstrument`, `RetroCrt`, `EditorialGlass`).
+/// Screen style overlays (`Default` clean dark frame and `RetroCrt`).
 pub fn draw_skin_overlay(
     buf: &mut [u32],
     w: usize,
@@ -1042,142 +893,13 @@ pub fn draw_skin_overlay(
     let hi = h as i32;
     match skin {
         DesignSkin::Default => {
-            // Refined clean frosted glass top edge highlight + subtle corner glow
+            // Subtle clean top edge highlight
             let pad = (16.0 * ctx.scale_f).round() as i32;
             for x in pad..(wi - pad) {
                 let u = ((x - pad) as f32 / (wi - pad * 2).max(1) as f32) * PI;
                 let a = u.sin() * 0.14;
                 add_px(buf, w, h, x, 1, (255, 255, 255), a);
                 add_px(buf, w, h, x, 2, ctx.pal.accent, a * 0.35);
-            }
-        }
-        DesignSkin::FieldInstrument => {
-            // Subtle brushed anodized horizontal texture
-            for y in (0..h).step_by(2) {
-                let grain = if (y * 17).is_multiple_of(5) { 1.035f32 } else { 0.975f32 };
-                let row = y * w;
-                for px in &mut buf[row..row + w] {
-                    let r = (((*px >> 16) & 0xFF) as f32 * grain).min(255.0) as u32;
-                    let g = (((*px >> 8) & 0xFF) as f32 * grain).min(255.0) as u32;
-                    let b = ((*px & 0xFF) as f32 * grain).min(255.0) as u32;
-                    *px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                }
-            }
-            // Recessed machined bezel frame
-            let ins = (6.0 * ctx.scale_f).round() as i32;
-            let frame = (128, 134, 148);
-            let dark_lip = (10, 12, 16);
-            for x in ins..(wi - ins) {
-                blend_px(buf, w, h, x, ins, frame, 0.36);
-                blend_px(buf, w, h, x, ins + 1, dark_lip, 0.45);
-                blend_px(buf, w, h, x, hi - ins - 1, frame, 0.34);
-                blend_px(buf, w, h, x, hi - ins - 2, dark_lip, 0.40);
-            }
-            for y in ins..(hi - ins) {
-                blend_px(buf, w, h, ins, y, frame, 0.28);
-                blend_px(buf, w, h, wi - ins - 1, y, frame, 0.28);
-            }
-            // Cross-slotted corner fasteners
-            for (fx, fy) in [
-                (ins + 8, ins + 8),
-                (wi - ins - 9, ins + 8),
-                (ins + 8, hi - ins - 9),
-                (wi - ins - 9, hi - ins - 9),
-            ] {
-                for oy in -3i32..=3 {
-                    for ox in -3i32..=3 {
-                        let d2 = ox * ox + oy * oy;
-                        if d2 <= 9 {
-                            let c = if d2 >= 6 { (72, 76, 86) } else { (154, 160, 174) };
-                            blend_px(buf, w, h, fx + ox, fy + oy, c, 0.65);
-                        }
-                    }
-                }
-                draw_line_aa(buf, (w, h), (fx as f32 - 2.0, fy as f32 - 1.0), (fx as f32 + 2.0, fy as f32 + 1.0), (24, 26, 32), 0.72, false);
-            }
-            // Left/right subtle dB calibration ticks
-            let ticks = 5usize;
-            let ty_top = 48.0 * ctx.scale_f;
-            let ty_bot = (hf_from(h) - 24.0 * ctx.scale_f - ctx.timeline_reserve).max(ty_top + 20.0);
-            for i in 0..ticks {
-                let u = i as f32 / (ticks - 1) as f32;
-                let ty = (ty_top + u * (ty_bot - ty_top)).round() as i32;
-                let len = if i == 0 || i == ticks - 1 { 6 } else { 4 };
-                for dx in 0..len {
-                    blend_px(buf, w, h, ins + 4 + dx, ty, (182, 188, 200), 0.30);
-                    blend_px(buf, w, h, wi - ins - 5 - dx, ty, (182, 188, 200), 0.30);
-                }
-            }
-            // Full precision analog VU meter (positioned cleanly ABOVE timeline_reserve)
-            if w as f32 >= 390.0 * ctx.scale_f && (h as f32 - ctx.timeline_reserve) >= 138.0 * ctx.scale_f {
-                let dcx = 62.0 * ctx.scale_f;
-                let dcy = h as f32 - 24.0 * ctx.scale_f - ctx.timeline_reserve;
-                let r = 34.0 * ctx.scale_f;
-                let box_l = (dcx - r - 8.0 * ctx.scale_f).round() as i32;
-                let box_r = (dcx + r + 8.0 * ctx.scale_f).round() as i32;
-                let box_t = (dcy - r - 8.0 * ctx.scale_f).round() as i32;
-                let box_b = (dcy + 10.0 * ctx.scale_f).round() as i32;
-                let bcx = (box_l + box_r) as f32 * 0.5;
-                let bcy = (box_t + box_b) as f32 * 0.5;
-                let bhw = (box_r - box_l) as f32 * 0.5;
-                let bhh = (box_b - box_t) as f32 * 0.5;
-                for y in box_t..=box_b {
-                    for x in box_l..=box_r {
-                        let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, bcx, bcy, bhw, bhh, 8.0 * ctx.scale_f);
-                        if d < 0.8 {
-                            let glow_d = ((x as f32 - dcx).powi(2) + (y as f32 - (dcy - r * 0.35)).powi(2)).sqrt();
-                            let glow = (1.0 - glow_d / (r * 1.4)).clamp(0.0, 1.0);
-                            let face = lerp_rgb((18, 19, 22), (68, 48, 28), glow * 0.52);
-                            blend_px(buf, w, h, x, y, face, (0.8 - d).clamp(0.0, 1.0) * 0.90);
-                        }
-                        if d.abs() < 0.9 {
-                            blend_px(buf, w, h, x, y, (132, 138, 152), (1.0 - d.abs() / 0.9) * 0.65);
-                        }
-                    }
-                }
-                for i in 0u32..=20 {
-                    let frac = i as f32 / 20.0;
-                    let ang = -PI * 0.82 + frac * (PI * 0.64);
-                    let major = i.is_multiple_of(5);
-                    let r_in = r - if major { 6.0 } else { 3.5 } * ctx.scale_f;
-                    let col = if frac > 0.72 { (248, 113, 113) } else { (236, 224, 198) };
-                    draw_line_aa(
-                        buf,
-                        (w, h),
-                        (dcx + ang.cos() * r_in, dcy + ang.sin() * r_in),
-                        (dcx + ang.cos() * r, dcy + ang.sin() * r),
-                        col,
-                        if major { 0.85 } else { 0.52 },
-                        false,
-                    );
-                }
-                let vu = ((ctx.ai.lufs_db + 42.0) / 38.0).clamp(0.0, 1.0);
-                let n_ang = -PI * 0.82 + vu * (PI * 0.64);
-                let tip = (dcx + n_ang.cos() * (r - 2.0 * ctx.scale_f), dcy + n_ang.sin() * (r - 2.0 * ctx.scale_f));
-                draw_line_aa(buf, (w, h), (dcx, dcy), tip, (244, 244, 245), 0.98, false);
-                draw_line_aa(buf, (w, h), (dcx + 1.0, dcy), (tip.0 + 1.0, tip.1), (255, 255, 255), 0.35, true);
-                // Pivot cap + peak LED dot
-                for oy in -3i32..=3 {
-                    for ox in -3i32..=3 {
-                        if ox * ox + oy * oy <= 9 {
-                            blend_px(buf, w, h, dcx.round() as i32 + ox, dcy.round() as i32 + oy, (212, 212, 216), 0.94);
-                        }
-                    }
-                }
-                let led_on = (ctx.ai.kick_pulse * 0.7 + ctx.ai.drop * 0.8).clamp(0.0, 1.0);
-                let led_x = box_r - (10.0 * ctx.scale_f).round() as i32;
-                let led_y = box_t + (8.0 * ctx.scale_f).round() as i32;
-                let led_col = lerp_rgb((64, 28, 30), (240, 113, 120), led_on);
-                for oy in -2i32..=2 {
-                    for ox in -2i32..=2 {
-                        if ox * ox + oy * oy <= 4 {
-                            blend_px(buf, w, h, led_x + ox, led_y + oy, led_col, 0.95);
-                        }
-                    }
-                }
-                if led_on > 0.35 {
-                    add_px(buf, w, h, led_x, led_y, (255, 120, 110), led_on * 0.45);
-                }
             }
         }
         DesignSkin::RetroCrt => {
@@ -1239,51 +961,7 @@ pub fn draw_skin_overlay(
                 add_px(buf, w, h, x, hi - 3, ph_col, 0.14);
             }
         }
-        DesignSkin::EditorialGlass => {
-            // Crisp diagonal frosted sheen across upper-left glass
-            let wf = w as f32;
-            let hf = h as f32;
-            let sheen_h = (hf * 0.44).round().max(18.0) as usize;
-            for y in 0..sheen_h.min(h) {
-                let ty = 1.0 - y as f32 / sheen_h.max(1) as f32;
-                for x in 0..w {
-                    let tx = x as f32 / wf.max(1.0);
-                    let band = (-((tx + (y as f32 / hf) * 0.65 - 0.38) * 4.5).powi(2)).exp();
-                    let a = ty * ty * 0.13 + band * 0.065;
-                    add_px(buf, w, h, x as i32, y as i32, (255, 255, 255), a.min(0.19));
-                }
-            }
-            // Refined double hairline glass bevel inset
-            let ins = (5.0 * ctx.scale_f).round() as i32;
-            for x in ins..(wi - ins) {
-                blend_px(buf, w, h, x, ins, (255, 255, 255), 0.16);
-                blend_px(buf, w, h, x, hi - ins - 1, (255, 255, 255), 0.08);
-            }
-            for y in ins..(hi - ins) {
-                blend_px(buf, w, h, ins, y, (255, 255, 255), 0.10);
-                blend_px(buf, w, h, wi - ins - 1, y, (255, 255, 255), 0.07);
-            }
-            // Editorial header hairline divider with delicate center accent notch
-            let line_y = (37.0 * ctx.scale_f).round() as i32;
-            if line_y < hi - 20 {
-                let pad = (22.0 * ctx.scale_f).round() as i32;
-                let mid = wi / 2;
-                let notch = (16.0 * ctx.scale_f).round() as i32;
-                for x in pad..(wi - pad) {
-                    let in_notch = (x - mid).abs() <= notch;
-                    if in_notch {
-                        blend_px(buf, w, h, x, line_y, ctx.pal.accent, 0.55);
-                    } else {
-                        blend_px(buf, w, h, x, line_y, ctx.pal.text, 0.18);
-                    }
-                }
-            }
-        }
     }
-}
-
-fn hf_from(h: usize) -> f32 {
-    h as f32
 }
 
 /// Polished ultra-thin Edge Aura ribbon anchored above taskbar (programmatic Ambilight).
@@ -1291,13 +969,7 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
     buf.fill(0);
     let wf = w as f32;
     let hf = h as f32;
-    let pre_drop = ctx
-        .ai
-        .drop_eta_sec
-        .filter(|e| (0.0..=3.5).contains(e))
-        .map(|e| 1.0 - e / 3.5)
-        .unwrap_or(0.0);
-    let pulse = (0.48 + ctx.bass * 0.42 + ctx.ai.drop * 0.30 + ctx.ai.drop_flash * 0.42 + pre_drop * 0.32).clamp(0.0, 1.0);
+    let pulse = (0.48 + ctx.bass * 0.42 + ctx.ai.drop * 0.30 + ctx.ai.drop_flash * 0.42).clamp(0.0, 1.0);
     let dur = ctx.ai.track_dur_ms.max(1) as f32;
     let play_u = (ctx.ai.track_pos_ms as f32 / dur).clamp(0.0, 1.0);
 
@@ -1311,7 +983,7 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
         let amp = ctx.bands[i0] * (1.0 - frac) + ctx.bands[i1] * frac;
         let col = ctx.palette.sample_base_color(ctx.custom_colors, u, ctx.phase);
         let d_play = (u - play_u).abs();
-        let play_glow = (-d_play * d_play * 1600.0).exp() * (0.42 + pre_drop * 0.40);
+        let play_glow = (-d_play * d_play * 1600.0).exp() * 0.42;
         let played_floor = if u <= play_u { 0.14 } else { 0.0 };
         let inten = ((0.20 + amp * 0.78 + played_floor) * pulse + play_glow).clamp(0.0, 1.0);
         let col_mix = lerp_rgb(col, (255, 240, 200), (play_glow * 0.7).clamp(0.0, 0.8));
@@ -1389,8 +1061,6 @@ mod tests {
                 snare_ripple: 0.4,
                 hihat_roll: 0.5,
                 melody_pitch: 0.6,
-                lufs_db: -12.0,
-                drop_eta_sec: Some(1.4),
                 track_pos_ms: 45_000,
                 track_dur_ms: 180_000,
                 ..Default::default()
@@ -1422,23 +1092,13 @@ mod tests {
         draw_atmosphere(&mut buf, w, h, &ctx);
         draw_instrumental_bloom(&mut buf, (w, h), (260.0, 90.0), 1.0, 1.0, ctx.pal, 0.8);
         draw_skin_overlay(&mut buf, w, h, DesignSkin::Default, &ctx);
-        draw_skin_overlay(&mut buf, w, h, DesignSkin::FieldInstrument, &ctx);
         draw_skin_overlay(&mut buf, w, h, DesignSkin::RetroCrt, &ctx);
-        draw_skin_overlay(&mut buf, w, h, DesignSkin::EditorialGlass, &ctx);
 
-        let tl = TimelineSnapshot {
-            track_key: "a||b".to_string(),
-            duration_ms: 180_000,
-            bins: vec![(140, 90); 180],
-            drop_markers_ms: vec![46_400],
-            chorus_spans: vec![(45_000, 75_000)],
-            instrumental_gaps: vec![(80_000, 92_000)],
-        };
-        draw_anticipation_timeline(&mut buf, w, h, 96, &tl, ctx.ai, ctx.pal, 0.0, None);
-        draw_anticipation_timeline(&mut buf, w, h, 96, &tl, ctx.ai, ctx.pal, 1.0, Some(260));
+        draw_progress_bar(&mut buf, w, h, 96, 45_000, 180_000, ctx.pal, 0.0, None);
+        draw_progress_bar(&mut buf, w, h, 96, 45_000, 180_000, ctx.pal, 1.0, Some(260));
         draw_speech_capsule(&mut buf, w, h, &ctx, 0.5);
 
-        let seek = timeline_seek_ms(260, h as i32 - 14, w as i32, h as i32, 96, 180_000);
+        let seek = timeline_seek_ms(260, h as i32 - 10, w as i32, h as i32, 96, 180_000);
         assert!(seek.is_some_and(|ms| (80_000..=100_000).contains(&ms)));
     }
 

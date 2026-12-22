@@ -36,15 +36,15 @@ const BASE_H: i32 = 656;
 
 const BG_TOP: (u8, u8, u8) = (9, 9, 11);
 const BG_BOT: (u8, u8, u8) = (9, 9, 11);
-const CARD_BG: (u8, u8, u8) = (20, 20, 23);
-const PILL_BG: (u8, u8, u8) = (28, 28, 32);
-const PILL_HOVER: (u8, u8, u8) = (38, 38, 43);
-const BORDER: (u8, u8, u8) = (39, 39, 43);
-const BORDER_STRONG: (u8, u8, u8) = (59, 59, 66);
-const ACCENT: (u8, u8, u8) = (244, 244, 245);
-const TEXT_PRI: (u8, u8, u8) = (244, 244, 245);
-const TEXT_MUTED: (u8, u8, u8) = (142, 142, 150);
-const TEXT_DARK: (u8, u8, u8) = (9, 9, 11);
+const CARD_BG: (u8, u8, u8) = (16, 16, 19);
+const PILL_BG: (u8, u8, u8) = (24, 24, 28);
+const PILL_HOVER: (u8, u8, u8) = (35, 35, 40);
+const BORDER: (u8, u8, u8) = (34, 34, 39);
+const BORDER_STRONG: (u8, u8, u8) = (56, 56, 64);
+const ACCENT: (u8, u8, u8) = (228, 228, 232);
+const TEXT_PRI: (u8, u8, u8) = (238, 238, 242);
+const TEXT_MUTED: (u8, u8, u8) = (138, 138, 148);
+const TEXT_DARK: (u8, u8, u8) = (10, 10, 12);
 const EXIT_BG: (u8, u8, u8) = (34, 18, 20);
 const EXIT_BG_HOVER: (u8, u8, u8) = (56, 24, 28);
 const EXIT_BORDER: (u8, u8, u8) = (240, 113, 120);
@@ -65,10 +65,6 @@ enum HoverTarget {
     DancerSideBtn,
     DancerPackBtn,
     DancerReloadBtn,
-    ThemeCycleBtn,
-    ThemePackBtn,
-    ThemeReloadBtn,
-    PosterBtn,
     RandBtn,
     OffsetBox,
     SttProvider(usize),
@@ -126,18 +122,6 @@ fn hit_hover(
             }
             if lay.slider_rect.contains(x, y) {
                 return HoverTarget::Slider;
-            }
-            if lay.theme_cycle_btn.contains(x, y) {
-                return HoverTarget::ThemeCycleBtn;
-            }
-            if lay.theme_pack_btn.contains(x, y) {
-                return HoverTarget::ThemePackBtn;
-            }
-            if lay.theme_reload_btn.contains(x, y) {
-                return HoverTarget::ThemeReloadBtn;
-            }
-            if lay.poster_btn.contains(x, y) {
-                return HoverTarget::PosterBtn;
             }
         }
         1 => {
@@ -267,18 +251,13 @@ struct TabLayout {
     tog_adaptive: BoxRc,
     adaptive_sub_rc: BoxRc,
     adaptive_pools: [BoxRc; 3],
-    tog_viz_ai: BoxRc,
-    tog_atmosphere: BoxRc,
-    tog_ai_profile: BoxRc,
     skin_card: BoxRc,
-    skins: [BoxRc; 4],
+    skins: [BoxRc; 2],
     skin_desc_rc: BoxRc,
     extras_card: BoxRc,
+    tog_atmosphere: BoxRc,
+    opacity_lbl_rc: BoxRc,
     slider_rect: BoxRc,
-    theme_cycle_btn: BoxRc,
-    theme_pack_btn: BoxRc,
-    theme_reload_btn: BoxRc,
-    poster_btn: BoxRc,
     // Tab 1: Colors
     pal_card: BoxRc,
     pals: [BoxRc; 9],
@@ -331,9 +310,6 @@ struct TabLayout {
     form_desc_rc: BoxRc,
     tog_dock: BoxRc,
     reset_island_btn: BoxRc,
-    timeline_card: BoxRc,
-    tog_timeline: BoxRc,
-    timeline_desc_rc: BoxRc,
     win_card: BoxRc,
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
@@ -380,53 +356,43 @@ impl TabLayout {
         let m3w = (m_inner - gap * 2) / 3;
         let hw = (m_inner - gap) / 2;
 
-        // Tab 0: Scene
-        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(122) };
-        let my1 = mode_card.t + s(28);
-        let my2 = my1 + s(34);
+        // Tab 0: Scene (calm 4-card monochrome layout)
+        let mode_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(138) };
+        let my1 = mode_card.t + s(32);
+        let my2 = my1 + s(42);
         let modes = [
-            BoxRc { l: mx, t: my1, r: mx + m4w, b: my1 + s(28) },
-            BoxRc { l: mx + m4w + gap, t: my1, r: mx + m4w * 2 + gap, b: my1 + s(28) },
-            BoxRc { l: mx + (m4w + gap) * 2, t: my1, r: mx + m4w * 3 + gap * 2, b: my1 + s(28) },
-            BoxRc { l: mx + (m4w + gap) * 3, t: my1, r: mx + m_inner, b: my1 + s(28) },
-            BoxRc { l: mx, t: my2, r: mx + m3w, b: my2 + s(28) },
-            BoxRc { l: mx + m3w + gap, t: my2, r: mx + m3w * 2 + gap, b: my2 + s(28) },
-            BoxRc { l: mx + (m3w + gap) * 2, t: my2, r: mx + m_inner, b: my2 + s(28) },
+            BoxRc { l: mx, t: my1, r: mx + m4w, b: my1 + s(34) },
+            BoxRc { l: mx + m4w + gap, t: my1, r: mx + m4w * 2 + gap, b: my1 + s(34) },
+            BoxRc { l: mx + (m4w + gap) * 2, t: my1, r: mx + m4w * 3 + gap * 2, b: my1 + s(34) },
+            BoxRc { l: mx + (m4w + gap) * 3, t: my1, r: mx + m_inner, b: my1 + s(34) },
+            BoxRc { l: mx, t: my2, r: mx + m3w, b: my2 + s(34) },
+            BoxRc { l: mx + m3w + gap, t: my2, r: mx + m3w * 2 + gap, b: my2 + s(34) },
+            BoxRc { l: mx + (m3w + gap) * 2, t: my2, r: mx + m_inner, b: my2 + s(34) },
         ];
-        let mode_desc_rc = BoxRc { l: mx, t: my2 + s(33), r: mx + m_inner, b: mode_card.b - s(6) };
+        let mode_desc_rc = BoxRc { l: mx, t: my2 + s(40), r: mx + m_inner, b: mode_card.b - s(8) };
 
-        let ai_card = BoxRc { l: pad, t: mode_card.b + s(10), r: pad + inner, b: mode_card.b + s(186) };
-        let tog_adaptive = BoxRc { l: mx, t: ai_card.t + s(28), r: mx + m_inner, b: ai_card.t + s(52) };
-        let adaptive_sub_rc = BoxRc { l: mx, t: tog_adaptive.b, r: mx + m_inner, b: tog_adaptive.b + s(17) };
-        let ap_y = adaptive_sub_rc.b + s(3);
+        let ai_card = BoxRc { l: pad, t: mode_card.b + s(12), r: pad + inner, b: mode_card.b + s(150) };
+        let tog_adaptive = BoxRc { l: mx, t: ai_card.t + s(34), r: mx + m_inner, b: ai_card.t + s(62) };
+        let adaptive_sub_rc = BoxRc { l: mx, t: tog_adaptive.b + s(2), r: mx + m_inner, b: tog_adaptive.b + s(22) };
+        let ap_y = adaptive_sub_rc.b + s(8);
         let adaptive_pools = [
-            BoxRc { l: mx, t: ap_y, r: mx + m3w, b: ap_y + s(24) },
-            BoxRc { l: mx + m3w + gap, t: ap_y, r: mx + m3w * 2 + gap, b: ap_y + s(24) },
-            BoxRc { l: mx + (m3w + gap) * 2, t: ap_y, r: mx + m_inner, b: ap_y + s(24) },
+            BoxRc { l: mx, t: ap_y, r: mx + m3w, b: ap_y + s(34) },
+            BoxRc { l: mx + m3w + gap, t: ap_y, r: mx + m3w * 2 + gap, b: ap_y + s(34) },
+            BoxRc { l: mx + (m3w + gap) * 2, t: ap_y, r: mx + m_inner, b: ap_y + s(34) },
         ];
-        let tog_viz_ai = BoxRc { l: mx, t: ap_y + s(30), r: mx + m_inner, b: ap_y + s(52) };
-        let tog_atmosphere = BoxRc { l: mx, t: tog_viz_ai.b + s(2), r: mx + m_inner, b: tog_viz_ai.b + s(24) };
-        let tog_ai_profile = BoxRc { l: mx, t: tog_atmosphere.b + s(2), r: mx + m_inner, b: tog_atmosphere.b + s(24) };
 
-        let skin_card = BoxRc { l: pad, t: ai_card.b + s(10), r: pad + inner, b: ai_card.b + s(98) };
-        let sky = skin_card.t + s(28);
+        let skin_card = BoxRc { l: pad, t: ai_card.b + s(12), r: pad + inner, b: ai_card.b + s(118) };
+        let sky = skin_card.t + s(34);
         let skins = [
-            BoxRc { l: mx, t: sky, r: mx + m4w, b: sky + s(28) },
-            BoxRc { l: mx + m4w + gap, t: sky, r: mx + m4w * 2 + gap, b: sky + s(28) },
-            BoxRc { l: mx + (m4w + gap) * 2, t: sky, r: mx + m4w * 3 + gap * 2, b: sky + s(28) },
-            BoxRc { l: mx + (m4w + gap) * 3, t: sky, r: mx + m_inner, b: sky + s(28) },
+            BoxRc { l: mx, t: sky, r: mx + hw, b: sky + s(34) },
+            BoxRc { l: mx + hw + gap, t: sky, r: mx + m_inner, b: sky + s(34) },
         ];
-        let skin_desc_rc = BoxRc { l: mx, t: sky + s(33), r: mx + m_inner, b: skin_card.b - s(6) };
+        let skin_desc_rc = BoxRc { l: mx, t: sky + s(42), r: mx + m_inner, b: skin_card.b - s(10) };
 
-        let extras_card = BoxRc { l: pad, t: skin_card.b + s(10), r: pad + inner, b: h - pad };
-        let slider_rect = BoxRc { l: mx, t: extras_card.t + s(28), r: mx + m_inner, b: extras_card.t + s(48) };
-        let tcw = (m_inner - gap * 2) * 46 / 100;
-        let tpw = (m_inner - gap * 2) * 27 / 100;
-        let ty = slider_rect.b + s(8);
-        let theme_cycle_btn = BoxRc { l: mx, t: ty, r: mx + tcw, b: ty + s(26) };
-        let theme_pack_btn = BoxRc { l: mx + tcw + gap, t: ty, r: mx + tcw + gap + tpw, b: ty + s(26) };
-        let theme_reload_btn = BoxRc { l: mx + tcw + gap * 2 + tpw, t: ty, r: mx + m_inner, b: ty + s(26) };
-        let poster_btn = BoxRc { l: mx, t: theme_cycle_btn.b + s(8), r: mx + m_inner, b: theme_cycle_btn.b + s(40) };
+        let extras_card = BoxRc { l: pad, t: skin_card.b + s(12), r: pad + inner, b: h - pad };
+        let tog_atmosphere = BoxRc { l: mx, t: extras_card.t + s(34), r: mx + m_inner, b: extras_card.t + s(62) };
+        let opacity_lbl_rc = BoxRc { l: mx, t: extras_card.t + s(78), r: mx + m_inner, b: extras_card.t + s(96) };
+        let slider_rect = BoxRc { l: mx, t: extras_card.t + s(99), r: mx + m_inner, b: extras_card.t + s(119) };
 
         // Tab 1: Colors
         let pal_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(138) };
@@ -499,36 +465,32 @@ impl TabLayout {
         let intel_status_rc = BoxRc { l: mx, t: paste_key_btn.b + s(6), r: mx + m_inner, b: stt_card.b - s(6) };
 
         // Tab 4: Window & Forms (Card | DynamicIsland | EdgeAura)
-        let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(134) };
-        let source_box = BoxRc { l: mx, t: source_card.t + s(28), r: mx + m_inner, b: source_card.t + s(58) };
-        let aw = s(32);
+        let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(150) };
+        let source_box = BoxRc { l: mx, t: source_card.t + s(34), r: mx + m_inner, b: source_card.t + s(68) };
+        let aw = s(34);
         let source_prev = BoxRc { l: source_box.l, t: source_box.t, r: source_box.l + aw, b: source_box.b };
         let source_next = BoxRc { l: source_box.r - aw, t: source_box.t, r: source_box.r, b: source_box.b };
-        let tog_media = BoxRc { l: mx, t: source_box.b + s(6), r: mx + m_inner, b: source_box.b + s(32) };
-        let tog_media_ctrl = BoxRc { l: mx, t: tog_media.b + s(2), r: mx + m_inner, b: tog_media.b + s(28) };
+        let tog_media = BoxRc { l: mx, t: source_box.b + s(10), r: mx + m_inner, b: source_box.b + s(38) };
+        let tog_media_ctrl = BoxRc { l: mx, t: tog_media.b + s(4), r: mx + m_inner, b: tog_media.b + s(32) };
 
-        let spatial_card = BoxRc { l: pad, t: source_card.b + s(10), r: pad + inner, b: source_card.b + s(144) };
-        let fy = spatial_card.t + s(28);
+        let spatial_card = BoxRc { l: pad, t: source_card.b + s(14), r: pad + inner, b: source_card.b + s(168) };
+        let fy = spatial_card.t + s(34);
         let forms = [
-            BoxRc { l: mx, t: fy, r: mx + m3w, b: fy + s(30) },
-            BoxRc { l: mx + m3w + gap, t: fy, r: mx + m3w * 2 + gap, b: fy + s(30) },
-            BoxRc { l: mx + (m3w + gap) * 2, t: fy, r: mx + m_inner, b: fy + s(30) },
+            BoxRc { l: mx, t: fy, r: mx + m3w, b: fy + s(34) },
+            BoxRc { l: mx + m3w + gap, t: fy, r: mx + m3w * 2 + gap, b: fy + s(34) },
+            BoxRc { l: mx + (m3w + gap) * 2, t: fy, r: mx + m_inner, b: fy + s(34) },
         ];
-        let form_desc_rc = BoxRc { l: mx, t: forms[0].b + s(5), r: mx + m_inner, b: forms[0].b + s(25) };
+        let form_desc_rc = BoxRc { l: mx, t: forms[0].b + s(8), r: mx + m_inner, b: forms[0].b + s(30) };
         // Shared contextual slot for Card (dock toggle) / DynamicIsland (reset btn) / EdgeAura (hint)
-        let tog_dock = BoxRc { l: mx, t: form_desc_rc.b + s(5), r: mx + m_inner, b: form_desc_rc.b + s(35) };
+        let tog_dock = BoxRc { l: mx, t: form_desc_rc.b + s(8), r: mx + m_inner, b: form_desc_rc.b + s(42) };
         let reset_island_btn = tog_dock;
 
-        let timeline_card = BoxRc { l: pad, t: spatial_card.b + s(10), r: pad + inner, b: spatial_card.b + s(84) };
-        let tog_timeline = BoxRc { l: mx, t: timeline_card.t + s(26), r: mx + m_inner, b: timeline_card.t + s(50) };
-        let timeline_desc_rc = BoxRc { l: mx, t: tog_timeline.b + s(1), r: mx + m_inner, b: timeline_card.b - s(5) };
-
-        let win_card = BoxRc { l: pad, t: timeline_card.b + s(10), r: pad + inner, b: timeline_card.b + s(136) };
-        let wy = win_card.t + s(26);
-        let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(22) };
-        let tog_topmost = BoxRc { l: mx, t: wy + s(24), r: mx + m_inner, b: wy + s(46) };
-        let tog_ct = BoxRc { l: mx, t: wy + s(48), r: mx + m_inner, b: wy + s(70) };
-        let tog_autohide = BoxRc { l: mx, t: wy + s(72), r: mx + m_inner, b: wy + s(94) };
+        let win_card = BoxRc { l: pad, t: spatial_card.b + s(14), r: pad + inner, b: spatial_card.b + s(180) };
+        let wy = win_card.t + s(34);
+        let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(28) };
+        let tog_topmost = BoxRc { l: mx, t: wy + s(32), r: mx + m_inner, b: wy + s(60) };
+        let tog_ct = BoxRc { l: mx, t: wy + s(64), r: mx + m_inner, b: wy + s(92) };
+        let tog_autohide = BoxRc { l: mx, t: wy + s(96), r: mx + m_inner, b: wy + s(124) };
 
         let exit_btn = BoxRc { l: pad, t: h - pad - s(36), r: pad + inner, b: h - pad };
 
@@ -545,18 +507,13 @@ impl TabLayout {
             tog_adaptive,
             adaptive_sub_rc,
             adaptive_pools,
-            tog_viz_ai,
-            tog_atmosphere,
-            tog_ai_profile,
             skin_card,
             skins,
             skin_desc_rc,
             extras_card,
+            tog_atmosphere,
+            opacity_lbl_rc,
             slider_rect,
-            theme_cycle_btn,
-            theme_pack_btn,
-            theme_reload_btn,
-            poster_btn,
             pal_card,
             pals,
             grad_preview,
@@ -605,9 +562,6 @@ impl TabLayout {
             form_desc_rc,
             tog_dock,
             reset_island_btn,
-            timeline_card,
-            tog_timeline,
-            timeline_desc_rc,
             win_card,
             tog_mini,
             tog_topmost,
@@ -828,9 +782,9 @@ fn draw_kbd_badge_bg(buf: &mut [u32], dims: (usize, usize), card: BoxRc, label_w
     let pad_x = scale(6, dpi);
     let bw = (label_w + pad_x * 2).max(scale(20, dpi));
     let r = card.r - scale(12, dpi);
-    let t = card.t + scale(6, dpi);
+    let t = card.t + scale(8, dpi);
     let rc = BoxRc { l: r - bw, t, r, b: t + bh };
-    fill_round(buf, dims.0, dims.1, rc, PILL_BG, BORDER_STRONG, scale(5, dpi) as f32);
+    fill_round(buf, dims.0, dims.1, rc, PILL_BG, BORDER, scale(5, dpi) as f32);
     rc
 }
 
@@ -1063,12 +1017,7 @@ unsafe fn present_settings() {
             VizMode::Horizon,
             VizMode::Chladni,
         ];
-        let skin_vals = [
-            DesignSkin::Default,
-            DesignSkin::FieldInstrument,
-            DesignSkin::RetroCrt,
-            DesignSkin::EditorialGlass,
-        ];
+        let skin_vals = [DesignSkin::Default, DesignSkin::RetroCrt];
         let pool_vals = [
             AdaptivePool::All,
             AdaptivePool::Classic,
@@ -1092,7 +1041,7 @@ unsafe fn present_settings() {
                     fill_round(buf, uw, uh, lay.modes[i], fill, bcol, sc(8));
                 }
 
-                // Adaptive & Reaction card
+                // Adaptive card
                 fill_round(buf, uw, uh, lay.ai_card, CARD_BG, BORDER, sc(12));
                 draw_toggle_anim(buf, uw, uh, lay.tog_adaptive, cur.tog_anim[14], cur.dpi);
                 if settings.adaptive_mood {
@@ -1101,14 +1050,11 @@ unsafe fn present_settings() {
                         let hov = cur.hover == HoverTarget::AdaptivePool(i);
                         let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
                         let bcol = if on { ACCENT } else { BORDER };
-                        fill_round(buf, uw, uh, lay.adaptive_pools[i], fill, bcol, sc(7));
+                        fill_round(buf, uw, uh, lay.adaptive_pools[i], fill, bcol, sc(8));
                     }
                 }
-                draw_toggle_anim(buf, uw, uh, lay.tog_viz_ai, cur.tog_anim[10], cur.dpi);
-                draw_toggle_anim(buf, uw, uh, lay.tog_atmosphere, cur.tog_anim[13], cur.dpi);
-                draw_toggle_anim(buf, uw, uh, lay.tog_ai_profile, cur.tog_anim[8], cur.dpi);
 
-                // Skin / Texture card
+                // Screen style card
                 fill_round(buf, uw, uh, lay.skin_card, CARD_BG, BORDER, sc(12));
                 for (i, &sk) in skin_vals.iter().enumerate() {
                     let on = settings.skin == sk;
@@ -1118,8 +1064,13 @@ unsafe fn present_settings() {
                     fill_round(buf, uw, uh, lay.skins[i], fill, bcol, sc(8));
                 }
 
-                // Opacity, presets & poster card
+                // Atmosphere & Opacity card
                 fill_round(buf, uw, uh, lay.extras_card, CARD_BG, BORDER, sc(12));
+                draw_toggle_anim(buf, uw, uh, lay.tog_atmosphere, cur.tog_anim[13], cur.dpi);
+                let div_y = lay.extras_card.t + scale(70, cur.dpi);
+                for x in lay.tog_atmosphere.l..=lay.tog_atmosphere.r {
+                    blend_px(buf, uw, uh, x, div_y, BORDER, 0.72);
+                }
                 let th = scale(6, cur.dpi);
                 let cy = (lay.slider_rect.t + lay.slider_rect.b) / 2;
                 let track = BoxRc { l: lay.slider_rect.l, t: cy - th / 2, r: lay.slider_rect.r, b: cy + th / 2 };
@@ -1136,15 +1087,6 @@ unsafe fn present_settings() {
                     sc(7)
                 };
                 fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
-                let tc_hov = cur.hover == HoverTarget::ThemeCycleBtn;
-                fill_round(buf, uw, uh, lay.theme_cycle_btn, if tc_hov { PILL_HOVER } else { PILL_BG }, if tc_hov { ACCENT } else { BORDER }, sc(8));
-                let tp_hov = cur.hover == HoverTarget::ThemePackBtn;
-                fill_round(buf, uw, uh, lay.theme_pack_btn, if tp_hov { PILL_HOVER } else { PILL_BG }, if tp_hov { ACCENT } else { BORDER }, sc(8));
-                let tr_hov = cur.hover == HoverTarget::ThemeReloadBtn;
-                fill_round(buf, uw, uh, lay.theme_reload_btn, if tr_hov { PILL_HOVER } else { PILL_BG }, if tr_hov { ACCENT } else { BORDER }, sc(8));
-                let pst_hov = cur.hover == HoverTarget::PosterBtn;
-                let pst_fill = if pst_hov { (255, 255, 255) } else { ACCENT };
-                fill_round(buf, uw, uh, lay.poster_btn, pst_fill, pst_fill, sc(8));
             }
             1 => {
                 // Palette card
@@ -1302,10 +1244,6 @@ unsafe fn present_settings() {
                     WindowForm::EdgeAura => {}
                 }
 
-                // Timeline card
-                fill_round(buf, uw, uh, lay.timeline_card, CARD_BG, BORDER, sc(12));
-                draw_toggle_anim(buf, uw, uh, lay.tog_timeline, cur.tog_anim[17], cur.dpi);
-
                 // Window behavior card
                 fill_round(buf, uw, uh, lay.win_card, CARD_BG, BORDER, sc(12));
                 draw_toggle_anim(buf, uw, uh, lay.tog_mini, cur.tog_anim[1], cur.dpi);
@@ -1402,7 +1340,7 @@ unsafe fn present_settings() {
 
         match cur.active_tab {
             0 => {
-                draw_text(surf.dc, cur.font_small, "Режим визуализации", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(6, cur.dpi), right: lay.mode_card.r - scale(56, cur.dpi), bottom: lay.mode_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Режим", RECT { left: lay.mode_card.l + scale(12, cur.dpi), top: lay.mode_card.t + scale(8, cur.dpi), right: lay.mode_card.r - scale(56, cur.dpi), bottom: lay.mode_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 if let Some(rc) = kbd_mode {
                     draw_text(surf.dc, cur.font_mono, "1–7", rc.to_rect(), TEXT_MUTED, DT_CENTER);
                 }
@@ -1412,23 +1350,20 @@ unsafe fn present_settings() {
                 }
                 draw_text(surf.dc, cur.font_small, settings.mode.desc(), lay.mode_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "Авто-режим и реакция", RECT { left: lay.ai_card.l + scale(12, cur.dpi), top: lay.ai_card.t + scale(6, cur.dpi), right: lay.ai_card.r - scale(12, cur.dpi), bottom: lay.ai_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Авто-режим сцен по настроению", RECT { left: lay.tog_adaptive.l, top: lay.tog_adaptive.t, right: lay.tog_adaptive.r - scale(48, cur.dpi), bottom: lay.tog_adaptive.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Авто-режим", RECT { left: lay.ai_card.l + scale(12, cur.dpi), top: lay.ai_card.t + scale(8, cur.dpi), right: lay.ai_card.r - scale(12, cur.dpi), bottom: lay.ai_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Автопереключение по ритму", RECT { left: lay.tog_adaptive.l, top: lay.tog_adaptive.t, right: lay.tog_adaptive.r - scale(48, cur.dpi), bottom: lay.tog_adaptive.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 let ad_status = ui::adaptive_status_label();
-                draw_text(surf.dc, cur.font_mono, &ad_status, lay.adaptive_sub_rc.to_rect(), if settings.adaptive_mood { ACCENT } else { TEXT_MUTED }, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_mono, &ad_status, lay.adaptive_sub_rc.to_rect(), if settings.adaptive_mood { TEXT_PRI } else { TEXT_MUTED }, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.adaptive_mood {
                     for (i, &pl) in pool_vals.iter().enumerate() {
                         let on = settings.adaptive_pool == pl;
                         draw_text(surf.dc, if on { cur.font_semi } else { cur.font_reg }, pl.label(), lay.adaptive_pools[i].to_rect(), if on { TEXT_DARK } else { TEXT_PRI }, DT_CENTER);
                     }
                 } else {
-                    draw_text(surf.dc, cur.font_small, "Включите, чтобы выбрать пул режимов", RECT { left: lay.adaptive_pools[0].l, top: lay.adaptive_pools[0].t, right: lay.adaptive_pools[2].r, bottom: lay.adaptive_pools[0].b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, "Включите, чтобы выбрать набор режимов", RECT { left: lay.adaptive_pools[0].l, top: lay.adaptive_pools[0].t, right: lay.adaptive_pools[2].r, bottom: lay.adaptive_pools[0].b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
-                draw_text(surf.dc, cur.font_small, "Реакция графиков на дроп/бит", RECT { left: lay.tog_viz_ai.l, top: lay.tog_viz_ai.t, right: lay.tog_viz_ai.r - scale(48, cur.dpi), bottom: lay.tog_viz_ai.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "Атмосфера и микропогода", RECT { left: lay.tog_atmosphere.l, top: lay.tog_atmosphere.t, right: lay.tog_atmosphere.r - scale(48, cur.dpi), bottom: lay.tog_atmosphere.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "ИИ-профиль трека (1 запрос/трек)", RECT { left: lay.tog_ai_profile.l, top: lay.tog_ai_profile.t, right: lay.tog_ai_profile.r - scale(48, cur.dpi), bottom: lay.tog_ai_profile.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "Дизайн-язык (скин)", RECT { left: lay.skin_card.l + scale(12, cur.dpi), top: lay.skin_card.t + scale(6, cur.dpi), right: lay.skin_card.r - scale(44, cur.dpi), bottom: lay.skin_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Стиль экрана", RECT { left: lay.skin_card.l + scale(12, cur.dpi), top: lay.skin_card.t + scale(8, cur.dpi), right: lay.skin_card.r - scale(44, cur.dpi), bottom: lay.skin_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 if let Some(rc) = kbd_skin {
                     draw_text(surf.dc, cur.font_mono, "S", rc.to_rect(), TEXT_MUTED, DT_CENTER);
                 }
@@ -1438,14 +1373,10 @@ unsafe fn present_settings() {
                 }
                 draw_text(surf.dc, cur.font_small, settings.skin.desc(), lay.skin_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "Прозрачность · пресеты · постер", RECT { left: lay.extras_card.l + scale(12, cur.dpi), top: lay.extras_card.t + scale(6, cur.dpi), right: lay.extras_card.r - scale(64, cur.dpi), bottom: lay.extras_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_mono, &format!("{}%", settings.opacity_pct), RECT { left: lay.extras_card.r - scale(64, cur.dpi), top: lay.extras_card.t + scale(6, cur.dpi), right: lay.extras_card.r - scale(12, cur.dpi), bottom: lay.extras_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_RIGHT);
-                let theme_lbl = ui::theme_pack_status();
-                draw_text(surf.dc, cur.font_small, &theme_lbl, lay.theme_cycle_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "Папка", lay.theme_pack_btn.to_rect(), TEXT_PRI, DT_CENTER);
-                draw_text(surf.dc, cur.font_small, "Обновить", lay.theme_reload_btn.to_rect(), TEXT_PRI, DT_CENTER);
-                let poster_lbl = ui::poster_status_label();
-                draw_text(surf.dc, cur.font_semi, &poster_lbl, lay.poster_btn.to_rect(), TEXT_DARK, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Атмосфера и прозрачность", RECT { left: lay.extras_card.l + scale(12, cur.dpi), top: lay.extras_card.t + scale(8, cur.dpi), right: lay.extras_card.r - scale(12, cur.dpi), bottom: lay.extras_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_reg, "Атмосфера и микропогода", RECT { left: lay.tog_atmosphere.l, top: lay.tog_atmosphere.t, right: lay.tog_atmosphere.r - scale(48, cur.dpi), bottom: lay.tog_atmosphere.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Прозрачность", RECT { left: lay.opacity_lbl_rc.l, top: lay.opacity_lbl_rc.t, right: lay.opacity_lbl_rc.r - scale(56, cur.dpi), bottom: lay.opacity_lbl_rc.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_mono, &format!("{}%", settings.opacity_pct), RECT { left: lay.opacity_lbl_rc.r - scale(56, cur.dpi), top: lay.opacity_lbl_rc.t, right: lay.opacity_lbl_rc.r, bottom: lay.opacity_lbl_rc.b }, TEXT_PRI, DT_RIGHT);
             }
             1 => {
                 draw_text(surf.dc, cur.font_small, "Цветовая палитра", RECT { left: lay.pal_card.l + scale(12, cur.dpi), top: lay.pal_card.t + scale(6, cur.dpi), right: lay.pal_card.r - scale(44, cur.dpi), bottom: lay.pal_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
@@ -1579,7 +1510,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, &hint, lay.intel_status_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             _ => {
-                draw_text(surf.dc, cur.font_small, "Источник трека (SMTC)", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(6, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Источник трека", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 let src_text = if settings.preferred_source.is_empty() {
                     "Авто (видимое окно)"
                 } else {
@@ -1591,7 +1522,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_reg, "Показывать название трека", RECT { left: lay.tog_media.l, top: lay.tog_media.t, right: lay.tog_media.r - scale(48, cur.dpi), bottom: lay.tog_media.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Кнопки плеера при наведении", RECT { left: lay.tog_media_ctrl.l, top: lay.tog_media_ctrl.t, right: lay.tog_media_ctrl.r - scale(48, cur.dpi), bottom: lay.tog_media_ctrl.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
-                draw_text(surf.dc, cur.font_small, "Форма окна", RECT { left: lay.spatial_card.l + scale(12, cur.dpi), top: lay.spatial_card.t + scale(6, cur.dpi), right: lay.spatial_card.r - scale(44, cur.dpi), bottom: lay.spatial_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Форма окна", RECT { left: lay.spatial_card.l + scale(12, cur.dpi), top: lay.spatial_card.t + scale(8, cur.dpi), right: lay.spatial_card.r - scale(44, cur.dpi), bottom: lay.spatial_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 if let Some(rc) = kbd_form {
                     draw_text(surf.dc, cur.font_mono, "W", rc.to_rect(), TEXT_MUTED, DT_CENTER);
                 }
@@ -1612,11 +1543,7 @@ unsafe fn present_settings() {
                     }
                 }
 
-                draw_text(surf.dc, cur.font_small, "Таймлайн и дропы", RECT { left: lay.timeline_card.l + scale(12, cur.dpi), top: lay.timeline_card.t + scale(6, cur.dpi), right: lay.timeline_card.r - scale(12, cur.dpi), bottom: lay.timeline_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Карта трека и отсчёт до дропа", RECT { left: lay.tog_timeline.l, top: lay.tog_timeline.t, right: lay.tog_timeline.r - scale(48, cur.dpi), bottom: lay.tog_timeline.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "Метки дропов копятся после первого прослушивания", lay.timeline_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
-
-                draw_text(surf.dc, cur.font_small, "Поведение окна", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(6, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Поведение окна", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(8, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер) [F]", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Поверх всех окон [T]", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Сквозные клики", RECT { left: lay.tog_ct.l, top: lay.tog_ct.t, right: lay.tog_ct.r - scale(48, cur.dpi), bottom: lay.tog_ct.b }, TEXT_PRI, DT_LEFT);
@@ -1832,27 +1759,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                         }
                     }
-                    if lay.tog_viz_ai.contains(x, y) {
-                        ui::set_viz_music_ai(!settings.viz_music_ai);
-                        sync_settings_ui();
-                        return 0;
-                    }
                     if lay.tog_atmosphere.contains(x, y) {
                         ui::set_atmosphere_fx(!settings.atmosphere_fx);
                         sync_settings_ui();
                         return 0;
                     }
-                    if lay.tog_ai_profile.contains(x, y) {
-                        ui::set_ai_track_profile(!settings.music_ai.ai_track_profile);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    let skin_vals = [
-                        DesignSkin::Default,
-                        DesignSkin::FieldInstrument,
-                        DesignSkin::RetroCrt,
-                        DesignSkin::EditorialGlass,
-                    ];
+                    let skin_vals = [DesignSkin::Default, DesignSkin::RetroCrt];
                     for (i, &sk) in skin_vals.iter().enumerate() {
                         if lay.skins[i].contains(x, y) {
                             ui::set_skin(sk);
@@ -1866,25 +1778,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         set_st(c);
                         SetCapture(hwnd);
                         update_drag(&lay, x, y, false);
-                        return 0;
-                    }
-                    if lay.theme_cycle_btn.contains(x, y) {
-                        let _ = ui::cycle_theme_pack();
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.theme_pack_btn.contains(x, y) {
-                        ui::open_theme_packs_folder();
-                        return 0;
-                    }
-                    if lay.theme_reload_btn.contains(x, y) {
-                        let _ = ui::reload_theme_packs();
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.poster_btn.contains(x, y) {
-                        let _ = ui::generate_track_poster_now();
-                        sync_settings_ui();
                         return 0;
                     }
                 }
@@ -2105,11 +1998,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                         }
                         WindowForm::EdgeAura => {}
-                    }
-                    if lay.tog_timeline.contains(x, y) {
-                        ui::set_anticipation_timeline(!settings.anticipation_timeline);
-                        sync_settings_ui();
-                        return 0;
                     }
                     if lay.tog_mini.contains(x, y) {
                         ui::set_mini_mode(!settings.mini_mode);
@@ -2443,10 +2331,6 @@ mod tests {
         assert_eq!(hit_hover(&lay, 0, all_on, w, h, skx, sky), HoverTarget::Skin(1));
         let (sx, sy) = center(lay.slider_rect);
         assert_eq!(hit_hover(&lay, 0, all_on, w, h, sx, sy), HoverTarget::Slider);
-        let (tcx, tcy) = center(lay.theme_cycle_btn);
-        assert_eq!(hit_hover(&lay, 0, all_on, w, h, tcx, tcy), HoverTarget::ThemeCycleBtn);
-        let (psx, psy) = center(lay.poster_btn);
-        assert_eq!(hit_hover(&lay, 0, all_on, w, h, psx, psy), HoverTarget::PosterBtn);
 
         let (p8x, p8y) = center(lay.pals[8]);
         assert_eq!(hit_hover(&lay, 1, all_on, w, h, p8x, p8y), HoverTarget::Palette(8));
@@ -2499,19 +2383,12 @@ mod tests {
                 ("pool0", lay.adaptive_pools[0]),
                 ("pool1", lay.adaptive_pools[1]),
                 ("pool2", lay.adaptive_pools[2]),
-                ("tog_viz_ai", lay.tog_viz_ai),
-                ("tog_atmosphere", lay.tog_atmosphere),
-                ("tog_ai_profile", lay.tog_ai_profile),
                 ("skin0", lay.skins[0]),
                 ("skin1", lay.skins[1]),
-                ("skin2", lay.skins[2]),
-                ("skin3", lay.skins[3]),
                 ("skin_desc", lay.skin_desc_rc),
+                ("tog_atmosphere", lay.tog_atmosphere),
+                ("opacity_lbl", lay.opacity_lbl_rc),
                 ("slider", lay.slider_rect),
-                ("theme_cycle", lay.theme_cycle_btn),
-                ("theme_pack", lay.theme_pack_btn),
-                ("theme_reload", lay.theme_reload_btn),
-                ("poster", lay.poster_btn),
             ];
             for (n, r) in tab0 {
                 assert_in_bounds(r, w, h, n);
@@ -2597,8 +2474,6 @@ mod tests {
                 ("form2", lay.forms[2]),
                 ("form_desc", lay.form_desc_rc),
                 ("tog_dock", lay.tog_dock),
-                ("tog_timeline", lay.tog_timeline),
-                ("timeline_desc", lay.timeline_desc_rc),
                 ("tog_mini", lay.tog_mini),
                 ("tog_top", lay.tog_topmost),
                 ("tog_ct", lay.tog_ct),

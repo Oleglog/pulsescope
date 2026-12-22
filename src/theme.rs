@@ -74,41 +74,47 @@ impl AdaptivePool {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DesignSkin {
     #[default]
     Default,
-    FieldInstrument,
     RetroCrt,
-    EditorialGlass,
+}
+
+impl<'de> Deserialize<'de> for DesignSkin {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer).unwrap_or_default();
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "retrocrt" => Self::RetroCrt,
+            // Legacy "fieldinstrument", "editorialglass", and unknown values fall back to Default
+            _ => Self::Default,
+        })
+    }
 }
 
 impl DesignSkin {
     pub fn next(self) -> Self {
         match self {
-            Self::Default => Self::FieldInstrument,
-            Self::FieldInstrument => Self::RetroCrt,
-            Self::RetroCrt => Self::EditorialGlass,
-            Self::EditorialGlass => Self::Default,
+            Self::Default => Self::RetroCrt,
+            Self::RetroCrt => Self::Default,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "Стекло",
-            Self::FieldInstrument => "Прибор",
+            Self::Default => "Чистый",
             Self::RetroCrt => "CRT",
-            Self::EditorialGlass => "Эдитор",
         }
     }
 
     pub fn desc(self) -> &'static str {
         match self {
-            Self::Default => "Чистый тёмный корпус с мягкой верхней гранью",
-            Self::FieldInstrument => "Матовый металл, винты и аналоговый VU-метр dB",
-            Self::RetroCrt => "Линии развёртки, фосфор, сетка и виньетка ЭЛТ",
-            Self::EditorialGlass => "Двойная рамка, диагональный блик и чистая грань",
+            Self::Default => "Чистый тёмный экран без лишних эффектов",
+            Self::RetroCrt => "ЭЛТ-развёртка, фосфор, сетка и виньетка",
         }
     }
 }
@@ -348,7 +354,7 @@ pub struct AppSettings {
     pub window_form: WindowForm,
     #[serde(default)]
     pub dock_to_player: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub anticipation_timeline: bool,
     #[serde(default = "default_true")]
     pub living_lyrics: bool,
@@ -433,7 +439,7 @@ impl Default for AppSettings {
             skin: DesignSkin::Default,
             window_form: WindowForm::Card,
             dock_to_player: false,
-            anticipation_timeline: true,
+            anticipation_timeline: false,
             living_lyrics: true,
             atmosphere_fx: true,
             speech_capsule: true,
@@ -764,10 +770,15 @@ mod tests {
         assert_eq!(VizMode::Horizon.next(), VizMode::Chladni);
         assert_eq!(VizMode::Chladni.next(), VizMode::Bars);
 
-        assert_eq!(DesignSkin::Default.next(), DesignSkin::FieldInstrument);
-        assert_eq!(DesignSkin::FieldInstrument.next(), DesignSkin::RetroCrt);
-        assert_eq!(DesignSkin::RetroCrt.next(), DesignSkin::EditorialGlass);
-        assert_eq!(DesignSkin::EditorialGlass.next(), DesignSkin::Default);
+        assert_eq!(DesignSkin::Default.next(), DesignSkin::RetroCrt);
+        assert_eq!(DesignSkin::RetroCrt.next(), DesignSkin::Default);
+
+        let legacy_fi: DesignSkin = serde_json::from_str("\"fieldinstrument\"").unwrap();
+        assert_eq!(legacy_fi, DesignSkin::Default);
+        let legacy_eg: DesignSkin = serde_json::from_str("\"editorialglass\"").unwrap();
+        assert_eq!(legacy_eg, DesignSkin::Default);
+        let crt: DesignSkin = serde_json::from_str("\"retrocrt\"").unwrap();
+        assert_eq!(crt, DesignSkin::RetroCrt);
 
         assert_eq!(WindowForm::Card.next(), WindowForm::DynamicIsland);
         assert_eq!(WindowForm::DynamicIsland.next(), WindowForm::EdgeAura);
@@ -806,7 +817,7 @@ mod tests {
         let path = env::temp_dir().join(format!("pulsescope_settings_{}.json", std::process::id()));
         let s = AppSettings {
             mode: VizMode::Particles,
-            skin: DesignSkin::FieldInstrument,
+            skin: DesignSkin::RetroCrt,
             window_form: WindowForm::DynamicIsland,
             dock_to_player: true,
             anticipation_timeline: false,
