@@ -624,7 +624,7 @@ fn score_lrclib_candidate(item: &LrcLibResponse, artist: &str, title: &str, dura
 fn fetch_lrclib(artist: &str, title: &str, duration_ms: u64) -> TrackLyrics {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(6))
-        .user_agent("PulseScope/0.22.0 (https://github.com/Oleglog/pulsescope)")
+        .user_agent("PulseScope/0.23.0 (https://github.com/Oleglog/pulsescope)")
         .build();
 
     let mut candidates: Vec<LrcLibResponse> = Vec::new();
