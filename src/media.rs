@@ -32,9 +32,9 @@ pub enum RepeatMode {
 impl RepeatMode {
     pub fn next(self) -> Self {
         match self {
-            Self::Off => Self::All,
-            Self::All => Self::One,
-            Self::One => Self::Off,
+            Self::Off => Self::One,
+            Self::One => Self::All,
+            Self::All => Self::Off,
         }
     }
 }
@@ -957,10 +957,10 @@ fn execute_media_command(
                 .is_some_and(|a| a.eq_ignore_ascii_case(&sess_app));
 
             if native_ok && !local_on {
-                let next_mode = match cur_native {
-                    RepeatMode::Off => MediaPlaybackAutoRepeatMode::Track,
-                    RepeatMode::One => MediaPlaybackAutoRepeatMode::List,
-                    RepeatMode::All => MediaPlaybackAutoRepeatMode::None,
+                let next_mode = match cur_native.next() {
+                    RepeatMode::One => MediaPlaybackAutoRepeatMode::Track,
+                    RepeatMode::All => MediaPlaybackAutoRepeatMode::List,
+                    RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
                 };
                 let applied = session
                     .TryChangeAutoRepeatModeAsync(next_mode)
@@ -1095,14 +1095,15 @@ mod tests {
 
     #[test]
     fn repeat_mode_cycles_cleanly() {
-        assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
-        assert_eq!(RepeatMode::All.next(), RepeatMode::One);
-        assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+        assert_eq!(RepeatMode::Off.next(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.next(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.next(), RepeatMode::Off);
     }
 
     #[test]
     fn friendly_app_names_map_known_players() {
         assert_eq!(friendly_app_name("Spotify.exe"), "Spotify");
+        assert_eq!(friendly_app_name("Yandex Music.exe"), "Яндекс Музыка");
         assert_eq!(friendly_app_name("thorium.exe"), "Thorium");
         assert_eq!(friendly_app_name("Chrome._crx_abc"), "Chrome");
         assert_eq!(friendly_app_name("customPlayer.exe"), "CustomPlayer");
