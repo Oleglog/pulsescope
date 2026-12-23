@@ -278,10 +278,6 @@ pub fn save_library_to(lib_dir: &Path, lib: &DancerLibrary) -> Result<(), String
     Ok(())
 }
 
-pub fn save_library(lib: &DancerLibrary) -> Result<(), String> {
-    save_library_to(&dancer_library_dir(), lib)
-}
-
 fn allocate_hero_id(lib: &mut DancerLibrary, name_hint: &str) -> (u64, String) {
     lib.next_seq = lib.next_seq.saturating_add(1);
     let seq = lib.next_seq;
