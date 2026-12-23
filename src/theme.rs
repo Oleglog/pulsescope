@@ -843,6 +843,7 @@ mod tests {
             dancer_mode: true,
             dancer_kind: DancerKind::Breakdance,
             dancer_side: DancerSide::Left,
+            dancer_slot_scheme: DancerSlotScheme::Slots5,
             dancer_pos_x: 0.25,
             lyrics_offset_ms: -200,
             music_ai: MusicAiConfig::default(),
