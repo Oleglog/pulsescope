@@ -1,5 +1,5 @@
 use crate::dsp::NUM_BANDS;
-use crate::render::{add_px, add_px_q8, blend_px_q8, pack_px, sd_round_rect, FxState, VizAiFx};
+use crate::render::{add_px, add_px_q8, blend_px, blend_px_q8, pack_px, sd_round_rect, FxState, VizAiFx};
 use crate::scene_pack::SceneReactivity;
 use crate::theme::{lerp_rgb, shade_color, CustomColors, Palette, PaletteKind};
 use std::f32::consts::{PI, TAU};
