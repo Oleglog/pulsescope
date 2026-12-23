@@ -403,7 +403,7 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
                     g.clamp(0.0, 255.0) as u8,
                     b.clamp(0.0, 255.0) as u8,
                 );
-                if sd < -3.0 && x + 1 <= x1 {
+                if sd < -3.0 && x < x1 {
                     let px = pack_px(col.0, col.1, col.2);
                     let row = y * w;
                     buf[row + x] = px;
