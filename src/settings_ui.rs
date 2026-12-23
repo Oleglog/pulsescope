@@ -1839,9 +1839,8 @@ unsafe fn present_settings() {
 
                     let start_idx = page * HEROES_PER_PAGE;
                     let vis_count = total_items.saturating_sub(start_idx).min(HEROES_PER_PAGE);
-                    for vis_i in 0..vis_count {
+                    for (vis_i, &rc) in lay.dancer_list_rows.iter().enumerate().take(vis_count) {
                         let g_idx = start_idx + vis_i;
-                        let rc = lay.dancer_list_rows[vis_i];
                         let (on, is_custom) = if g_idx < BUILTIN_HEROES.len() {
                             (
                                 settings.active_custom_hero_id.is_none()
@@ -2410,9 +2409,8 @@ unsafe fn present_settings() {
 
                     let start_idx = page * HEROES_PER_PAGE;
                     let vis_count = total_items.saturating_sub(start_idx).min(HEROES_PER_PAGE);
-                    for vis_i in 0..vis_count {
+                    for (vis_i, &rc) in lay.dancer_list_rows.iter().enumerate().take(vis_count) {
                         let g_idx = start_idx + vis_i;
-                        let rc = lay.dancer_list_rows[vis_i];
                         let (name, badge, on, is_custom) = if g_idx < BUILTIN_HEROES.len() {
                             let (kind, lbl) = BUILTIN_HEROES[g_idx];
                             let active = settings.active_custom_hero_id.is_none()
@@ -3150,8 +3148,7 @@ unsafe extern "system" fn settings_wnd_proc(
 
                         let start_idx = page * HEROES_PER_PAGE;
                         let vis_count = total_items.saturating_sub(start_idx).min(HEROES_PER_PAGE);
-                        for vis_i in 0..vis_count {
-                            let rc = lay.dancer_list_rows[vis_i];
+                        for (vis_i, &rc) in lay.dancer_list_rows.iter().enumerate().take(vis_count) {
                             if rc.contains(x, y) {
                                 let g_idx = start_idx + vis_i;
                                 if g_idx < BUILTIN_HEROES.len() {

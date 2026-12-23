@@ -449,10 +449,10 @@ fn decode_custom_anim(path: &Path) -> Option<SpriteAnim> {
     frames_to_sprite_anim(vec![Frame::new(rgba)], Some(MAX_CUSTOM_DIM))
 }
 
-fn resolve_anim_from<'a>(
-    custom_main: Option<&'a SpriteAnim>,
+fn resolve_anim_from(
+    custom_main: Option<&SpriteAnim>,
     r: SpriteRef,
-) -> Option<&'a SpriteAnim> {
+) -> Option<&SpriteAnim> {
     match r {
         SpriteRef::Builtin(b) => builtin_anim(b),
         SpriteRef::CustomMain => custom_main,
