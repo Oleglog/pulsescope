@@ -191,7 +191,7 @@ pub struct FrameView<'a> {
     pub ai_fx: VizAiFx,
     pub fx: &'a FxState,
     pub joker: Option<&'a crate::joker::JokerState>,
-    pub dancer: Option<&'a crate::dancer::DancerState>,
+    pub dancers: &'a [crate::dancer::DancerState],
 }
 
 pub fn gear_button_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32) {
@@ -2545,7 +2545,7 @@ pub fn render_frame_pixels_with_crossfade(
         joker.draw(buf, w, h, scale_f, pal);
     }
 
-    if let Some(dancer) = view.dancer {
+    for dancer in view.dancers {
         dancer.draw(buf, w, h, scale_f, pal);
     }
 
@@ -2636,7 +2636,7 @@ mod tests {
                     ai_fx: VizAiFx::default(),
                     fx: &fx,
                     joker: None,
-                    dancer: None,
+                    dancers: &[],
                 };
                 render_frame_pixels(&mut buf, w, h, &view);
                 apply_rounded_alpha_premul(&mut buf, w, h, 18.0);
@@ -2704,7 +2704,7 @@ mod tests {
                 },
                 fx: &fx,
                 joker: None,
-                dancer: None,
+                dancers: &[],
             };
             render_frame_pixels(&mut buf, w, h, &view);
             // Simulate GDI zeroing alpha in top strip
@@ -2769,7 +2769,7 @@ mod tests {
             ai_fx: VizAiFx::default(),
             fx: &fx,
             joker: None,
-            dancer: None,
+            dancers: &[],
         };
         draw_ambient_glow(&mut bar_buf, 400, 200, pal, 0.6, 0.2, VizAiFx::default());
         let bg_sample = bar_buf[180 * 400 + 200];

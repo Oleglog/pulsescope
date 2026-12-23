@@ -179,6 +179,25 @@ pub enum DancerKind {
     Breakdance,
 }
 
+impl DancerKind {
+    pub fn hero_id(self) -> &'static str {
+        match self {
+            Self::Combo => "builtin:combo",
+            Self::Toothless => "builtin:toothless",
+            Self::Breakdance => "builtin:breakdance",
+        }
+    }
+
+    pub fn from_hero_id(id: &str) -> Option<Self> {
+        match id {
+            "builtin:combo" => Some(Self::Combo),
+            "builtin:toothless" => Some(Self::Toothless),
+            "builtin:breakdance" => Some(Self::Breakdance),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DancerSide {
@@ -414,6 +433,10 @@ pub struct AppSettings {
     pub dancer_side: DancerSide,
     #[serde(default)]
     pub active_custom_hero_id: Option<String>,
+    #[serde(default)]
+    pub active_dancers: Option<Vec<String>>,
+    #[serde(default)]
+    pub dancer_positions: std::collections::BTreeMap<String, f32>,
     #[serde(default = "default_one")]
     pub dancer_pos_x: f32,
     #[serde(default)]
@@ -488,6 +511,8 @@ impl Default for AppSettings {
             dancer_kind: DancerKind::Combo,
             dancer_side: DancerSide::Right,
             active_custom_hero_id: None,
+            active_dancers: Some(vec![DancerKind::Combo.hero_id().to_string()]),
+            dancer_positions: std::collections::BTreeMap::new(),
             dancer_pos_x: 1.0,
             lyrics_offset_ms: 0,
             music_ai: MusicAiConfig::default(),
@@ -514,6 +539,14 @@ impl AppSettings {
         s.opacity_pct = s.opacity_pct.clamp(35, 100);
         s.edge_intensity_pct = s.edge_intensity_pct.clamp(20, 160);
         s.edge_height_px = s.edge_height_px.clamp(12, 56);
+        if s.active_dancers.is_none() {
+            let initial = if let Some(cid) = s.active_custom_hero_id.clone() {
+                cid
+            } else {
+                s.dancer_kind.hero_id().to_string()
+            };
+            s.active_dancers = Some(vec![initial]);
+        }
         s.dancer_pos_x = s.dancer_pos_x.clamp(0.0, 1.0);
         s.lyrics_offset_ms = s.lyrics_offset_ms.clamp(-3000, 3000);
         s.music_ai.latency_comp_ms = s.music_ai.latency_comp_ms.clamp(0.0, 120.0);
@@ -797,6 +830,15 @@ mod tests {
             dancer_kind: DancerKind::Breakdance,
             dancer_side: DancerSide::Left,
             active_custom_hero_id: Some("hero_1_cat".to_string()),
+            active_dancers: Some(vec![
+                DancerKind::Toothless.hero_id().to_string(),
+                "hero_1_cat".to_string(),
+            ]),
+            dancer_positions: {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert("hero_1_cat".to_string(), 0.35);
+                m
+            },
             dancer_pos_x: 0.25,
             lyrics_offset_ms: -200,
             music_ai: MusicAiConfig::default(),
@@ -813,6 +855,7 @@ mod tests {
         assert_eq!(legacy.palette, PaletteKind::Mono);
         assert_eq!(legacy.window_form, WindowForm::Card);
         assert_eq!(legacy.active_custom_hero_id, None);
+        assert_eq!(legacy.active_dancers, None);
     }
 
     #[test]

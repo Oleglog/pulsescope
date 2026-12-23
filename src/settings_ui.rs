@@ -1329,6 +1329,34 @@ fn media_hash(title: &str, app: &str, playing: bool) -> u64 {
     h
 }
 
+fn draw_check_mark(buf: &mut [u32], w: usize, h: usize, box_rc: BoxRc, color: (u8, u8, u8)) {
+    let px_col = pack_px(color.0, color.1, color.2);
+    let bw = (box_rc.r - box_rc.l).max(1) as f32;
+    let bh = (box_rc.b - box_rc.t).max(1) as f32;
+    let p0 = (box_rc.l as f32 + bw * 0.24, box_rc.t as f32 + bh * 0.52);
+    let p1 = (box_rc.l as f32 + bw * 0.43, box_rc.t as f32 + bh * 0.72);
+    let p2 = (box_rc.l as f32 + bw * 0.78, box_rc.t as f32 + bh * 0.30);
+    let stroke = |buf: &mut [u32], a: (f32, f32), b: (f32, f32)| {
+        let steps = ((b.0 - a.0).abs().max((b.1 - a.1).abs()) * 2.0).ceil() as i32;
+        for s in 0..=steps {
+            let t = if steps > 0 { s as f32 / steps as f32 } else { 0.0 };
+            let x = (a.0 + (b.0 - a.0) * t).round() as i32;
+            let y = (a.1 + (b.1 - a.1) * t).round() as i32;
+            for oy in 0..=1 {
+                for ox in 0..=1 {
+                    let xx = x + ox;
+                    let yy = y + oy;
+                    if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h {
+                        buf[yy as usize * w + xx as usize] = px_col;
+                    }
+                }
+            }
+        }
+    };
+    stroke(buf, p0, p1);
+    stroke(buf, p1, p2);
+}
+
 fn hero_row_parts(rc: BoxRc, dpi: i32, is_custom: bool) -> (BoxRc, BoxRc, Option<BoxRc>) {
     if is_custom {
         let del_rc = BoxRc {
@@ -1828,6 +1856,7 @@ unsafe fn present_settings() {
                     fill_round(buf, uw, uh, lay.dancer_pack_btn, if dp_hov { PILL_HOVER } else { PILL_BG }, if dp_hov { BORDER_RIM } else { BORDER }, sc(8));
 
                     let entries = ui::dancer_library_entries();
+                    let active_ids = ui::active_dancer_ids();
                     let total_items = BUILTIN_HEROES.len() + entries.len();
                     let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
                     if pages > 1 {
@@ -1839,36 +1868,40 @@ unsafe fn present_settings() {
 
                     let start_idx = page * HEROES_PER_PAGE;
                     let vis_count = total_items.saturating_sub(start_idx).min(HEROES_PER_PAGE);
+                    let cb_sz = scale(14, cur.dpi);
                     for (vis_i, &rc) in lay.dancer_list_rows.iter().enumerate().take(vis_count) {
                         let g_idx = start_idx + vis_i;
-                        let (on, is_custom) = if g_idx < BUILTIN_HEROES.len() {
-                            (
-                                settings.active_custom_hero_id.is_none()
-                                    && settings.dancer_kind == BUILTIN_HEROES[g_idx].0,
-                                false,
-                            )
+                        let (id_str, is_custom) = if g_idx < BUILTIN_HEROES.len() {
+                            (BUILTIN_HEROES[g_idx].0.hero_id(), false)
                         } else {
-                            let entry = &entries[g_idx - BUILTIN_HEROES.len()];
-                            (
-                                settings.active_custom_hero_id.as_deref() == Some(entry.id.as_str()),
-                                true,
-                            )
+                            (entries[g_idx - BUILTIN_HEROES.len()].id.as_str(), true)
                         };
+                        let on = active_ids.iter().any(|x| x == id_str);
                         let row_hov = cur.hover == HoverTarget::DancerHeroRow(vis_i);
                         let fill = if on { SOFT_ACTIVE } else if row_hov { PILL_HOVER } else { PILL_BG };
                         let bord = if on { BORDER_RIM } else { BORDER };
                         fill_round(buf, uw, uh, rc, fill, bord, sc(8));
+
+                        let cb_t = rc.t + (rc.b - rc.t - cb_sz) / 2;
+                        let cb_rc = BoxRc {
+                            l: rc.l + scale(8, cur.dpi),
+                            t: cb_t,
+                            r: rc.l + scale(8, cur.dpi) + cb_sz,
+                            b: cb_t + cb_sz,
+                        };
+                        fill_round(
+                            buf,
+                            uw,
+                            uh,
+                            cb_rc,
+                            if on { ACCENT } else { CARD_BG },
+                            if on { ACCENT } else { BORDER_STRONG },
+                            sc(4),
+                        );
                         if on {
-                            fill_circle(
-                                buf,
-                                uw,
-                                uh,
-                                ((rc.l + scale(11, cur.dpi)) as f32, ((rc.t + rc.b) / 2) as f32),
-                                sc(2) + 0.5,
-                                ACCENT,
-                                ACCENT,
-                            );
+                            draw_check_mark(buf, uw, uh, cb_rc, BG_TOP);
                         }
+
                         let (_, badge_rc, del_opt) = hero_row_parts(rc, cur.dpi, is_custom);
                         fill_round(buf, uw, uh, badge_rc, CARD_BG, BORDER, sc(5));
                         if let Some(del_rc) = del_opt {
@@ -2397,8 +2430,9 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, cur.font_small, "Папка", lay.dancer_pack_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
 
                     let entries = ui::dancer_library_entries();
+                    let active_ids = ui::active_dancer_ids();
                     let total_items = BUILTIN_HEROES.len() + entries.len();
-                    let lib_lbl = format!("Все гифки ({total_items})");
+                    let lib_lbl = format!("Выбрано: {} · всего {total_items}", active_ids.len());
                     draw_text(surf.dc, cur.font_small, &lib_lbl, lay.dancer_lib_lbl_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                     let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
                     if pages > 1 {
@@ -2413,18 +2447,16 @@ unsafe fn present_settings() {
                         let g_idx = start_idx + vis_i;
                         let (name, badge, on, is_custom) = if g_idx < BUILTIN_HEROES.len() {
                             let (kind, lbl) = BUILTIN_HEROES[g_idx];
-                            let active = settings.active_custom_hero_id.is_none()
-                                && settings.dancer_kind == kind;
+                            let active = active_ids.iter().any(|x| x == kind.hero_id());
                             (lbl, "БАЗА", active, false)
                         } else {
                             let entry = &entries[g_idx - BUILTIN_HEROES.len()];
-                            let active = settings.active_custom_hero_id.as_deref()
-                                == Some(entry.id.as_str());
+                            let active = active_ids.iter().any(|x| x == &entry.id);
                             (entry.name.as_str(), "BPM", active, true)
                         };
                         let (sel_rc, badge_rc, del_opt) = hero_row_parts(rc, cur.dpi, is_custom);
                         let name_rc = RECT {
-                            left: sel_rc.l + scale(if on { 20 } else { 10 }, cur.dpi),
+                            left: sel_rc.l + scale(30, cur.dpi),
                             top: sel_rc.t,
                             right: sel_rc.r,
                             bottom: sel_rc.b,
@@ -2452,18 +2484,18 @@ unsafe fn present_settings() {
 
                     let st_msg = dancer::status_text();
                     let status_line = if st_msg.is_empty() {
-                        "Свои GIF сами подстраиваются под BPM и стопаются на паузе"
+                        "Отмечайте галочкой любые GIF — все выбранные танцуют сразу"
                     } else {
                         st_msg.as_str()
                     };
                     draw_text(surf.dc, cur.font_small, status_line, lay.dancer_status_rc.to_rect(), if st_msg.is_empty() { TEXT_MUTED } else { TEXT_PRI }, DT_LEFT | DT_END_ELLIPSIS);
                 } else {
-                    draw_text(surf.dc, cur.font_small, "Включите, чтобы выбрать персонажа или добавить свою GIF", RECT { left: lay.dancer_add_btn.l, top: lay.dancer_add_btn.t, right: lay.dancer_pack_btn.r, bottom: lay.dancer_add_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, "Включите, чтобы отметить одного или сразу нескольких танцоров", RECT { left: lay.dancer_add_btn.l, top: lay.dancer_add_btn.t, right: lay.dancer_pack_btn.r, bottom: lay.dancer_add_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
                 draw_text(surf.dc, cur.font_small, "Подсказка", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(6, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(22, cur.dpi) }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Тяните мышкой Джокера или Танцора прямо в виджете.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(23, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(39, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "Беззубик, Кот-брейк и все ваши GIF — в одном списке.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(39, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(54, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Тяните мышкой Джокера или любую GIF прямо в виджете.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(23, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(39, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Можно включить сразу сколько угодно GIF — все идут под BPM.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(39, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(54, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
             }
             3 => {
                 draw_text(surf.dc, cur.font_small, "Тексты песен (LRCLIB · без ключа)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
@@ -3152,7 +3184,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             if rc.contains(x, y) {
                                 let g_idx = start_idx + vis_i;
                                 if g_idx < BUILTIN_HEROES.len() {
-                                    ui::select_builtin_dancer(BUILTIN_HEROES[g_idx].0);
+                                    ui::toggle_dancer_id(BUILTIN_HEROES[g_idx].0.hero_id());
                                     dancer::set_status(String::new());
                                 } else {
                                     let entry = &entries[g_idx - BUILTIN_HEROES.len()];
@@ -3171,7 +3203,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                             Err(err) => dancer::set_status(err),
                                         }
                                     } else {
-                                        ui::select_custom_hero(&entry.id);
+                                        ui::toggle_dancer_id(&entry.id);
                                         dancer::set_status(String::new());
                                     }
                                 }

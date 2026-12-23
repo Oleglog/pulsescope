@@ -502,6 +502,7 @@ fn builtin_anim(sprite: ActiveSprite) -> Option<&'static SpriteAnim> {
 }
 
 pub struct DancerState {
+    pub id: String,
     kind: DancerKind,
     side: DancerSide,
     anchor_t: f32,
@@ -553,6 +554,7 @@ impl Default for DancerState {
 impl DancerState {
     pub fn new() -> Self {
         Self {
+            id: DancerKind::Combo.hero_id().to_string(),
             kind: DancerKind::Combo,
             side: DancerSide::Right,
             anchor_t: 1.0,
@@ -642,6 +644,19 @@ impl DancerState {
         self.frame_idx = 0;
         self.frame_accum = 0.0;
         loaded
+    }
+
+    pub fn set_id(&mut self, id: String) {
+        self.id = id;
+    }
+
+    pub fn set_edge_spawn(&mut self, x: f32, dir: f32) {
+        self.edge_x = x.clamp(0.0, 1.0);
+        self.edge_dir = if dir < 0.0 { -1.0 } else { 1.0 };
+    }
+
+    pub fn is_airborne_or_moving(&self) -> bool {
+        self.hop_y > 2.0 || self.toss_vx_norm.abs() > 0.12
     }
 
     pub fn set_kind(&mut self, kind: DancerKind) {

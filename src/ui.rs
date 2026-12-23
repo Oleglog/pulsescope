@@ -114,7 +114,7 @@ enum ResizeEdge {
 enum DragAction {
     None,
     GrabJoker,
-    GrabDancer,
+    GrabDancer(usize),
     VolumePopup,
     Move { grab_x: i32, grab_y: i32, start_x: i32, start_y: i32 },
     Resize {
@@ -246,7 +246,7 @@ struct AppState {
     prev_hover_key: (bool, HoverButton, Option<i32>),
     fx: FxState,
     joker: JokerState,
-    dancer: DancerState,
+    dancers: Vec<DancerState>,
     dancer_library: DancerLibrary,
     joker_pack_count: usize,
     cover_f32: [[f32; 3]; 3],
@@ -387,21 +387,9 @@ impl AppState {
         let mut joker = JokerState::new();
         joker.set_switch_config(settings.joker_switch.clone());
         let joker_pack_count = joker.reload_custom_pack();
-        let mut dancer = DancerState::new();
-        dancer.set_kind(settings.dancer_kind);
-        dancer.set_anchor_t(settings.dancer_pos_x);
         let dancer_library = dancer::load_library();
-        let lib_dir = dancer::dancer_library_dir();
-        if let Some(active_id) = settings.active_custom_hero_id.as_deref() {
-            if let Some(entry) = dancer_library.find(active_id) {
-                let _ = dancer.load_active_hero(Some(entry), &lib_dir);
-            } else {
-                settings.active_custom_hero_id = None;
-                let _ = dancer.load_active_hero(None, &lib_dir);
-            }
-        } else {
-            let _ = dancer.load_active_hero(None, &lib_dir);
-        }
+        let mut dancers = Vec::new();
+        rebuild_dancers_vec(&mut settings, &dancer_library, &mut dancers);
         let def_cov = CustomColors::default();
         let cover_f32 = [
             [def_cov.stop_a.0 as f32, def_cov.stop_a.1 as f32, def_cov.stop_a.2 as f32],
@@ -479,7 +467,7 @@ impl AppState {
             prev_hover_key: (false, HoverButton::None, None),
             fx: FxState::new(),
             joker,
-            dancer,
+            dancers,
             dancer_library,
             joker_pack_count,
             cover_f32,
@@ -999,26 +987,111 @@ pub fn set_dancer_mode(enabled: bool) {
     });
 }
 
-pub fn select_builtin_dancer(kind: crate::theme::DancerKind) {
-    with_state(|s| {
-        s.settings.dancer_kind = kind;
-        s.settings.active_custom_hero_id = None;
-        s.dancer.set_kind(kind);
-        let lib_dir = dancer::dancer_library_dir();
-        let _ = s.dancer.load_active_hero(None, &lib_dir);
-        s.save();
-    });
+fn default_dancer_spawn_x(idx: usize, side: DancerSide) -> f32 {
+    let base = match idx {
+        0 => 1.0,
+        1 => 0.0,
+        2 => 0.74,
+        3 => 0.26,
+        4 => 0.50,
+        _ => 0.12 + (((idx * 37) % 76) as f32) / 100.0,
+    };
+    match side {
+        DancerSide::Right => base,
+        DancerSide::Left => 1.0 - base,
+    }
 }
 
-pub fn select_custom_hero(id: &str) {
-    with_state(|s| {
-        let lib_dir = dancer::dancer_library_dir();
-        if let Some(entry) = s.dancer_library.find(id).cloned() {
-            s.settings.active_custom_hero_id = Some(entry.id.clone());
-            let _ = s.dancer.load_active_hero(Some(&entry), &lib_dir);
-            s.save();
+fn default_edge_spawn(idx: usize) -> (f32, f32) {
+    let x = match idx {
+        0 => 0.16,
+        1 => 0.84,
+        2 => 0.28,
+        3 => 0.72,
+        4 => 0.08,
+        5 => 0.92,
+        _ => 0.10 + (((idx * 29) % 80) as f32) / 100.0,
+    };
+    let dir = if idx % 2 == 0 { 1.0 } else { -1.0 };
+    (x, dir)
+}
+
+fn rebuild_dancers_vec(
+    settings: &mut AppSettings,
+    library: &DancerLibrary,
+    dancers: &mut Vec<DancerState>,
+) {
+    let lib_dir = dancer::dancer_library_dir();
+    let mut ids = settings
+        .active_dancers
+        .clone()
+        .unwrap_or_else(|| vec![settings.dancer_kind.hero_id().to_string()]);
+    // Keep only valid built-in IDs and existing custom library entries (deduplicated).
+    let mut valid_ids = Vec::with_capacity(ids.len());
+    for id in ids.drain(..) {
+        let ok = crate::theme::DancerKind::from_hero_id(&id).is_some()
+            || library.find(&id).is_some();
+        if ok && !valid_ids.iter().any(|x| x == &id) {
+            valid_ids.push(id);
         }
-    });
+    }
+    settings.active_dancers = Some(valid_ids.clone());
+
+    let mut old = std::mem::take(dancers);
+    let mut next = Vec::with_capacity(valid_ids.len());
+    for (idx, id) in valid_ids.into_iter().enumerate() {
+        if let Some(pos) = old.iter().position(|d| d.id == id) {
+            next.push(old.swap_remove(pos));
+            continue;
+        }
+        let mut d = DancerState::new();
+        d.set_id(id.clone());
+        let ok = if let Some(kind) = crate::theme::DancerKind::from_hero_id(&id) {
+            d.set_kind(kind);
+            let _ = d.load_active_hero(None, &lib_dir);
+            true
+        } else if let Some(entry) = library.find(&id) {
+            d.load_active_hero(Some(entry), &lib_dir) > 0
+        } else {
+            false
+        };
+        if !ok {
+            continue;
+        }
+        let anchor_x = settings
+            .dancer_positions
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| default_dancer_spawn_x(idx, settings.dancer_side));
+        d.set_anchor_t(anchor_x);
+        let (ex, edir) = default_edge_spawn(idx);
+        d.set_edge_spawn(ex, edir);
+        next.push(d);
+    }
+    *dancers = next;
+}
+
+pub fn active_dancer_ids() -> Vec<String> {
+    with_state(|s| s.settings.active_dancers.clone().unwrap_or_default()).unwrap_or_default()
+}
+
+pub fn toggle_dancer_id(id: &str) -> bool {
+    with_state(|s| {
+        let mut ids = s.settings.active_dancers.clone().unwrap_or_default();
+        let now_on = if let Some(pos) = ids.iter().position(|x| x == id) {
+            ids.remove(pos);
+            false
+        } else {
+            ids.push(id.to_string());
+            true
+        };
+        s.settings.active_dancers = Some(ids);
+        rebuild_dancers_vec(&mut s.settings, &s.dancer_library, &mut s.dancers);
+        sync_mir_state(s);
+        s.save();
+        now_on
+    })
+    .unwrap_or(false)
 }
 
 pub fn dancer_library_entries() -> Vec<CustomHeroEntry> {
@@ -1029,10 +1102,15 @@ pub fn add_custom_gif(path: &std::path::Path) -> Result<String, String> {
     with_state(|s| {
         let lib_dir = dancer::dancer_library_dir();
         let entry = dancer::add_gif_hero_to(&lib_dir, &mut s.dancer_library, path)?;
-        s.settings.active_custom_hero_id = Some(entry.id.clone());
-        let _ = s.dancer.load_active_hero(Some(&entry), &lib_dir);
+        let mut ids = s.settings.active_dancers.clone().unwrap_or_default();
+        if !ids.iter().any(|x| x == &entry.id) {
+            ids.push(entry.id.clone());
+        }
+        s.settings.active_dancers = Some(ids);
+        rebuild_dancers_vec(&mut s.settings, &s.dancer_library, &mut s.dancers);
+        sync_mir_state(s);
         s.save();
-        Ok(format!("Добавлено: {}", entry.name))
+        Ok(format!("Добавлено и включено: {}", entry.name))
     })
     .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
 }
@@ -1041,11 +1119,13 @@ pub fn delete_custom_hero(id: &str) -> Result<String, String> {
     with_state(|s| {
         let lib_dir = dancer::dancer_library_dir();
         let msg = dancer::delete_hero_from(&lib_dir, &mut s.dancer_library, id)?;
-        if s.settings.active_custom_hero_id.as_deref() == Some(id) {
-            s.settings.active_custom_hero_id = None;
-            let _ = s.dancer.load_active_hero(None, &lib_dir);
-            s.save();
+        if let Some(ref mut ids) = s.settings.active_dancers {
+            ids.retain(|x| x != id);
         }
+        s.settings.dancer_positions.remove(id);
+        rebuild_dancers_vec(&mut s.settings, &s.dancer_library, &mut s.dancers);
+        sync_mir_state(s);
+        s.save();
         Ok(msg)
     })
     .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
@@ -1064,7 +1144,10 @@ pub fn toggle_dancer_side() {
             DancerSide::Right => 1.0,
             DancerSide::Left => 0.0,
         };
-        s.dancer.set_side(s.settings.dancer_side);
+        s.settings.dancer_positions.clear();
+        for (idx, d) in s.dancers.iter_mut().enumerate() {
+            d.set_anchor_t(default_dancer_spawn_x(idx, s.settings.dancer_side));
+        }
         s.save();
     });
 }
@@ -2117,10 +2200,10 @@ unsafe fn present_widget(hwnd: HWND) {
             } else {
                 None
             },
-            dancer: if state.settings.dancer_mode && !is_edge && !is_collapsed_island {
-                Some(&state.dancer)
+            dancers: if state.settings.dancer_mode && !is_edge && !is_collapsed_island {
+                &state.dancers
             } else {
-                None
+                &[]
             },
         };
         let edge_memes_on = is_edge && (state.settings.dancer_mode || state.settings.joker_mode);
@@ -2165,8 +2248,10 @@ unsafe fn present_widget(hwnd: HWND) {
         if is_edge {
             if edge_memes_on {
                 if state.settings.dancer_mode {
-                    if let Some((y0, _)) = state.dancer.draw_edge_aura(pixels, uw, uh, scale_f, pal) {
-                        edge_cur_dirty_top = edge_cur_dirty_top.min(y0);
+                    for d in &state.dancers {
+                        if let Some((y0, _)) = d.draw_edge_aura(pixels, uw, uh, scale_f, pal) {
+                            edge_cur_dirty_top = edge_cur_dirty_top.min(y0);
+                        }
                     }
                 }
                 if state.settings.joker_mode {
@@ -3780,9 +3865,11 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                 }
             }
             if state.settings.dancer_mode {
-                state.dancer.update(dt, &telemetry, meme_audio);
-                if is_edge_now {
-                    state.dancer.step_edge_patrol(dt, meme_audio, edge_avoid_norm);
+                for d in &mut state.dancers {
+                    d.update(dt, &telemetry, meme_audio);
+                    if is_edge_now {
+                        d.step_edge_patrol(dt, meme_audio, edge_avoid_norm);
+                    }
                 }
             }
         } else {
@@ -3864,35 +3951,70 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             }
         }
 
-        // Elastic bowling collision between Joker and Dancer (Card/Island only)
+        // Elastic bowling collisions between Joker and all active Dancers, and airborne Dancer-Dancer bumps
         state.collision_cd = (state.collision_cd - dt).max(0.0);
-        if !is_edge_now
-            && !is_coll_now
-            && state.settings.joker_mode
-            && state.settings.dancer_mode
-            && state.collision_cd <= 0.0
-            && !state.dancer.is_grabbed()
-        {
+        if !is_edge_now && !is_coll_now && state.settings.dancer_mode && state.collision_cd <= 0.0 {
             let uw = state.win_w.max(1) as usize;
             let uh = state.win_h.max(1) as usize;
-            let (jx, jy, jr) = state.joker.screen_center_radius(uw, uh, scale_f);
-            if let Some((dx_c, dy_c, dw, dh, _, _)) = state.dancer.screen_bounds(uw, uh, scale_f) {
-                let dr = dw.max(dh) * 0.45;
-                let diff_x = jx - dx_c;
-                let diff_y = jy - dy_c;
-                let dist = (diff_x * diff_x + diff_y * diff_y).sqrt();
-                if dist < (jr + dr) * 0.72 {
-                    let (nx, ny) = if dist > 1.0 {
-                        (diff_x / dist, diff_y / dist)
-                    } else {
-                        (1.0, -0.4)
-                    };
-                    let power = state.joker.impact_power();
-                    if !state.joker.is_grabbed() {
-                        state.joker.on_character_collision(nx, ny, power);
+            if state.settings.joker_mode {
+                let (jx, jy, jr) = state.joker.screen_center_radius(uw, uh, scale_f);
+                for d in &mut state.dancers {
+                    if d.is_grabbed() {
+                        continue;
                     }
-                    state.dancer.on_character_collision(-nx, power);
-                    state.collision_cd = 0.32;
+                    if let Some((dx_c, dy_c, dw, dh, _, _)) = d.screen_bounds(uw, uh, scale_f) {
+                        let dr = dw.max(dh) * 0.45;
+                        let diff_x = jx - dx_c;
+                        let diff_y = jy - dy_c;
+                        let dist = (diff_x * diff_x + diff_y * diff_y).sqrt();
+                        if dist < (jr + dr) * 0.72 {
+                            let (nx, ny) = if dist > 1.0 {
+                                (diff_x / dist, diff_y / dist)
+                            } else {
+                                (1.0, -0.4)
+                            };
+                            let power = state.joker.impact_power();
+                            if !state.joker.is_grabbed() {
+                                state.joker.on_character_collision(nx, ny, power);
+                            }
+                            d.on_character_collision(-nx, power);
+                            state.collision_cd = 0.32;
+                            break;
+                        }
+                    }
+                }
+            }
+            if state.collision_cd <= 0.0 && state.dancers.len() >= 2 {
+                let n = state.dancers.len();
+                'pair_col: for i in 0..n {
+                    let (left, right) = state.dancers.split_at_mut(i + 1);
+                    let a = &mut left[i];
+                    if a.is_grabbed() {
+                        continue;
+                    }
+                    let Some((ax, ay, aw, ah, _, _)) = a.screen_bounds(uw, uh, scale_f) else {
+                        continue;
+                    };
+                    let ar = aw.max(ah) * 0.42;
+                    for b in right.iter_mut() {
+                        if b.is_grabbed() || (!a.is_airborne_or_moving() && !b.is_airborne_or_moving()) {
+                            continue;
+                        }
+                        let Some((bx, by, bw, bh, _, _)) = b.screen_bounds(uw, uh, scale_f) else {
+                            continue;
+                        };
+                        let br = bw.max(bh) * 0.42;
+                        let dx = ax - bx;
+                        let dy = ay - by;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        if dist < (ar + br) * 0.68 {
+                            let nx = if dx.abs() > 1.0 { dx.signum() } else { 1.0 };
+                            a.on_character_collision(nx, 0.72);
+                            b.on_character_collision(-nx, 0.72);
+                            state.collision_cd = 0.32;
+                            break 'pair_col;
+                        }
+                    }
                 }
             }
         }
@@ -3930,7 +4052,7 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             && (!is_edge_now || edge_memes_vis)
             && (meme_audio
                 || (state.settings.joker_mode && !state.joker.is_settled())
-                || (state.settings.dancer_mode && !state.dancer.is_settled()));
+                || (state.settings.dancer_mode && state.dancers.iter().any(|d| !d.is_settled())));
         let audio_moving = active || state.analyzer.energy > 0.004 || state.analyzer.bass > 0.004;
         let animating = audio_moving
             || (target_anim - state.hover_anim).abs() > 0.005
@@ -4249,7 +4371,10 @@ unsafe extern "system" fn wnd_proc(
                     && with_state(|s| {
                         let uw = w.max(1) as usize;
                         let uh = h.max(1) as usize;
-                        (d_on && s.dancer.hit_test(pt.x as f32, pt.y as f32, uw, uh, scale_f))
+                        (d_on
+                            && s.dancers
+                                .iter()
+                                .any(|d| d.hit_test(pt.x as f32, pt.y as f32, uw, uh, scale_f)))
                             || (j_on && s.joker.hit_test(pt.x as f32, pt.y as f32, uw, uh, scale_f))
                     })
                     .unwrap_or(false);
@@ -4466,10 +4591,20 @@ unsafe extern "system" fn wnd_proc(
                     let uh = h.max(1) as usize;
                     let fx = cpt.x as f32;
                     let fy = cpt.y as f32;
-                    if s.settings.dancer_mode && s.dancer.hit_test(fx, fy, uw, uh, scale_f) {
-                        s.dancer.begin_grab(fx, fy);
+                    let grabbed_dancer = if s.settings.dancer_mode {
+                        s.dancers
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, d)| d.hit_test(fx, fy, uw, uh, scale_f))
+                            .map(|(idx, _)| idx)
+                    } else {
+                        None
+                    };
+                    if let Some(d_idx) = grabbed_dancer {
+                        s.dancers[d_idx].begin_grab(fx, fy);
                         s.last_drag_tick = Instant::now();
-                        Some(DragAction::GrabDancer)
+                        Some(DragAction::GrabDancer(d_idx))
                     } else if s.settings.joker_mode && s.joker.hit_test(fx, fy, uw, uh, scale_f) {
                         s.joker.begin_grab(fx, fy, uw, uh, scale_f);
                         s.last_drag_tick = Instant::now();
@@ -4503,7 +4638,7 @@ unsafe extern "system" fn wnd_proc(
             let min_h = scale(MIN_HEIGHT, dpi);
 
             match drag {
-                DragAction::GrabDancer => {
+                DragAction::GrabDancer(d_idx) => {
                     let mut cpt = pt;
                     ScreenToClient(hwnd, &mut cpt);
                     with_state(|s| {
@@ -4512,7 +4647,9 @@ unsafe extern "system" fn wnd_proc(
                         s.last_drag_tick = now;
                         let uw = s.win_w.max(1) as usize;
                         let uh = s.win_h.max(1) as usize;
-                        s.dancer.drag_to(cpt.x as f32, cpt.y as f32, dt, uw, uh, scale_f);
+                        if let Some(d) = s.dancers.get_mut(d_idx) {
+                            d.drag_to(cpt.x as f32, cpt.y as f32, dt, uw, uh, scale_f);
+                        }
                     });
                 }
                 DragAction::GrabJoker => {
@@ -4595,16 +4732,14 @@ unsafe extern "system" fn wnd_proc(
                     DragAction::GrabJoker => {
                         s.joker.end_grab(uw, uh, scale_f);
                     }
-                    DragAction::GrabDancer => {
-                        let pos = s.dancer.end_grab(uw, uh, scale_f);
-                        s.settings.dancer_pos_x = pos;
-                        s.settings.dancer_side = if pos >= 0.5 {
-                            DancerSide::Right
-                        } else {
-                            DancerSide::Left
-                        };
-                        s.save();
-                        need_sync = true;
+                    DragAction::GrabDancer(d_idx) => {
+                        if let Some(d) = s.dancers.get_mut(d_idx) {
+                            let pos = d.end_grab(uw, uh, scale_f);
+                            let id = d.id.clone();
+                            s.settings.dancer_positions.insert(id, pos);
+                            s.save();
+                            need_sync = true;
+                        }
                     }
                     DragAction::Move { .. } | DragAction::Resize { .. }
                         if s.settings.window_form == WindowForm::Card =>
@@ -4667,16 +4802,16 @@ unsafe extern "system" fn wnd_proc(
                         s.joker.end_grab(uw, uh, scale_f);
                         false
                     }
-                    DragAction::GrabDancer => {
-                        let pos = s.dancer.end_grab(uw, uh, scale_f);
-                        s.settings.dancer_pos_x = pos;
-                        s.settings.dancer_side = if pos >= 0.5 {
-                            DancerSide::Right
+                    DragAction::GrabDancer(d_idx) => {
+                        if let Some(d) = s.dancers.get_mut(d_idx) {
+                            let pos = d.end_grab(uw, uh, scale_f);
+                            let id = d.id.clone();
+                            s.settings.dancer_positions.insert(id, pos);
+                            s.save();
+                            true
                         } else {
-                            DancerSide::Left
-                        };
-                        s.save();
-                        true
+                            false
+                        }
                     }
                     _ => false,
                 }
