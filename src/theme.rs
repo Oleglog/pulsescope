@@ -206,6 +206,40 @@ impl DancerSide {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DancerSlotScheme {
+    Slots3,
+    #[default]
+    Slots4,
+    Slots5,
+}
+
+impl DancerSlotScheme {
+    pub const ALL: [DancerSlotScheme; 3] = [Self::Slots3, Self::Slots4, Self::Slots5];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Slots3 => "3 · I/G/D",
+            Self::Slots4 => "4 · I/G/P/D",
+            Self::Slots5 => "5 · Все",
+        }
+    }
+
+    pub fn slot_count(self) -> usize {
+        self.slot_indices().len()
+    }
+
+    /// Canonical indices into `PACK_SLOT_NAMES = ["idle", "groove", "buildup", "predrop", "drop"]`.
+    pub fn slot_indices(self) -> &'static [usize] {
+        match self {
+            Self::Slots3 => &[0, 1, 4],
+            Self::Slots4 => &[0, 1, 3, 4],
+            Self::Slots5 => &[0, 1, 2, 3, 4],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MusicAiConfig {
@@ -422,6 +456,8 @@ pub struct AppSettings {
     pub dancer_kind: DancerKind,
     #[serde(default)]
     pub dancer_side: DancerSide,
+    #[serde(default)]
+    pub dancer_slot_scheme: DancerSlotScheme,
     #[serde(default = "default_one")]
     pub dancer_pos_x: f32,
     #[serde(default)]
@@ -495,6 +531,7 @@ impl Default for AppSettings {
             dancer_mode: false,
             dancer_kind: DancerKind::Combo,
             dancer_side: DancerSide::Right,
+            dancer_slot_scheme: DancerSlotScheme::Slots4,
             dancer_pos_x: 1.0,
             lyrics_offset_ms: 0,
             music_ai: MusicAiConfig::default(),

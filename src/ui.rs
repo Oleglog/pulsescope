@@ -248,7 +248,6 @@ struct AppState {
     joker: JokerState,
     dancer: DancerState,
     joker_pack_count: usize,
-    dancer_pack_count: usize,
     cover_f32: [[f32; 3]; 3],
     viz_ai_fx: VizAiFx,
     island_expand: f32,
@@ -389,8 +388,9 @@ impl AppState {
         let joker_pack_count = joker.reload_custom_pack();
         let mut dancer = DancerState::new();
         dancer.set_kind(settings.dancer_kind);
+        dancer.set_scheme(settings.dancer_slot_scheme);
         dancer.set_anchor_t(settings.dancer_pos_x);
-        let dancer_pack_count = dancer.reload_custom_pack();
+        let _ = dancer.reload_custom_pack();
         let def_cov = CustomColors::default();
         let cover_f32 = [
             [def_cov.stop_a.0 as f32, def_cov.stop_a.1 as f32, def_cov.stop_a.2 as f32],
@@ -470,7 +470,6 @@ impl AppState {
             joker,
             dancer,
             joker_pack_count,
-            dancer_pack_count,
             cover_f32,
             viz_ai_fx: VizAiFx::default(),
             island_expand: 0.0,
@@ -1050,6 +1049,18 @@ pub fn set_desktop_fps_cap(cap: FpsCap) {
     });
 }
 
+pub fn set_dancer_slot_scheme(scheme: crate::theme::DancerSlotScheme) {
+    with_state(|s| {
+        s.settings.dancer_slot_scheme = scheme;
+        s.dancer.set_scheme(scheme);
+        s.save();
+    });
+}
+
+pub fn dancer_slot_frame_counts() -> [usize; 5] {
+    with_state(|s| s.dancer.slot_frame_counts()).unwrap_or([0; 5])
+}
+
 pub fn open_dancer_pack_folder() {
     if let Ok(dir) = crate::dancer::ensure_dancer_pack_dir_with_readme() {
         let _ = std::process::Command::new("explorer").arg(&dir).spawn();
@@ -1057,16 +1068,7 @@ pub fn open_dancer_pack_folder() {
 }
 
 pub fn reload_dancer_pack() -> usize {
-    with_state(|s| {
-        let count = s.dancer.reload_custom_pack();
-        s.dancer_pack_count = count;
-        count
-    })
-    .unwrap_or(0)
-}
-
-pub fn dancer_pack_count() -> usize {
-    with_state(|s| s.dancer_pack_count).unwrap_or(0)
+    with_state(|s| s.dancer.reload_custom_pack()).unwrap_or(0)
 }
 
 pub fn current_cover_colors() -> CustomColors {

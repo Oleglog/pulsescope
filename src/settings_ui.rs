@@ -1,8 +1,9 @@
+use crate::dancer;
 use crate::hotkeys::{is_pure_modifier_vk, HotkeyAction, HotkeyBind, RegStatus};
 use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
 use crate::theme::{
-    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, EdgeLayoutPreset, FpsCap, PaletteKind,
-    SourceFilter, SttProvider, VizMode, WindowForm,
+    lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, DancerSlotScheme, EdgeLayoutPreset,
+    FpsCap, PaletteKind, SourceFilter, SttProvider, VizMode, WindowForm,
 };
 use crate::ui;
 use crate::updater::{self, UpdateStatus};
@@ -21,6 +22,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK,
@@ -44,7 +48,7 @@ fn base_h_for_tab(tab: usize) -> i32 {
     match tab {
         0 => 458,
         1 => 516,
-        2 => 492,
+        2 => 626,
         3 => 534,
         4 => 788,
         5 => 610,
@@ -85,6 +89,9 @@ enum HoverTarget {
     JokerReloadBtn,
     DancerKindBtn,
     DancerSideBtn,
+    DancerScheme(usize),
+    DancerSlot(usize),
+    DancerSplitBtn,
     DancerPackBtn,
     DancerReloadBtn,
     OffsetBox,
@@ -112,6 +119,7 @@ enum HoverTarget {
 struct VisibleFlags {
     joker_on: bool,
     dancer_on: bool,
+    dancer_scheme: DancerSlotScheme,
     lyrics_on: bool,
     stt_on: bool,
     form: WindowForm,
@@ -171,6 +179,19 @@ fn hit_hover(
                 }
                 if lay.dancer_side_btn.contains(x, y) {
                     return HoverTarget::DancerSideBtn;
+                }
+                for (i, r) in lay.dancer_schemes.iter().enumerate() {
+                    if r.contains(x, y) {
+                        return HoverTarget::DancerScheme(i);
+                    }
+                }
+                for (slot_idx, sr) in dancer_slot_rects(lay.dancer_slots_area, vis.dancer_scheme) {
+                    if sr.contains(x, y) {
+                        return HoverTarget::DancerSlot(slot_idx);
+                    }
+                }
+                if lay.dancer_split_btn.contains(x, y) {
+                    return HoverTarget::DancerSplitBtn;
                 }
                 if lay.dancer_pack_btn.contains(x, y) {
                     return HoverTarget::DancerPackBtn;
@@ -347,8 +368,13 @@ struct TabLayout {
     dancer_desc_rc: BoxRc,
     dancer_kind_btn: BoxRc,
     dancer_side_btn: BoxRc,
+    dancer_scheme_lbl_rc: BoxRc,
+    dancer_schemes: [BoxRc; 3],
+    dancer_slots_area: BoxRc,
+    dancer_split_btn: BoxRc,
     dancer_pack_btn: BoxRc,
     dancer_reload_btn: BoxRc,
+    dancer_status_rc: BoxRc,
     heroes_tip_card: BoxRc,
     // Tab 3: Text & Speech
     lyrics_card: BoxRc,
@@ -505,16 +531,28 @@ impl TabLayout {
         let joker_pack_btn = BoxRc { l: mx, t: joker_desc_rc.b + s(10), r: mx + hw, b: joker_desc_rc.b + s(42) };
         let joker_reload_btn = BoxRc { l: mx + hw + gap, t: joker_desc_rc.b + s(10), r: mx + m_inner, b: joker_desc_rc.b + s(42) };
 
-        let dancer_card = BoxRc { l: pad, t: joker_card.b + s(12), r: pad + inner, b: joker_card.b + s(190) };
+        let dancer_card = BoxRc { l: pad, t: joker_card.b + s(12), r: pad + inner, b: joker_card.b + s(336) };
         let tog_dancer = BoxRc { l: mx, t: dancer_card.t + s(28), r: mx + m_inner, b: dancer_card.t + s(54) };
         let dancer_desc_rc = BoxRc { l: mx, t: tog_dancer.b + s(4), r: mx + m_inner, b: tog_dancer.b + s(22) };
         let dkw = (m_inner - gap) * 62 / 100;
-        let dancer_kind_btn = BoxRc { l: mx, t: dancer_desc_rc.b + s(10), r: mx + dkw, b: dancer_desc_rc.b + s(42) };
-        let dancer_side_btn = BoxRc { l: mx + dkw + gap, t: dancer_desc_rc.b + s(10), r: mx + m_inner, b: dancer_desc_rc.b + s(42) };
-        let dancer_pack_btn = BoxRc { l: mx, t: dancer_kind_btn.b + s(8), r: mx + hw, b: dancer_kind_btn.b + s(40) };
-        let dancer_reload_btn = BoxRc { l: mx + hw + gap, t: dancer_kind_btn.b + s(8), r: mx + m_inner, b: dancer_kind_btn.b + s(40) };
+        let dancer_kind_btn = BoxRc { l: mx, t: dancer_desc_rc.b + s(8), r: mx + dkw, b: dancer_desc_rc.b + s(38) };
+        let dancer_side_btn = BoxRc { l: mx + dkw + gap, t: dancer_desc_rc.b + s(8), r: mx + m_inner, b: dancer_desc_rc.b + s(38) };
+        let dancer_scheme_lbl_rc = BoxRc { l: mx, t: dancer_kind_btn.b + s(8), r: mx + m_inner, b: dancer_kind_btn.b + s(24) };
+        let dsc_y = dancer_scheme_lbl_rc.b + s(4);
+        let dancer_schemes = [
+            BoxRc { l: mx, t: dsc_y, r: mx + m3w, b: dsc_y + s(28) },
+            BoxRc { l: mx + m3w + gap, t: dsc_y, r: mx + m3w * 2 + gap, b: dsc_y + s(28) },
+            BoxRc { l: mx + (m3w + gap) * 2, t: dsc_y, r: mx + m_inner, b: dsc_y + s(28) },
+        ];
+        let dancer_slots_area = BoxRc { l: mx, t: dancer_schemes[0].b + s(8), r: mx + m_inner, b: dancer_schemes[0].b + s(72) };
+        let dsw = (m_inner - gap * 2) * 50 / 100;
+        let dpw = (m_inner - gap * 2 - dsw) * 46 / 100;
+        let dancer_split_btn = BoxRc { l: mx, t: dancer_slots_area.b + s(8), r: mx + dsw, b: dancer_slots_area.b + s(40) };
+        let dancer_pack_btn = BoxRc { l: dancer_split_btn.r + gap, t: dancer_slots_area.b + s(8), r: dancer_split_btn.r + gap + dpw, b: dancer_slots_area.b + s(40) };
+        let dancer_reload_btn = BoxRc { l: dancer_pack_btn.r + gap, t: dancer_slots_area.b + s(8), r: mx + m_inner, b: dancer_slots_area.b + s(40) };
+        let dancer_status_rc = BoxRc { l: mx, t: dancer_split_btn.b + s(6), r: mx + m_inner, b: dancer_card.b - s(8) };
 
-        let heroes_tip_card = BoxRc { l: pad, t: dancer_card.b + s(12), r: pad + inner, b: dancer_card.b + s(94) };
+        let heroes_tip_card = BoxRc { l: pad, t: dancer_card.b + s(12), r: pad + inner, b: dancer_card.b + s(82) };
 
         // Tab 3: Text & Speech
         let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(162) };
@@ -667,8 +705,13 @@ impl TabLayout {
             dancer_desc_rc,
             dancer_kind_btn,
             dancer_side_btn,
+            dancer_scheme_lbl_rc,
+            dancer_schemes,
+            dancer_slots_area,
+            dancer_split_btn,
             dancer_pack_btn,
             dancer_reload_btn,
+            dancer_status_rc,
             heroes_tip_card,
             lyrics_card,
             tog_lyrics,
@@ -811,6 +854,7 @@ struct SettingsState {
     drag: DragTarget,
     last_cover_rgb: CustomColors,
     last_update_rev: u64,
+    last_split_rev: u64,
     capturing_hk: i32,
     dock_side: DockSide,
     dock_glow: f32,
@@ -848,6 +892,7 @@ impl SettingsState {
                 stop_c: (52, 211, 153),
             },
             last_update_rev: 0,
+            last_split_rev: 0,
             capturing_hk: -1,
             dock_side: DockSide::None,
             dock_glow: 0.0,
@@ -1253,6 +1298,63 @@ fn media_hash(title: &str, app: &str, playing: bool) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+fn dancer_slot_rects(area: BoxRc, scheme: DancerSlotScheme) -> Vec<(usize, BoxRc)> {
+    let indices = scheme.slot_indices();
+    let n = indices.len() as i32;
+    if n == 0 {
+        return Vec::new();
+    }
+    let gap = 6.min((area.w() / (n * 6)).max(2));
+    let cw = (area.w() - gap * (n - 1)) / n;
+    indices
+        .iter()
+        .enumerate()
+        .map(|(k, &slot_idx)| {
+            let l = area.l + k as i32 * (cw + gap);
+            let r = if k as i32 == n - 1 { area.r } else { l + cw };
+            (slot_idx, BoxRc { l, t: area.t, r, b: area.b })
+        })
+        .collect()
+}
+
+fn dancer_slot_meta(slot_idx: usize) -> (&'static str, &'static str) {
+    match slot_idx {
+        0 => ("Idle", "Пауза"),
+        1 => ("Groove", "Грув"),
+        2 => ("Build-up", "Нараст."),
+        3 => ("Pre-drop", "Преддроп"),
+        _ => ("Drop", "Дроп"),
+    }
+}
+
+unsafe fn pick_media_file(owner: HWND, title: &str, gif_only: bool) -> Option<std::path::PathBuf> {
+    let filter_str = if gif_only {
+        "GIF-анимации\0*.gif\0Все файлы\0*.*\0\0"
+    } else {
+        "Анимации и картинки\0*.gif;*.webp;*.png;*.jpg;*.jpeg;*.bmp\0GIF-анимации\0*.gif\0Все файлы\0*.*\0\0"
+    };
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let title_w = to_wide(title);
+    let mut file_buf = vec![0u16; 1024];
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if GetOpenFileNameW(&mut ofn) != 0 {
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let s = String::from_utf16_lossy(&file_buf[..end]);
+        if !s.is_empty() {
+            return Some(std::path::PathBuf::from(s));
+        }
+    }
+    None
 }
 
 fn draw_text(hdc: HDC, font: HFONT, text: &str, rc: RECT, color: (u8, u8, u8), flags: u32) {
@@ -1680,13 +1782,44 @@ unsafe fn present_settings() {
                 draw_toggle_anim(buf, uw, uh, lay.tog_dancer, cur.tog_anim[9], cur.dpi);
                 if settings.dancer_mode {
                     let dk_hov = cur.hover == HoverTarget::DancerKindBtn;
-                    fill_round(buf, uw, uh, lay.dancer_kind_btn, if dk_hov { PILL_HOVER } else { PILL_BG }, if dk_hov { ACCENT } else { BORDER }, sc(8));
+                    fill_round(buf, uw, uh, lay.dancer_kind_btn, if dk_hov { PILL_HOVER } else { PILL_BG }, if dk_hov { BORDER_RIM } else { BORDER }, sc(8));
                     let ds_hov = cur.hover == HoverTarget::DancerSideBtn;
-                    fill_round(buf, uw, uh, lay.dancer_side_btn, if ds_hov { PILL_HOVER } else { PILL_BG }, if ds_hov { ACCENT } else { BORDER }, sc(8));
+                    fill_round(buf, uw, uh, lay.dancer_side_btn, if ds_hov { PILL_HOVER } else { PILL_BG }, if ds_hov { BORDER_RIM } else { BORDER }, sc(8));
+
+                    for (i, &sc_rc) in lay.dancer_schemes.iter().enumerate() {
+                        let on = settings.dancer_slot_scheme == DancerSlotScheme::ALL[i];
+                        let hov = cur.hover == HoverTarget::DancerScheme(i);
+                        let fill = if on { SOFT_ACTIVE } else if hov { PILL_HOVER } else { PILL_BG };
+                        let bord = if on { BORDER_RIM } else { BORDER };
+                        fill_round(buf, uw, uh, sc_rc, fill, bord, sc(7));
+                    }
+
+                    let fcounts = ui::dancer_slot_frame_counts();
+                    for (slot_idx, sr) in dancer_slot_rects(lay.dancer_slots_area, settings.dancer_slot_scheme) {
+                        let loaded = fcounts[slot_idx] > 0;
+                        let hov = cur.hover == HoverTarget::DancerSlot(slot_idx);
+                        let fill = if loaded { SOFT_ACTIVE } else if hov { PILL_HOVER } else { PILL_BG };
+                        let bord = if hov { ACCENT } else if loaded { BORDER_RIM } else { BORDER };
+                        fill_round(buf, uw, uh, sr, fill, bord, sc(9));
+                        if loaded {
+                            fill_circle(
+                                buf,
+                                uw,
+                                uh,
+                                ((sr.r - scale(9, cur.dpi)) as f32, (sr.t + scale(9, cur.dpi)) as f32),
+                                sc(2) + 0.5,
+                                ACCENT,
+                                ACCENT,
+                            );
+                        }
+                    }
+
+                    let sp_hov = cur.hover == HoverTarget::DancerSplitBtn;
+                    fill_round(buf, uw, uh, lay.dancer_split_btn, if sp_hov { PILL_HOVER } else { PILL_BG }, if sp_hov { ACCENT } else { BORDER_STRONG }, sc(8));
                     let dp_hov = cur.hover == HoverTarget::DancerPackBtn;
-                    fill_round(buf, uw, uh, lay.dancer_pack_btn, if dp_hov { PILL_HOVER } else { PILL_BG }, if dp_hov { ACCENT } else { BORDER }, sc(8));
+                    fill_round(buf, uw, uh, lay.dancer_pack_btn, if dp_hov { PILL_HOVER } else { PILL_BG }, if dp_hov { BORDER_RIM } else { BORDER }, sc(8));
                     let dr_hov = cur.hover == HoverTarget::DancerReloadBtn;
-                    fill_round(buf, uw, uh, lay.dancer_reload_btn, if dr_hov { PILL_HOVER } else { PILL_BG }, if dr_hov { ACCENT } else { BORDER }, sc(8));
+                    fill_round(buf, uw, uh, lay.dancer_reload_btn, if dr_hov { PILL_HOVER } else { PILL_BG }, if dr_hov { BORDER_RIM } else { BORDER }, sc(8));
                 }
 
                 fill_round(buf, uw, uh, lay.heroes_tip_card, CARD_BG, BORDER, sc(12));
@@ -2211,21 +2344,88 @@ unsafe fn present_settings() {
                     };
                     draw_text(surf.dc, cur.font_small, dancer_lbl, lay.dancer_kind_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                     draw_text(surf.dc, cur.font_small, side_lbl, lay.dancer_side_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
-                    draw_text(surf.dc, cur.font_small, "Папка танцора", lay.dancer_pack_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
-                    let d_cnt = ui::dancer_pack_count();
-                    let d_reload_lbl = if d_cnt == 0 {
+
+                    draw_text(surf.dc, cur.font_small, "Схема состояний (карточки GIF)", lay.dancer_scheme_lbl_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                    for (i, &scheme) in DancerSlotScheme::ALL.iter().enumerate() {
+                        let on = settings.dancer_slot_scheme == scheme;
+                        draw_text(
+                            surf.dc,
+                            if on { cur.font_semi } else { cur.font_small },
+                            scheme.label(),
+                            lay.dancer_schemes[i].to_rect(),
+                            if on { TEXT_PRI } else { TEXT_MUTED },
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                    }
+
+                    let fcounts = ui::dancer_slot_frame_counts();
+                    let mut active_loaded = 0usize;
+                    for (slot_idx, sr) in dancer_slot_rects(lay.dancer_slots_area, settings.dancer_slot_scheme) {
+                        let (title, sub) = dancer_slot_meta(slot_idx);
+                        let fc = fcounts[slot_idx];
+                        if fc > 0 {
+                            active_loaded += 1;
+                        }
+                        draw_text(
+                            surf.dc,
+                            cur.font_semi,
+                            title,
+                            RECT { left: sr.l + 4, top: sr.t + scale(6, cur.dpi), right: sr.r - 4, bottom: sr.t + scale(24, cur.dpi) },
+                            TEXT_PRI,
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                        draw_text(
+                            surf.dc,
+                            cur.font_small,
+                            sub,
+                            RECT { left: sr.l + 4, top: sr.t + scale(24, cur.dpi), right: sr.r - 4, bottom: sr.t + scale(42, cur.dpi) },
+                            TEXT_MUTED,
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                        let badge = if fc > 0 {
+                            format!("{fc} кд.")
+                        } else {
+                            "Выбрать".to_string()
+                        };
+                        draw_text(
+                            surf.dc,
+                            cur.font_mono,
+                            &badge,
+                            RECT { left: sr.l + 3, top: sr.t + scale(42, cur.dpi), right: sr.r - 3, bottom: sr.b - scale(4, cur.dpi) },
+                            if fc > 0 { TEXT_PRI } else { TEXT_MUTED },
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                    }
+
+                    let (_, split_busy, split_msg) = dancer::split_status_snapshot();
+                    let split_lbl = if split_busy {
+                        "Нарезка…".to_string()
+                    } else {
+                        format!("Разрезать GIF на {}", settings.dancer_slot_scheme.slot_count())
+                    };
+                    draw_text(surf.dc, cur.font_small, &split_lbl, lay.dancer_split_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, "Папка", lay.dancer_pack_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                    let total_slots = settings.dancer_slot_scheme.slot_count();
+                    let d_reload_lbl = if active_loaded == 0 {
                         "Обновить".to_string()
                     } else {
-                        format!("Обновить ({d_cnt}/3)")
+                        format!("{active_loaded}/{total_slots} · ↻")
                     };
                     draw_text(surf.dc, cur.font_small, &d_reload_lbl, lay.dancer_reload_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+
+                    let hint_line = if split_msg.is_empty() {
+                        "ЛКМ по карточке — выбрать GIF · ПКМ — очистить слот"
+                    } else {
+                        split_msg.as_str()
+                    };
+                    draw_text(surf.dc, cur.font_small, hint_line, lay.dancer_status_rc.to_rect(), if split_msg.is_empty() { TEXT_MUTED } else { TEXT_PRI }, DT_LEFT | DT_END_ELLIPSIS);
                 } else {
-                    draw_text(surf.dc, cur.font_small, "Включите, чтобы выбрать персонажа и пак GIF/WebP", RECT { left: lay.dancer_kind_btn.l, top: lay.dancer_kind_btn.t, right: lay.dancer_side_btn.r, bottom: lay.dancer_kind_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, "Включите, чтобы выбрать схему (3/4/5), свои GIF и нарезку", RECT { left: lay.dancer_kind_btn.l, top: lay.dancer_kind_btn.t, right: lay.dancer_side_btn.r, bottom: lay.dancer_kind_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
-                draw_text(surf.dc, cur.font_small, "Подсказка", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(8, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(26, cur.dpi) }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Тяните мышкой Джокера или Танцора прямо в виджете.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(32, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(52, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "Быстрый бросок Джокера запускает рикошет и столкновения.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(54, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(74, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Подсказка", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(6, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(22, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Тяните мышкой Джокера или Танцора прямо в виджете.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(25, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(43, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Нарезка GIF делит все кадры поровну по выбранным слотам.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(45, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(63, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
             }
             3 => {
                 draw_text(surf.dc, cur.font_small, "Тексты песен (LRCLIB · без ключа)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
@@ -2597,6 +2797,19 @@ pub fn tick_and_draw(dt: f32) {
         }
     }
 
+    // Live-refresh the Heroes tab when background GIF splitting completes or status changes
+    if dancer::take_split_reload() {
+        let _ = ui::reload_dancer_pack();
+        needs_paint = true;
+    }
+    let (split_rev, _, _) = dancer::split_status_snapshot();
+    if split_rev != cur.last_split_rev {
+        cur.last_split_rev = split_rev;
+        if cur.active_tab == 2 {
+            needs_paint = true;
+        }
+    }
+
     let tab_target = cur.active_tab as f32;
     if (cur.tab_anim - tab_target).abs() > 0.002 {
         cur.tab_anim += (tab_target - cur.tab_anim) * k;
@@ -2647,6 +2860,7 @@ pub fn tick_and_draw(dt: f32) {
                 let vis = VisibleFlags {
                     joker_on: settings.joker_mode,
                     dancer_on: settings.dancer_mode,
+                    dancer_scheme: settings.dancer_slot_scheme,
                     lyrics_on: settings.show_lyrics,
                     stt_on: settings.show_stt,
                     form: settings.window_form,
@@ -2862,12 +3076,48 @@ unsafe extern "system" fn settings_wnd_proc(
                             sync_settings_ui();
                             return 0;
                         }
+                        for (i, &sc_rc) in lay.dancer_schemes.iter().enumerate() {
+                            if sc_rc.contains(x, y) {
+                                ui::set_dancer_slot_scheme(DancerSlotScheme::ALL[i]);
+                                sync_settings_ui();
+                                return 0;
+                            }
+                        }
+                        for (slot_idx, sr) in dancer_slot_rects(lay.dancer_slots_area, settings.dancer_slot_scheme) {
+                            if sr.contains(x, y) {
+                                let (slot_title, _) = dancer_slot_meta(slot_idx);
+                                let title = format!("Выберите GIF для слота {slot_title}");
+                                if let Some(path) = pick_media_file(hwnd, &title, false) {
+                                    match dancer::assign_slot_file(slot_idx, &path) {
+                                        Ok(msg) => {
+                                            let _ = ui::reload_dancer_pack();
+                                            dancer::set_pack_status(msg);
+                                        }
+                                        Err(err) => dancer::set_pack_status(err),
+                                    }
+                                    sync_settings_ui();
+                                }
+                                return 0;
+                            }
+                        }
+                        if lay.dancer_split_btn.contains(x, y) {
+                            let title = format!(
+                                "Выберите GIF для нарезки на {} слота",
+                                settings.dancer_slot_scheme.slot_count()
+                            );
+                            if let Some(path) = pick_media_file(hwnd, &title, true) {
+                                dancer::split_gif_into_slots_async(path, settings.dancer_slot_scheme);
+                                sync_settings_ui();
+                            }
+                            return 0;
+                        }
                         if lay.dancer_pack_btn.contains(x, y) {
                             ui::open_dancer_pack_folder();
                             return 0;
                         }
                         if lay.dancer_reload_btn.contains(x, y) {
-                            let _ = ui::reload_dancer_pack();
+                            let cnt = ui::reload_dancer_pack();
+                            dancer::set_pack_status(format!("Перезагружено: {cnt} файл."));
                             sync_settings_ui();
                             return 0;
                         }
@@ -3159,6 +3409,28 @@ unsafe extern "system" fn settings_wnd_proc(
                 finish_hotkey_capture(HotkeyBind::new(read_mods(), VK_RBUTTON as u32));
                 return 0;
             }
+            let cur = st();
+            if cur.active_tab == 2 {
+                let x = (lparam as i32) as i16 as i32;
+                let y = ((lparam >> 16) as i32) as i16 as i32;
+                let lay = TabLayout::compute(cur.win_w, cur.win_h, cur.dpi);
+                let (settings, _) = ui::current_settings_and_sources();
+                if settings.dancer_mode {
+                    for (slot_idx, sr) in dancer_slot_rects(lay.dancer_slots_area, settings.dancer_slot_scheme) {
+                        if sr.contains(x, y) {
+                            match dancer::clear_slot_file(slot_idx) {
+                                Ok(msg) => {
+                                    let _ = ui::reload_dancer_pack();
+                                    dancer::set_pack_status(msg);
+                                }
+                                Err(err) => dancer::set_pack_status(err),
+                            }
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
+                }
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MBUTTONDOWN => {
@@ -3367,6 +3639,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
         drag: DragTarget::None,
         last_cover_rgb: ui::current_cover_colors(),
         last_update_rev: updater::state_rev(),
+        last_split_rev: dancer::split_status_snapshot().0,
         capturing_hk: -1,
         dock_side: DockSide::None,
         dock_glow: 0.0,
@@ -3460,6 +3733,7 @@ mod tests {
         let all_on = VisibleFlags {
             joker_on: true,
             dancer_on: true,
+            dancer_scheme: DancerSlotScheme::Slots4,
             lyrics_on: true,
             stt_on: true,
             form: WindowForm::DynamicIsland,
@@ -3468,6 +3742,7 @@ mod tests {
         let all_off = VisibleFlags {
             joker_on: false,
             dancer_on: false,
+            dancer_scheme: DancerSlotScheme::Slots4,
             lyrics_on: false,
             stt_on: false,
             form: WindowForm::Card,
@@ -3594,14 +3869,30 @@ mod tests {
                 ("dancer_desc", lay2.dancer_desc_rc),
                 ("dancer_kind", lay2.dancer_kind_btn),
                 ("dancer_side", lay2.dancer_side_btn),
+                ("dancer_scheme_lbl", lay2.dancer_scheme_lbl_rc),
+                ("dancer_scheme0", lay2.dancer_schemes[0]),
+                ("dancer_scheme1", lay2.dancer_schemes[1]),
+                ("dancer_scheme2", lay2.dancer_schemes[2]),
+                ("dancer_slots", lay2.dancer_slots_area),
+                ("dancer_split", lay2.dancer_split_btn),
                 ("dancer_pack", lay2.dancer_pack_btn),
                 ("dancer_reload", lay2.dancer_reload_btn),
+                ("dancer_status", lay2.dancer_status_rc),
                 ("tip", lay2.heroes_tip_card),
             ];
             for (n, r) in tab2 {
                 assert_in_bounds(r, w, h2, n);
             }
             assert_no_overlaps(&tab2);
+            for scheme in DancerSlotScheme::ALL {
+                let srects = dancer_slot_rects(lay2.dancer_slots_area, scheme);
+                assert_eq!(srects.len(), scheme.slot_count());
+                let named: Vec<(&str, BoxRc)> = srects.iter().map(|&(_, rc)| ("slot", rc)).collect();
+                for &(_, rc) in &srects {
+                    assert_in_bounds(rc, w, h2, "dancer_slot");
+                }
+                assert_no_overlaps(&named);
+            }
 
             let h3 = scale(base_h_for_tab(3), dpi);
             let lay3 = TabLayout::compute(w, h3, dpi);

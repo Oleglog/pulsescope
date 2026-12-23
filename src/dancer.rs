@@ -1,17 +1,18 @@
 use crate::music_ai::{MusicMood, MusicTelemetry};
 use crate::render::blend_px_q8;
 use crate::scenes::{advance_edge_patrol, blend_premul_px_q8};
-use crate::theme::{lerp_rgb, DancerKind, DancerSide, Palette};
-use image::codecs::gif::GifDecoder;
+use crate::theme::{lerp_rgb, DancerKind, DancerSide, DancerSlotScheme, Palette};
+use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
 use image::codecs::webp::WebPDecoder;
 use image::imageops::{resize, FilterType};
 use image::{AnimationDecoder, Frame, RgbaImage};
 use std::env;
 use std::f32::consts::TAU;
-use std::fs;
-use std::io::{self, Cursor};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static TOOTHLESS_GIF: &[u8] = include_bytes!("../assets/dancer_toothless.gif");
 static BREAKDANCE_GIF: &[u8] = include_bytes!("../assets/dancer_breakdance.gif");
@@ -24,9 +25,148 @@ const DROP_HOLD_SEC: f32 = 1.6;
 const FLIP_COOLDOWN_SEC: f32 = 0.55;
 const ALPHA_THRESHOLD: u8 = 16;
 const MAX_CUSTOM_FRAMES: usize = 240;
+const MAX_SPLIT_SOURCE_FRAMES: usize = 600;
 const MAX_CUSTOM_DIM: u32 = 192;
-const PACK_SLOT_NAMES: [&str; 3] = ["idle", "groove", "drop"];
+pub const PACK_SLOT_NAMES: [&str; 5] = ["idle", "groove", "buildup", "predrop", "drop"];
 const PACK_EXTS: [&str; 6] = ["gif", "webp", "png", "jpg", "jpeg", "bmp"];
+
+static SPLIT_REV: AtomicU64 = AtomicU64::new(0);
+static SPLIT_RELOAD: AtomicBool = AtomicBool::new(false);
+static SPLIT_BUSY: AtomicBool = AtomicBool::new(false);
+static SPLIT_STATUS: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn status_cell() -> &'static Mutex<String> {
+    SPLIT_STATUS.get_or_init(|| Mutex::new(String::new()))
+}
+
+pub fn set_pack_status(msg: String) {
+    if let Ok(mut guard) = status_cell().lock() {
+        *guard = msg;
+    }
+    SPLIT_REV.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn split_status_snapshot() -> (u64, bool, String) {
+    let rev = SPLIT_REV.load(Ordering::Relaxed);
+    let busy = SPLIT_BUSY.load(Ordering::Relaxed);
+    let msg = status_cell()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    (rev, busy, msg)
+}
+
+pub fn take_split_reload() -> bool {
+    SPLIT_RELOAD.swap(false, Ordering::AcqRel)
+}
+
+fn remove_existing_slot_files(dir: &Path, slot_name: &str) {
+    for ext in PACK_EXTS {
+        let candidate = dir.join(format!("{slot_name}.{ext}"));
+        if candidate.is_file() {
+            let _ = fs::remove_file(candidate);
+        }
+    }
+}
+
+pub fn assign_slot_file_to(dir: &Path, slot_idx: usize, src_path: &Path) -> Result<String, String> {
+    let Some(&slot_name) = PACK_SLOT_NAMES.get(slot_idx) else {
+        return Err("Неверный номер слота".to_string());
+    };
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !PACK_EXTS.contains(&ext.as_str()) {
+        return Err(format!("Формат .{ext} не поддерживается"));
+    }
+    let anim = decode_custom_anim(src_path)
+        .ok_or_else(|| "Не удалось прочитать GIF или изображение".to_string())?;
+    let frames = anim.frames.len();
+    fs::create_dir_all(dir).map_err(|e| format!("Ошибка папки: {e}"))?;
+    remove_existing_slot_files(dir, slot_name);
+    let dst = dir.join(format!("{slot_name}.{ext}"));
+    fs::copy(src_path, &dst).map_err(|e| format!("Ошибка копирования: {e}"))?;
+    Ok(format!("{slot_name}: .{ext} · {frames} кд."))
+}
+
+pub fn assign_slot_file(slot_idx: usize, src_path: &Path) -> Result<String, String> {
+    let dir = ensure_dancer_pack_dir_with_readme().map_err(|e| format!("Ошибка папки: {e}"))?;
+    assign_slot_file_to(&dir, slot_idx, src_path)
+}
+
+pub fn clear_slot_file_from(dir: &Path, slot_idx: usize) -> Result<String, String> {
+    let Some(&slot_name) = PACK_SLOT_NAMES.get(slot_idx) else {
+        return Err("Неверный номер слота".to_string());
+    };
+    remove_existing_slot_files(dir, slot_name);
+    Ok(format!("{slot_name}: очищен"))
+}
+
+pub fn clear_slot_file(slot_idx: usize) -> Result<String, String> {
+    let dir = ensure_dancer_pack_dir_with_readme().map_err(|e| format!("Ошибка папки: {e}"))?;
+    clear_slot_file_from(&dir, slot_idx)
+}
+
+pub fn split_gif_into_slots_to(
+    src_path: &Path,
+    out_dir: &Path,
+    scheme: DancerSlotScheme,
+) -> Result<String, String> {
+    let bytes = fs::read(src_path).map_err(|e| format!("Не удалось открыть GIF: {e}"))?;
+    let dec = GifDecoder::new(Cursor::new(bytes.as_slice()))
+        .map_err(|_| "Выбранный файл не является корректным GIF".to_string())?;
+    let frames: Vec<Frame> = dec
+        .into_frames()
+        .take(MAX_SPLIT_SOURCE_FRAMES)
+        .filter_map(Result::ok)
+        .collect();
+    let total = frames.len();
+    let indices = scheme.slot_indices();
+    let n = indices.len();
+    if total < n {
+        return Err(format!("В GIF всего {total} кд., нужно минимум {n}"));
+    }
+    fs::create_dir_all(out_dir).map_err(|e| format!("Ошибка папки: {e}"))?;
+
+    for (seg_k, &slot_idx) in indices.iter().enumerate() {
+        let start = seg_k * total / n;
+        let end = (seg_k + 1) * total / n;
+        let slot_name = PACK_SLOT_NAMES[slot_idx];
+        remove_existing_slot_files(out_dir, slot_name);
+        let dst = out_dir.join(format!("{slot_name}.gif"));
+        let file = File::create(&dst).map_err(|e| format!("Ошибка записи {slot_name}.gif: {e}"))?;
+        let mut enc = GifEncoder::new(BufWriter::new(file));
+        let _ = enc.set_repeat(Repeat::Infinite);
+        let seg_frames: Vec<Frame> = frames[start..end].to_vec();
+        enc.encode_frames(seg_frames)
+            .map_err(|e| format!("Ошибка кодирования {slot_name}.gif: {e}"))?;
+    }
+    Ok(format!("Нарезано: {total} кд. → {n} слота"))
+}
+
+pub fn split_gif_into_slots_async(src_path: PathBuf, scheme: DancerSlotScheme) {
+    if SPLIT_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    set_pack_status(format!("Нарезка GIF на {} части…", scheme.slot_count()));
+    std::thread::spawn(move || {
+        let result = ensure_dancer_pack_dir_with_readme()
+            .map_err(|e| format!("Ошибка папки: {e}"))
+            .and_then(|dir| split_gif_into_slots_to(&src_path, &dir, scheme));
+        match result {
+            Ok(msg) => {
+                SPLIT_RELOAD.store(true, Ordering::Release);
+                set_pack_status(msg);
+            }
+            Err(err) => {
+                set_pack_status(err);
+            }
+        }
+        SPLIT_BUSY.store(false, Ordering::Release);
+    });
+}
 
 struct SpriteFrame {
     rgba: Vec<u8>,
@@ -110,9 +250,11 @@ pub fn ensure_dancer_pack_dir_with_readme() -> io::Result<PathBuf> {
             "Положите сюда прозрачные GIF / анимированные WebP / PNG для нужных состояний\r\n",
             "и нажмите \"Обновить\" в настройках (вкладка \"Герои\").\r\n\r\n",
             "Поддерживаемые имена файлов (без учёта регистра):\r\n",
-            "  idle    — пауза, тишина или речь\r\n",
-            "  groove  — спокойная музыка / грув / билдап\r\n",
-            "  drop    — дроп\r\n\r\n",
+            "  idle     — пауза, тишина или речь\r\n",
+            "  groove   — спокойная музыка / грув\r\n",
+            "  buildup  — нарастание перед дропом (режим 5 слотов)\r\n",
+            "  predrop  — напряжение перед взрывом (режим 4/5 слотов)\r\n",
+            "  drop     — дроп\r\n\r\n",
             "Форматы: .gif, .webp (включая анимированный), .png, .jpg, .jpeg, .bmp\r\n",
             "Анимации автоматически обрезаются по краям и ограничиваются до 192x192 / 240 кадров.\r\n",
             "Если какой-то файл отсутствует, используется встроенный персонаж.\r\n"
@@ -266,7 +408,7 @@ fn decode_custom_anim(path: &Path) -> Option<SpriteAnim> {
     frames_to_sprite_anim(vec![Frame::new(rgba)], Some(MAX_CUSTOM_DIM))
 }
 
-fn resolve_anim_from(custom: &[Option<SpriteAnim>; 3], r: SpriteRef) -> Option<&SpriteAnim> {
+fn resolve_anim_from(custom: &[Option<SpriteAnim>; 5], r: SpriteRef) -> Option<&SpriteAnim> {
     match r {
         SpriteRef::Builtin(b) => builtin_anim(b),
         SpriteRef::Custom(idx) => custom.get(idx).and_then(|s| s.as_ref()),
@@ -318,8 +460,9 @@ fn builtin_anim(sprite: ActiveSprite) -> Option<&'static SpriteAnim> {
 pub struct DancerState {
     kind: DancerKind,
     side: DancerSide,
+    scheme: DancerSlotScheme,
     anchor_t: f32,
-    custom_slots: [Option<SpriteAnim>; 3],
+    custom_slots: [Option<SpriteAnim>; 5],
     active_ref: SpriteRef,
     frame_idx: usize,
     frame_accum: f32,
@@ -328,6 +471,7 @@ pub struct DancerState {
     swap_fade: f32,
     idle_level: f32,
     buildup_level: f32,
+    predrop_active: bool,
     drop_level: f32,
     energy_smooth: f32,
     drop_active: bool,
@@ -368,8 +512,9 @@ impl DancerState {
         Self {
             kind: DancerKind::Combo,
             side: DancerSide::Right,
+            scheme: DancerSlotScheme::Slots4,
             anchor_t: 1.0,
-            custom_slots: [None, None, None],
+            custom_slots: [None, None, None, None, None],
             active_ref: SpriteRef::Builtin(ActiveSprite::Toothless),
             frame_idx: 0,
             frame_accum: 0.0,
@@ -378,6 +523,7 @@ impl DancerState {
             swap_fade: 0.0,
             idle_level: 1.0,
             buildup_level: 0.0,
+            predrop_active: false,
             drop_level: 0.0,
             energy_smooth: 0.0,
             drop_active: false,
@@ -439,6 +585,21 @@ impl DancerState {
         self.frame_idx = 0;
         self.frame_accum = 0.0;
         loaded
+    }
+
+    pub fn set_scheme(&mut self, scheme: DancerSlotScheme) {
+        if self.scheme == scheme {
+            return;
+        }
+        self.scheme = scheme;
+        let desired = self.desired_ref();
+        if desired != self.active_ref {
+            self.switch_sprite(desired);
+        }
+    }
+
+    pub fn slot_frame_counts(&self) -> [usize; 5] {
+        std::array::from_fn(|i| self.custom_slots[i].as_ref().map(|a| a.frames.len()).unwrap_or(0))
     }
 
     pub fn set_kind(&mut self, kind: DancerKind) {
@@ -608,8 +769,8 @@ impl DancerState {
             return SpriteRef::Custom(0);
         }
         if self.drop_active {
-            if self.custom_slots[2].is_some() {
-                return SpriteRef::Custom(2);
+            if self.custom_slots[4].is_some() {
+                return SpriteRef::Custom(4);
             }
             if self.custom_slots[1].is_some() {
                 return SpriteRef::Custom(1);
@@ -620,6 +781,18 @@ impl DancerState {
                     SpriteRef::Builtin(ActiveSprite::Breakdance)
                 }
             };
+        }
+        if self.predrop_active
+            && matches!(self.scheme, DancerSlotScheme::Slots4 | DancerSlotScheme::Slots5)
+            && self.custom_slots[3].is_some()
+        {
+            return SpriteRef::Custom(3);
+        }
+        if self.buildup_level > 0.35
+            && self.scheme == DancerSlotScheme::Slots5
+            && self.custom_slots[2].is_some()
+        {
+            return SpriteRef::Custom(2);
         }
         if self.custom_slots[1].is_some() {
             return SpriteRef::Custom(1);
@@ -699,6 +872,7 @@ impl DancerState {
             };
         let k_build = 1.0 - (-8.0 * dt).exp();
         self.buildup_level += (target_buildup - self.buildup_level) * k_build;
+        self.predrop_active = !is_idle_now && !self.drop_active && tel.pre_drop_armed;
 
         let target_drop = if !is_idle_now && self.drop_active {
             tel.drop_intensity.clamp(0.45, 1.0)
@@ -1607,5 +1781,47 @@ mod tests {
             prev = dancer.edge_x;
         }
         assert!(dancer.edge_x <= 0.401 || dancer.edge_x >= 0.599);
+    }
+
+    #[test]
+    fn split_gif_into_slots_works_for_3_4_and_5() {
+        let base_dir = env::temp_dir().join(format!("pulsescope_gif_split_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+        let src_gif = base_dir.join("src.gif");
+        {
+            let file = File::create(&src_gif).unwrap();
+            let mut enc = GifEncoder::new(BufWriter::new(file));
+            let _ = enc.set_repeat(Repeat::Infinite);
+            let mut frames = Vec::with_capacity(12);
+            for i in 0u8..12 {
+                let mut img = RgbaImage::new(12, 12);
+                for px in img.pixels_mut() {
+                    *px = image::Rgba([i.saturating_mul(20), 180, 220 - i.saturating_mul(15), 255]);
+                }
+                let delay = image::Delay::from_numer_denom_ms(80, 1);
+                frames.push(Frame::from_parts(img, 0, 0, delay));
+            }
+            enc.encode_frames(frames).unwrap();
+        }
+
+        for (scheme, expected) in [
+            (DancerSlotScheme::Slots3, vec![(0, 4), (1, 4), (4, 4)]),
+            (DancerSlotScheme::Slots4, vec![(0, 3), (1, 3), (3, 3), (4, 3)]),
+            (DancerSlotScheme::Slots5, vec![(0, 2), (1, 2), (2, 3), (3, 2), (4, 3)]),
+        ] {
+            let out_dir = base_dir.join(format!("out_{}", scheme.slot_count()));
+            let msg = split_gif_into_slots_to(&src_gif, &out_dir, scheme).unwrap();
+            assert!(msg.contains("12"));
+            let mut d = DancerState::new();
+            d.set_scheme(scheme);
+            let loaded = d.reload_custom_pack_from(&out_dir);
+            assert_eq!(loaded, scheme.slot_count());
+            let counts = d.slot_frame_counts();
+            for (slot_idx, want_frames) in expected {
+                assert_eq!(counts[slot_idx], want_frames, "slot {slot_idx} mismatch for {scheme:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }
