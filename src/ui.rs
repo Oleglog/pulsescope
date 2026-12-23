@@ -363,7 +363,7 @@ impl AppState {
 
     fn new() -> Self {
         let settings_path = AppSettings::default_path();
-        let settings = AppSettings::load_from_path(&settings_path);
+        let mut settings = AppSettings::load_from_path(&settings_path);
         let vad_active = (settings.joker_mode || settings.dancer_mode)
             && settings.music_ai.silero_vad;
         let audio = AudioCapture::start_loopback();
