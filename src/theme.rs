@@ -403,6 +403,8 @@ pub struct AppSettings {
     pub show_media_controls: bool,
     #[serde(default = "default_true")]
     pub fullscreen_autohide: bool,
+    #[serde(default)]
+    pub show_in_fullscreen: Option<bool>,
     #[serde(default = "default_true")]
     pub show_lyrics: bool,
     #[serde(default)]
@@ -496,6 +498,7 @@ impl Default for AppSettings {
             show_media: true,
             show_media_controls: true,
             fullscreen_autohide: true,
+            show_in_fullscreen: Some(false),
             show_lyrics: true,
             show_stt: false,
             stt_provider: SttProvider::Groq,
@@ -522,6 +525,10 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn show_in_fullscreen(&self) -> bool {
+        self.show_in_fullscreen.unwrap_or(!self.fullscreen_autohide)
+    }
+
     pub fn default_path() -> PathBuf {
         if let Some(appdata) = env::var_os("APPDATA") {
             PathBuf::from(appdata).join("pulsescope").join("settings.json")
@@ -547,6 +554,11 @@ impl AppSettings {
             };
             s.active_dancers = Some(vec![initial]);
         }
+        if s.show_in_fullscreen.is_none() {
+            // Migrate legacy fullscreen_autohide (inverted semantics) + respect old hotkey opt-in.
+            s.show_in_fullscreen = Some(!s.fullscreen_autohide);
+        }
+        s.fullscreen_autohide = !s.show_in_fullscreen();
         s.dancer_pos_x = s.dancer_pos_x.clamp(0.0, 1.0);
         s.lyrics_offset_ms = s.lyrics_offset_ms.clamp(-3000, 3000);
         s.music_ai.latency_comp_ms = s.music_ai.latency_comp_ms.clamp(0.0, 120.0);
@@ -815,6 +827,7 @@ mod tests {
             show_media: false,
             show_media_controls: false,
             fullscreen_autohide: false,
+            show_in_fullscreen: Some(true),
             show_lyrics: true,
             show_stt: true,
             stt_provider: SttProvider::Groq,
@@ -856,6 +869,11 @@ mod tests {
         assert_eq!(legacy.window_form, WindowForm::Card);
         assert_eq!(legacy.active_custom_hero_id, None);
         assert_eq!(legacy.active_dancers, None);
+        assert!(!legacy.show_in_fullscreen());
+
+        let legacy_fs_on: AppSettings =
+            serde_json::from_str(r#"{"fullscreen_autohide":false}"#).unwrap();
+        assert!(legacy_fs_on.show_in_fullscreen());
     }
 
     #[test]

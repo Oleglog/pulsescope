@@ -63,16 +63,16 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetDesktopWindow,
-    GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
-    UpdateLayeredWindowIndirect, WaitMessage, GWL_EXSTYLE, HICON, HMENU, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
-    RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA,
-    UPDATELAYEREDWINDOWINFO, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjects,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindow, UpdateLayeredWindowIndirect, WaitMessage, GWL_EXSTYLE, GW_HWNDPREV,
+    HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, PM_REMOVE, RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
     WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
     WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -930,7 +930,7 @@ pub fn set_hotkeys_config(cfg: HotkeysConfig) {
     let hwnd = main_hwnd();
     with_state(|s| {
         s.settings.hotkeys = cfg;
-        let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
+        let suspend = (!s.settings.show_in_fullscreen() && s.fs_active)
             || settings_ui::is_capturing_hotkey();
         s.hotkey_mgr.sync(hwnd, &s.settings.hotkeys, suspend);
         s.save();
@@ -946,11 +946,13 @@ pub fn hotkey_status(action: HotkeyAction) -> RegStatus {
 }
 
 pub fn set_topmost(topmost: bool) {
-    with_state(|s| {
+    let eff = with_state(|s| {
         s.settings.topmost = topmost;
         s.save();
-    });
-    apply_topmost(main_hwnd(), topmost);
+        effective_topmost(topmost, s.settings.show_in_fullscreen(), s.fs_active)
+    })
+    .unwrap_or(topmost);
+    apply_topmost(main_hwnd(), eff);
 }
 
 pub fn set_mini_mode(enabled: bool) {
@@ -1159,23 +1161,45 @@ pub fn set_show_media_controls(enabled: bool) {
     });
 }
 
-pub fn set_fullscreen_autohide(enabled: bool) {
-    let restore = with_state(|s| {
-        s.settings.fullscreen_autohide = enabled;
-        let should_restore = !enabled && s.fs_hidden && s.visible;
-        if should_restore {
+pub fn set_show_in_fullscreen(enabled: bool) {
+    let hwnd = main_hwnd();
+    let (should_show, should_hide, eff_top, pop_top) = with_state(|s| {
+        s.settings.show_in_fullscreen = Some(enabled);
+        s.settings.fullscreen_autohide = !enabled;
+        s.settings.hotkeys.pause_in_fullscreen = !enabled;
+        let mut show = false;
+        let mut hide = false;
+        if enabled && s.fs_hidden && s.visible {
             s.fs_hidden = false;
+            s.force_redraw = true;
+            s.idle_settled = false;
+            show = true;
+        } else if !enabled && s.fs_active && s.visible && !s.fs_hidden {
+            s.fs_hidden = true;
+            unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
+            hide = true;
         }
+        let suspend = (!enabled && s.fs_active) || settings_ui::is_capturing_hotkey();
+        s.hotkey_mgr.sync(hwnd, &s.settings.hotkeys, suspend);
+        sync_mir_state(s);
         s.save();
-        should_restore
+        let eff = effective_topmost(s.settings.topmost, enabled, s.fs_active);
+        (show, hide, eff, s.vol_popup_visible && enabled && s.fs_active)
     })
-    .unwrap_or(false);
-    if restore {
-        let hwnd = main_hwnd();
-        if !hwnd.is_null() {
-            unsafe {
+    .unwrap_or((false, false, true, false));
+    if !hwnd.is_null() {
+        unsafe {
+            if should_show {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            } else if should_hide {
+                ShowWindow(hwnd, SW_HIDE);
             }
+        }
+        if !should_hide {
+            apply_topmost(hwnd, eff_top);
+        }
+        if pop_top {
+            apply_topmost(VOL_POPUP_HWND.with(Cell::get), true);
         }
     }
 }
@@ -1293,7 +1317,37 @@ fn create_font_face(face_name: &str, px_height: i32, weight: i32, dpi: i32, qual
     }
 }
 
+fn effective_topmost(desktop_topmost: bool, show_in_fullscreen: bool, fs_active: bool) -> bool {
+    if fs_active {
+        show_in_fullscreen
+    } else {
+        desktop_topmost
+    }
+}
+
+unsafe fn is_hwnd_above_fg(hwnd: HWND, fg: HWND) -> bool {
+    if hwnd.is_null() || fg.is_null() || hwnd == fg {
+        return true;
+    }
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOPMOST as isize)) == 0 {
+        return false;
+    }
+    let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+    let mut steps = 0usize;
+    while !cur.is_null() && steps < 64 {
+        if cur == fg {
+            return false;
+        }
+        cur = GetWindow(cur, GW_HWNDPREV);
+        steps += 1;
+    }
+    steps < 64
+}
+
 fn apply_topmost(hwnd: HWND, topmost: bool) {
+    if hwnd.is_null() {
+        return;
+    }
     let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
     unsafe {
         SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -3205,12 +3259,9 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_layout, edge_h_px, fs_hide_on, need_fs_check, visible) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_layout, edge_h_px, show_in_fs, desktop_topmost, need_fs_check, visible) = with_state(|s| {
         let now = Instant::now();
-        let want_fs = s.settings.fullscreen_autohide
-            || s.settings.hotkeys.pause_in_fullscreen
-            || s.settings.hotkeys.global_enabled
-            || s.settings.window_form == WindowForm::EdgeAura;
+        let want_fs = s.visible || s.settings.hotkeys.global_enabled;
         let due = want_fs && now.duration_since(s.last_fs_check).as_millis() >= 450;
         if due {
             s.last_fs_check = now;
@@ -3224,39 +3275,38 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             s.settings.window_form == WindowForm::EdgeAura,
             s.settings.edge_layout,
             s.settings.edge_height_px,
-            s.settings.fullscreen_autohide,
+            s.settings.show_in_fullscreen(),
+            s.settings.topmost,
             due,
             s.visible,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, EdgeLayoutPreset::Center, 24, false, false, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, EdgeLayoutPreset::Center, 24, false, true, false, false));
 
     if need_fs_check {
+        let pop_hwnd = VOL_POPUP_HWND.with(Cell::get);
         let fs_opt = unsafe {
-            is_other_app_fullscreen_on_same_monitor(
-                hwnd,
-                settings_ui::settings_hwnd(),
-                VOL_POPUP_HWND.with(Cell::get),
-            )
+            is_other_app_fullscreen_on_same_monitor(hwnd, settings_ui::settings_hwnd(), pop_hwnd)
         };
         if let Some(is_fs) = fs_opt {
-            let action = with_state(|s| {
-                if s.fs_active != is_fs {
+            let fg = unsafe { GetForegroundWindow() };
+            let (vis_action, z_action, pop_top) = with_state(|s| {
+                let fs_changed = s.fs_active != is_fs;
+                if fs_changed {
                     s.fs_active = is_fs;
                     s.cached_monitor = None;
                     if !is_fs {
                         unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
                     }
                 }
-                if !fs_hide_on || !visible {
-                    return None;
-                }
-                if is_fs && !s.fs_hidden {
+                let vis_act = if !visible {
+                    None
+                } else if !show_in_fs && is_fs && !s.fs_hidden {
                     s.fs_hidden = true;
                     unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
                     sync_mir_state(s);
                     Some(false)
-                } else if !is_fs && s.fs_hidden {
+                } else if (!is_fs || show_in_fs) && s.fs_hidden {
                     s.fs_hidden = false;
                     s.force_redraw = true;
                     s.idle_settled = false;
@@ -3264,19 +3314,45 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                     Some(true)
                 } else {
                     None
-                }
+                };
+                let eff_top = effective_topmost(desktop_topmost, show_in_fs, is_fs);
+                let need_z = if !visible || s.fs_hidden {
+                    None
+                } else if is_fs && show_in_fs {
+                    // Re-assert HWND_TOPMOST above newly focused borderless/FSO games even if desktop topmost is off.
+                    if fs_changed || unsafe { !is_hwnd_above_fg(hwnd, fg) } {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                } else if fs_changed {
+                    Some(eff_top)
+                } else {
+                    None
+                };
+                let pop_z = s.vol_popup_visible
+                    && is_fs
+                    && show_in_fs
+                    && unsafe { !is_hwnd_above_fg(pop_hwnd, fg) };
+                (vis_act, need_z, pop_z)
             })
-            .flatten();
-            if let Some(show) = action {
+            .unwrap_or((None, None, false));
+            if let Some(show) = vis_action {
                 unsafe {
                     ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 }
+            }
+            if let Some(top) = z_action {
+                apply_topmost(hwnd, top);
+            }
+            if pop_top {
+                apply_topmost(pop_hwnd, true);
             }
         }
     }
 
     let fallback_actions = with_state(|s| {
-        let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
+        let suspend = (!s.settings.show_in_fullscreen() && s.fs_active)
             || settings_ui::is_capturing_hotkey();
         s.hotkey_mgr.sync(hwnd, &s.settings.hotkeys, suspend);
         s.hotkey_mgr
@@ -4107,14 +4183,17 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             let show = s.visible && !s.fs_hidden && s.vol_popup_anim > 0.02;
             let changed = show != s.vol_popup_visible;
             s.vol_popup_visible = show;
-            (show, changed)
+            (show, changed, s.fs_active && s.settings.show_in_fullscreen())
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false));
         unsafe {
             if sync.0 {
                 present_vol_popup(popup_hwnd);
                 if sync.1 {
                     ShowWindow(popup_hwnd, SW_SHOWNOACTIVATE);
+                    if sync.2 {
+                        apply_topmost(popup_hwnd, true);
+                    }
                 }
             } else if sync.1 {
                 ShowWindow(popup_hwnd, SW_HIDE);
@@ -4257,6 +4336,15 @@ fn apply_ex_style(hwnd: HWND, flag: u32, enable: bool, cache: &mut Option<bool>)
                 cur & !(flag as isize)
             };
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 }
@@ -5215,14 +5303,15 @@ pub fn run() {
             settings_ui::tick_and_draw(if dt > 0.0 { dt } else { 0.016 });
 
             let (is_vis, is_fs_hidden, is_idle, active_cap_us, poll_hk_fast) = with_state(|s| {
-                let suspend = (s.settings.hotkeys.pause_in_fullscreen && s.fs_active)
+                let show_fs = s.settings.show_in_fullscreen();
+                let suspend = (!show_fs && s.fs_active)
                     || settings_ui::is_capturing_hotkey();
                 let needs_poll =
                     s.hotkey_mgr
                         .needs_polling(&s.settings.hotkeys, suspend, s.fs_active);
                 let fs_fast = s.fs_hidden
                     && s.settings.hotkeys.global_enabled
-                    && !s.settings.hotkeys.pause_in_fullscreen;
+                    && show_fs;
                 let interacting = s.hovered || s.volume_hud_timer > 0.01 || s.vol_popup_anim > 0.01;
                 let cap = if s.fs_active && !interacting {
                     s.settings.fs_fps_cap
@@ -5293,6 +5382,20 @@ mod tests {
         assert!(rect_covers_monitor((-1, -1, 1921, 1081), (0, 0, 1920, 1080)));
         assert!(!rect_covers_monitor((100, 100, 1500, 900), (0, 0, 1920, 1080)));
         assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn effective_topmost_truth_table() {
+        // Desktop follows `topmost` strictly.
+        assert!(effective_topmost(true, false, false));
+        assert!(effective_topmost(true, true, false));
+        assert!(!effective_topmost(false, false, false));
+        assert!(!effective_topmost(false, true, false));
+        // Fullscreen follows `show_in_fullscreen` strictly, even when desktop `topmost` is false.
+        assert!(effective_topmost(false, true, true));
+        assert!(effective_topmost(true, true, true));
+        assert!(!effective_topmost(true, false, true));
+        assert!(!effective_topmost(false, false, true));
     }
 
     #[test]

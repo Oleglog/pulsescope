@@ -2061,7 +2061,6 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.hk_top_card, CARD_BG, BORDER, sc(12));
                 draw_corner_ticks(buf, uw, uh, lay.hk_top_card, cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_hk_global, cur.tog_anim[19], cur.dpi);
-                draw_toggle_anim(buf, uw, uh, lay.tog_hk_fs, cur.tog_anim[20], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_hk_safe, cur.tog_anim[21], cur.dpi);
 
                 fill_round(buf, uw, uh, lay.hk_list_card, CARD_BG, BORDER, sc(12));
@@ -2617,8 +2616,8 @@ unsafe fn present_settings() {
 
                 draw_text(surf.dc, cur.font_small, "Поведение окна", RECT { left: lay.win_card.l + scale(12, cur.dpi), top: lay.win_card.t + scale(8, cur.dpi), right: lay.win_card.r - scale(12, cur.dpi), bottom: lay.win_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер)", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Поверх всех окон", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Скрывать в полноэкранных играх", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Поверх всех окон (на рабочем столе)", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Показывать в полноэкранном режиме", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "FPS на рабочем столе", lay.desk_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "FPS в полноэкранном (фон)", lay.fs_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 for (i, &cap) in FpsCap::ALL.iter().enumerate() {
@@ -2647,7 +2646,7 @@ unsafe fn present_settings() {
             5 => {
                 draw_text(surf.dc, cur.font_small, "Умные глобальные клавиши", RECT { left: lay.hk_top_card.l + scale(12, cur.dpi), top: lay.hk_top_card.t + scale(8, cur.dpi), right: lay.hk_top_card.r - scale(12, cur.dpi), bottom: lay.hk_top_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Включить глобальные горячие клавиши", RECT { left: lay.tog_hk_global.l, top: lay.tog_hk_global.t, right: lay.tog_hk_global.r - scale(48, cur.dpi), bottom: lay.tog_hk_global.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "Отключать в полноэкранных играх", RECT { left: lay.tog_hk_fs.l, top: lay.tog_hk_fs.t, right: lay.tog_hk_fs.r - scale(48, cur.dpi), bottom: lay.tog_hk_fs.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "В полноэкранном режиме задаётся во вкладке «Окно»", lay.tog_hk_fs.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Только с Ctrl / Alt / Win (не мешать вводу)", RECT { left: lay.tog_hk_safe.l, top: lay.tog_hk_safe.t, right: lay.tog_hk_safe.r - scale(48, cur.dpi), bottom: lay.tog_hk_safe.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
 
                 draw_text(surf.dc, cur.font_small, "Воспроизведение", lay.hk_hdr0_rc.to_rect(), TEXT_MUTED, DT_LEFT);
@@ -2887,7 +2886,7 @@ pub fn tick_and_draw(dt: f32) {
         0.0,
         if settings.dancer_mode { 1.0 } else { 0.0 },
         0.0,
-        if settings.fullscreen_autohide { 1.0 } else { 0.0 },
+        if settings.show_in_fullscreen() { 1.0 } else { 0.0 },
         if settings.show_media_controls { 1.0 } else { 0.0 },
         if settings.atmosphere_fx { 1.0 } else { 0.0 },
         if settings.adaptive_mood { 1.0 } else { 0.0 },
@@ -2896,7 +2895,7 @@ pub fn tick_and_draw(dt: f32) {
         0.0,
         if settings.dock_to_player { 1.0 } else { 0.0 },
         if settings.hotkeys.global_enabled { 1.0 } else { 0.0 },
-        if settings.hotkeys.pause_in_fullscreen { 1.0 } else { 0.0 },
+        if settings.show_in_fullscreen() { 0.0 } else { 1.0 },
         if settings.hotkeys.require_safe_mods { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
@@ -3378,7 +3377,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         return 0;
                     }
                     if lay.tog_autohide.contains(x, y) {
-                        ui::set_fullscreen_autohide(!settings.fullscreen_autohide);
+                        ui::set_show_in_fullscreen(!settings.show_in_fullscreen());
                         sync_settings_ui();
                         return 0;
                     }
@@ -3406,13 +3405,6 @@ unsafe extern "system" fn settings_wnd_proc(
                     if lay.tog_hk_global.contains(x, y) {
                         let mut hk = settings.hotkeys;
                         hk.global_enabled = !hk.global_enabled;
-                        ui::set_hotkeys_config(hk);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.tog_hk_fs.contains(x, y) {
-                        let mut hk = settings.hotkeys;
-                        hk.pause_in_fullscreen = !hk.pause_in_fullscreen;
                         ui::set_hotkeys_config(hk);
                         sync_settings_ui();
                         return 0;
@@ -3715,7 +3707,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             0.0,
             if settings.dancer_mode { 1.0 } else { 0.0 },
             0.0,
-            if settings.fullscreen_autohide { 1.0 } else { 0.0 },
+            if settings.show_in_fullscreen() { 1.0 } else { 0.0 },
             if settings.show_media_controls { 1.0 } else { 0.0 },
             if settings.atmosphere_fx { 1.0 } else { 0.0 },
             if settings.adaptive_mood { 1.0 } else { 0.0 },
@@ -3724,7 +3716,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             0.0,
             if settings.dock_to_player { 1.0 } else { 0.0 },
             if settings.hotkeys.global_enabled { 1.0 } else { 0.0 },
-            if settings.hotkeys.pause_in_fullscreen { 1.0 } else { 0.0 },
+            if settings.show_in_fullscreen() { 0.0 } else { 1.0 },
             if settings.hotkeys.require_safe_mods { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
