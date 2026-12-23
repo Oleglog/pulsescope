@@ -179,16 +179,6 @@ pub enum DancerKind {
     Breakdance,
 }
 
-impl DancerKind {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Combo => Self::Toothless,
-            Self::Toothless => Self::Breakdance,
-            Self::Breakdance => Self::Combo,
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DancerSide {
@@ -202,6 +192,40 @@ impl DancerSide {
         match self {
             Self::Right => Self::Left,
             Self::Left => Self::Right,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomHeroMode {
+    /// Single GIF looping continuously and patrolling regardless of track/pause.
+    #[default]
+    AlwaysLoop,
+    /// Single GIF looping synced to track BPM (settles on pause/silence).
+    BpmSync,
+    /// 3/4/5 state slot pack (auto-split by motion analysis or manual per-slot GIFs).
+    SlottedPack,
+}
+
+impl CustomHeroMode {
+    pub fn short_badge(self, scheme: DancerSlotScheme) -> &'static str {
+        match self {
+            Self::AlwaysLoop => "ОБЫЧН.",
+            Self::BpmSync => "BPM",
+            Self::SlottedPack => match scheme {
+                DancerSlotScheme::Slots3 => "3 СЛ.",
+                DancerSlotScheme::Slots4 => "4 СЛ.",
+                DancerSlotScheme::Slots5 => "5 СЛ.",
+            },
+        }
+    }
+
+    pub fn toggle_single(self) -> Self {
+        match self {
+            Self::AlwaysLoop => Self::BpmSync,
+            Self::BpmSync => Self::AlwaysLoop,
+            Self::SlottedPack => Self::SlottedPack,
         }
     }
 }
@@ -458,6 +482,8 @@ pub struct AppSettings {
     pub dancer_side: DancerSide,
     #[serde(default)]
     pub dancer_slot_scheme: DancerSlotScheme,
+    #[serde(default)]
+    pub active_custom_hero_id: Option<String>,
     #[serde(default = "default_one")]
     pub dancer_pos_x: f32,
     #[serde(default)]
@@ -532,6 +558,7 @@ impl Default for AppSettings {
             dancer_kind: DancerKind::Combo,
             dancer_side: DancerSide::Right,
             dancer_slot_scheme: DancerSlotScheme::Slots4,
+            active_custom_hero_id: None,
             dancer_pos_x: 1.0,
             lyrics_offset_ms: 0,
             music_ai: MusicAiConfig::default(),
@@ -800,9 +827,6 @@ mod tests {
             assert_eq!(pal, PaletteKind::Mono);
         }
 
-        assert_eq!(DancerKind::Combo.next(), DancerKind::Toothless);
-        assert_eq!(DancerKind::Toothless.next(), DancerKind::Breakdance);
-        assert_eq!(DancerKind::Breakdance.next(), DancerKind::Combo);
         assert_eq!(DancerSide::Right.toggle(), DancerSide::Left);
         assert_eq!(DancerSide::Left.toggle(), DancerSide::Right);
     }
@@ -844,6 +868,7 @@ mod tests {
             dancer_kind: DancerKind::Breakdance,
             dancer_side: DancerSide::Left,
             dancer_slot_scheme: DancerSlotScheme::Slots5,
+            active_custom_hero_id: Some("hero_1_cat".to_string()),
             dancer_pos_x: 0.25,
             lyrics_offset_ms: -200,
             music_ai: MusicAiConfig::default(),
@@ -859,6 +884,7 @@ mod tests {
         assert_eq!(legacy.mode, VizMode::Bars);
         assert_eq!(legacy.palette, PaletteKind::Mono);
         assert_eq!(legacy.window_form, WindowForm::Card);
+        assert_eq!(legacy.active_custom_hero_id, None);
     }
 
     #[test]
