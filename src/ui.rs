@@ -1073,6 +1073,43 @@ pub fn current_cover_colors() -> CustomColors {
     with_state(|s| s.cover_colors_smooth()).unwrap_or_default()
 }
 
+pub fn current_media_summary() -> (String, String, bool) {
+    with_state(|s| {
+        let m = &s.media_info;
+        let title = if !m.artist.is_empty() && !m.title.is_empty() {
+            format!("{} — {}", m.artist, m.title)
+        } else if !m.title.is_empty() {
+            m.title.clone()
+        } else {
+            "Ожидание трека".to_string()
+        };
+        let app = if !m.app_name.is_empty() {
+            m.app_name.clone()
+        } else {
+            "Нет активного источника".to_string()
+        };
+        (title, app, m.is_playing)
+    })
+    .unwrap_or_else(|| ("Ожидание трека".to_string(), "Нет активного источника".to_string(), false))
+}
+
+pub fn main_widget_rect() -> Option<(i32, i32, i32, i32, WindowForm)> {
+    with_state(|s| {
+        if !s.visible || s.fs_hidden {
+            None
+        } else {
+            Some((
+                s.win_x,
+                s.win_y,
+                s.win_x + s.win_w,
+                s.win_y + s.win_h,
+                s.settings.window_form,
+            ))
+        }
+    })
+    .flatten()
+}
+
 pub fn open_joker_pack_folder() {
     if let Ok(dir) = crate::joker::ensure_pack_dir_with_readme() {
         let _ = std::process::Command::new("explorer").arg(&dir).spawn();
@@ -4451,8 +4488,26 @@ unsafe extern "system" fn wnd_proc(
                 DragAction::VolumePopup => {}
                 DragAction::Move { grab_x, grab_y, start_x, start_y } => {
                     with_state(|s| {
-                        s.win_x = start_x + (pt.x - grab_x);
-                        s.win_y = start_y + (pt.y - grab_y);
+                        let mut nx = start_x + (pt.x - grab_x);
+                        let mut ny = start_y + (pt.y - grab_y);
+                        if s.settings.window_form == WindowForm::DynamicIsland {
+                            if let Some((work, _)) = s.cached_monitor {
+                                let snap = scale(18, dpi);
+                                let mid_x = work.left + (work.right - work.left) / 2;
+                                if ((nx + s.win_w / 2) - mid_x).abs() <= snap {
+                                    nx = mid_x - s.win_w / 2;
+                                }
+                                let top_y = work.top + scale(10, dpi);
+                                let bot_y = work.bottom - scale(10, dpi) - s.win_h;
+                                if (ny - top_y).abs() <= snap {
+                                    ny = top_y;
+                                } else if (ny - bot_y).abs() <= snap {
+                                    ny = bot_y;
+                                }
+                            }
+                        }
+                        s.win_x = nx;
+                        s.win_y = ny;
                     });
                 }
                 DragAction::Resize { edge, grab_x, grab_y, start_x, start_y, start_w, start_h } => {
