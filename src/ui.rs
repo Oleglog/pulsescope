@@ -389,7 +389,6 @@ impl AppState {
         let joker_pack_count = joker.reload_custom_pack();
         let mut dancer = DancerState::new();
         dancer.set_kind(settings.dancer_kind);
-        dancer.set_scheme(settings.dancer_slot_scheme);
         dancer.set_anchor_t(settings.dancer_pos_x);
         let dancer_library = dancer::load_library();
         let lib_dir = dancer::dancer_library_dir();
@@ -1016,7 +1015,6 @@ pub fn select_custom_hero(id: &str) {
         let lib_dir = dancer::dancer_library_dir();
         if let Some(entry) = s.dancer_library.find(id).cloned() {
             s.settings.active_custom_hero_id = Some(entry.id.clone());
-            s.settings.dancer_slot_scheme = entry.scheme;
             let _ = s.dancer.load_active_hero(Some(&entry), &lib_dir);
             s.save();
         }
@@ -1027,99 +1025,14 @@ pub fn dancer_library_entries() -> Vec<CustomHeroEntry> {
     with_state(|s| s.dancer_library.entries.clone()).unwrap_or_default()
 }
 
-pub fn reload_dancer_library(activate_id: Option<&str>) -> usize {
-    with_state(|s| {
-        s.dancer_library = dancer::load_library();
-        if let Some(id) = activate_id {
-            if s.dancer_library.find(id).is_some() {
-                s.settings.active_custom_hero_id = Some(id.to_string());
-                s.save();
-            }
-        }
-        let lib_dir = dancer::dancer_library_dir();
-        let loaded = if let Some(aid) = s.settings.active_custom_hero_id.as_deref() {
-            if let Some(entry) = s.dancer_library.find(aid).cloned() {
-                s.settings.dancer_slot_scheme = entry.scheme;
-                s.dancer.load_active_hero(Some(&entry), &lib_dir)
-            } else {
-                s.settings.active_custom_hero_id = None;
-                s.save();
-                s.dancer.load_active_hero(None, &lib_dir)
-            }
-        } else {
-            s.dancer.load_active_hero(None, &lib_dir)
-        };
-        loaded
-    })
-    .unwrap_or(0)
-}
-
-pub fn add_single_custom_hero(
-    path: &std::path::Path,
-    mode: crate::theme::CustomHeroMode,
-) -> Result<String, String> {
+pub fn add_custom_gif(path: &std::path::Path) -> Result<String, String> {
     with_state(|s| {
         let lib_dir = dancer::dancer_library_dir();
-        let entry = dancer::add_single_gif_hero_to(&lib_dir, &mut s.dancer_library, path, mode)?;
+        let entry = dancer::add_gif_hero_to(&lib_dir, &mut s.dancer_library, path)?;
         s.settings.active_custom_hero_id = Some(entry.id.clone());
         let _ = s.dancer.load_active_hero(Some(&entry), &lib_dir);
         s.save();
-        Ok(format!(
-            "Добавлен: {} ({})",
-            entry.name,
-            entry.mode.short_badge(entry.scheme)
-        ))
-    })
-    .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
-}
-
-pub fn replace_active_single_gif(path: &std::path::Path) -> Result<String, String> {
-    with_state(|s| {
-        let Some(aid) = s.settings.active_custom_hero_id.clone() else {
-            return Err("Сначала выберите свой GIF".to_string());
-        };
-        let lib_dir = dancer::dancer_library_dir();
-        let msg = dancer::replace_single_gif_in(&lib_dir, &aid, path)?;
-        if let Some(entry) = s.dancer_library.find(&aid).cloned() {
-            let _ = s.dancer.load_active_hero(Some(&entry), &lib_dir);
-        }
-        Ok(msg)
-    })
-    .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
-}
-
-pub fn create_custom_slotted_hero(scheme: crate::theme::DancerSlotScheme) -> Result<String, String> {
-    with_state(|s| {
-        let lib_dir = dancer::dancer_library_dir();
-        let next_n = s.dancer_library.next_seq.saturating_add(1);
-        let name = format!("Пак {next_n}");
-        let entry = dancer::create_slotted_hero_in(&lib_dir, &mut s.dancer_library, &name, scheme)?;
-        s.settings.active_custom_hero_id = Some(entry.id.clone());
-        s.settings.dancer_slot_scheme = scheme;
-        let _ = s.dancer.load_active_hero(Some(&entry), &lib_dir);
-        s.save();
-        Ok(format!("Создан «{}» — заполните слоты или запустите Авто", entry.name))
-    })
-    .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
-}
-
-pub fn set_custom_hero_mode(id: &str, mode: crate::theme::CustomHeroMode) -> Result<String, String> {
-    with_state(|s| {
-        let lib_dir = dancer::dancer_library_dir();
-        let Some(entry) = s.dancer_library.find_mut(id) else {
-            return Err("Герой не найден".to_string());
-        };
-        if entry.mode == crate::theme::CustomHeroMode::SlottedPack {
-            return Err("Режим меняется только у обычных GIF".to_string());
-        }
-        entry.mode = mode;
-        let name = entry.name.clone();
-        let badge = entry.mode.short_badge(entry.scheme);
-        dancer::save_library_to(&lib_dir, &s.dancer_library)?;
-        if s.settings.active_custom_hero_id.as_deref() == Some(id) {
-            s.dancer.set_custom_mode_live(mode);
-        }
-        Ok(format!("{name}: {badge}"))
+        Ok(format!("Добавлено: {}", entry.name))
     })
     .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
 }
@@ -1138,77 +1051,8 @@ pub fn delete_custom_hero(id: &str) -> Result<String, String> {
     .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
 }
 
-pub fn assign_active_hero_slot(slot_idx: usize, path: &std::path::Path) -> Result<String, String> {
-    with_state(|s| {
-        let Some(aid) = s.settings.active_custom_hero_id.clone() else {
-            return Err("Выберите пак слотов".to_string());
-        };
-        let lib_dir = dancer::dancer_library_dir();
-        let Some(entry) = s.dancer_library.find(&aid).cloned() else {
-            return Err("Герой не найден".to_string());
-        };
-        let hero_dir = dancer::hero_dir_in(&lib_dir, &aid);
-        let msg = dancer::assign_slot_file_to(&hero_dir, slot_idx, path)?;
-        let _ = s.dancer.load_active_hero(Some(&entry), &lib_dir);
-        Ok(msg)
-    })
-    .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
-}
-
-pub fn clear_active_hero_slot(slot_idx: usize) -> Result<String, String> {
-    with_state(|s| {
-        let Some(aid) = s.settings.active_custom_hero_id.clone() else {
-            return Err("Выберите пак слотов".to_string());
-        };
-        let lib_dir = dancer::dancer_library_dir();
-        let Some(entry) = s.dancer_library.find(&aid).cloned() else {
-            return Err("Герой не найден".to_string());
-        };
-        let hero_dir = dancer::hero_dir_in(&lib_dir, &aid);
-        let msg = dancer::clear_slot_file_from(&hero_dir, slot_idx)?;
-        let _ = s.dancer.load_active_hero(Some(&entry), &lib_dir);
-        Ok(msg)
-    })
-    .unwrap_or_else(|| Err("Нет состояния приложения".to_string()))
-}
-
-pub fn set_dancer_slot_scheme(scheme: crate::theme::DancerSlotScheme) {
-    with_state(|s| {
-        s.settings.dancer_slot_scheme = scheme;
-        if let Some(aid) = s.settings.active_custom_hero_id.clone() {
-            let lib_dir = dancer::dancer_library_dir();
-            if let Some(entry) = s.dancer_library.find_mut(&aid) {
-                if entry.mode == crate::theme::CustomHeroMode::SlottedPack {
-                    entry.scheme = scheme;
-                    let _ = dancer::save_library_to(&lib_dir, &s.dancer_library);
-                }
-            }
-        }
-        s.dancer.set_scheme(scheme);
-        s.save();
-    });
-}
-
-pub fn dancer_slot_frame_counts() -> [usize; 5] {
-    with_state(|s| s.dancer.slot_frame_counts()).unwrap_or([0; 5])
-}
-
-pub fn dancer_main_frame_count() -> usize {
-    with_state(|s| s.dancer.main_frame_count()).unwrap_or(0)
-}
-
-pub fn open_active_dancer_folder() {
-    let dir = with_state(|s| {
-        let lib_dir = dancer::dancer_library_dir();
-        if let Some(aid) = s.settings.active_custom_hero_id.as_deref() {
-            let hd = dancer::hero_dir_in(&lib_dir, aid);
-            if hd.exists() {
-                return hd;
-            }
-        }
-        lib_dir
-    })
-    .unwrap_or_else(dancer::dancer_library_dir);
+pub fn open_dancer_library_folder() {
+    let dir = dancer::dancer_library_dir();
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::process::Command::new("explorer").arg(&dir).spawn();
 }

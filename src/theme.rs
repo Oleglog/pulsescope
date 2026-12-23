@@ -196,74 +196,6 @@ impl DancerSide {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CustomHeroMode {
-    /// Single GIF looping continuously and patrolling regardless of track/pause.
-    #[default]
-    AlwaysLoop,
-    /// Single GIF looping synced to track BPM (settles on pause/silence).
-    BpmSync,
-    /// 3/4/5 state slot pack (auto-split by motion analysis or manual per-slot GIFs).
-    SlottedPack,
-}
-
-impl CustomHeroMode {
-    pub fn short_badge(self, scheme: DancerSlotScheme) -> &'static str {
-        match self {
-            Self::AlwaysLoop => "ОБЫЧН.",
-            Self::BpmSync => "BPM",
-            Self::SlottedPack => match scheme {
-                DancerSlotScheme::Slots3 => "3 СЛ.",
-                DancerSlotScheme::Slots4 => "4 СЛ.",
-                DancerSlotScheme::Slots5 => "5 СЛ.",
-            },
-        }
-    }
-
-    pub fn toggle_single(self) -> Self {
-        match self {
-            Self::AlwaysLoop => Self::BpmSync,
-            Self::BpmSync => Self::AlwaysLoop,
-            Self::SlottedPack => Self::SlottedPack,
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DancerSlotScheme {
-    Slots3,
-    #[default]
-    Slots4,
-    Slots5,
-}
-
-impl DancerSlotScheme {
-    pub const ALL: [DancerSlotScheme; 3] = [Self::Slots3, Self::Slots4, Self::Slots5];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Slots3 => "3 · I/G/D",
-            Self::Slots4 => "4 · I/G/P/D",
-            Self::Slots5 => "5 · Все",
-        }
-    }
-
-    pub fn slot_count(self) -> usize {
-        self.slot_indices().len()
-    }
-
-    /// Canonical indices into `PACK_SLOT_NAMES = ["idle", "groove", "buildup", "predrop", "drop"]`.
-    pub fn slot_indices(self) -> &'static [usize] {
-        match self {
-            Self::Slots3 => &[0, 1, 4],
-            Self::Slots4 => &[0, 1, 3, 4],
-            Self::Slots5 => &[0, 1, 2, 3, 4],
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MusicAiConfig {
@@ -481,8 +413,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub dancer_side: DancerSide,
     #[serde(default)]
-    pub dancer_slot_scheme: DancerSlotScheme,
-    #[serde(default)]
     pub active_custom_hero_id: Option<String>,
     #[serde(default = "default_one")]
     pub dancer_pos_x: f32,
@@ -557,7 +487,6 @@ impl Default for AppSettings {
             dancer_mode: false,
             dancer_kind: DancerKind::Combo,
             dancer_side: DancerSide::Right,
-            dancer_slot_scheme: DancerSlotScheme::Slots4,
             active_custom_hero_id: None,
             dancer_pos_x: 1.0,
             lyrics_offset_ms: 0,
@@ -867,7 +796,6 @@ mod tests {
             dancer_mode: true,
             dancer_kind: DancerKind::Breakdance,
             dancer_side: DancerSide::Left,
-            dancer_slot_scheme: DancerSlotScheme::Slots5,
             active_custom_hero_id: Some("hero_1_cat".to_string()),
             dancer_pos_x: 0.25,
             lyrics_offset_ms: -200,
