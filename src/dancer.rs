@@ -670,6 +670,7 @@ impl DancerState {
         }
     }
 
+    #[cfg(test)]
     pub fn set_side(&mut self, side: DancerSide) {
         self.side = side;
         self.anchor_t = match side {

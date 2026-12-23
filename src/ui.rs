@@ -1012,7 +1012,7 @@ fn default_edge_spawn(idx: usize) -> (f32, f32) {
         5 => 0.92,
         _ => 0.10 + (((idx * 29) % 80) as f32) / 100.0,
     };
-    let dir = if idx % 2 == 0 { 1.0 } else { -1.0 };
+    let dir = if idx.is_multiple_of(2) { 1.0 } else { -1.0 };
     (x, dir)
 }
 
