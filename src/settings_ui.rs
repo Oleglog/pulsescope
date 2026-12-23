@@ -1202,7 +1202,7 @@ fn keycap_width(token: &str, dpi: i32) -> i32 {
     scale(raw.max(24), dpi)
 }
 
-fn layout_keycaps<'a>(label: &'a str, right: i32, dpi: i32) -> Vec<(&'a str, BoxRc)> {
+fn layout_keycaps(label: &str, right: i32, dpi: i32) -> Vec<(&str, BoxRc)> {
     let gap = scale(3, dpi);
     let tokens: Vec<&str> = label.split(" + ").collect();
     let mut out = Vec::with_capacity(tokens.len());
