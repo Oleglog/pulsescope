@@ -1108,8 +1108,14 @@ pub fn apply_rounded_alpha_premul(buf: &mut [u32], w: usize, h: usize, radius: f
     apply_rounded_alpha_premul_with_text_rows(buf, w, h, radius, h);
 }
 
+thread_local! {
+    static CORNER_MASK_CACHE: std::cell::RefCell<(u32, usize, Vec<u8>)> =
+        const { std::cell::RefCell::new((u32::MAX, 0, Vec::new())) };
+}
+
 /// Restores opaque alpha only for the top `text_bottom_y` rows touched by GDI `DrawTextW`,
-/// then applies sub-pixel premultiplied rounded-corner alpha only on the 4 corner squares.
+/// then applies sub-pixel premultiplied rounded-corner alpha using a cached 1-corner LUT
+/// mirrored onto all 4 corners (zero per-frame `sd_round_rect` calls).
 pub fn apply_rounded_alpha_premul_with_text_rows(
     buf: &mut [u32],
     w: usize,
@@ -1129,11 +1135,80 @@ pub fn apply_rounded_alpha_premul_with_text_rows(
     }
 
     let r = radius.min((w.min(h) as f32) * 0.48);
+    let corner_band = (r + 2.0).ceil() as usize;
+    if w >= corner_band * 2 && h >= corner_band * 2 && corner_band > 0 {
+        let r_q4 = (r * 16.0).round() as u32;
+        CORNER_MASK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.0 != r_q4 || cache.1 != corner_band {
+                let mut lut = vec![0u8; corner_band * corner_band];
+                let r_eff = r_q4 as f32 / 16.0;
+                for y in 0..corner_band {
+                    let py = y as f32 + 0.5;
+                    for x in 0..corner_band {
+                        let px = x as f32 + 0.5;
+                        // Exact corner SDF identical to sd_round_rect on all 4 symmetric quadrants
+                        let dx = (r_eff - px).max(0.0);
+                        let dy = (r_eff - py).max(0.0);
+                        let d = if px < r_eff && py < r_eff {
+                            (dx * dx + dy * dy).sqrt() - r_eff
+                        } else {
+                            -(px.min(py))
+                        };
+                        let cov = (0.5 - d).clamp(0.0, 1.0);
+                        lut[y * corner_band + x] = if cov >= 0.996 {
+                            255
+                        } else if cov <= 0.004 {
+                            0
+                        } else {
+                            (cov * 255.0).round() as u8
+                        };
+                    }
+                }
+                *cache = (r_q4, corner_band, lut);
+            }
+            let lut = &cache.2;
+            let apply_cov = |buf: &mut [u32], idx: usize, cov: u8| {
+                if cov == 255 {
+                    buf[idx] |= 0xFF00_0000;
+                } else if cov == 0 {
+                    buf[idx] = 0;
+                } else {
+                    let c = cov as u32;
+                    let px = buf[idx];
+                    let pr = (((px >> 16) & 0xFF) * c + 128) >> 8;
+                    let pg = (((px >> 8) & 0xFF) * c + 128) >> 8;
+                    let pb = ((px & 0xFF) * c + 128) >> 8;
+                    buf[idx] = (c << 24) | (pr << 16) | (pg << 8) | pb;
+                }
+            };
+            for y in 0..corner_band {
+                let row_top = y * w;
+                let row_bot = (h - 1 - y) * w;
+                let lrow = y * corner_band;
+                for x in 0..corner_band {
+                    let cov = lut[lrow + x];
+                    if cov == 255 {
+                        buf[row_top + x] |= 0xFF00_0000;
+                        buf[row_top + (w - 1 - x)] |= 0xFF00_0000;
+                        buf[row_bot + x] |= 0xFF00_0000;
+                        buf[row_bot + (w - 1 - x)] |= 0xFF00_0000;
+                    } else {
+                        apply_cov(buf, row_top + x, cov);
+                        apply_cov(buf, row_top + (w - 1 - x), cov);
+                        apply_cov(buf, row_bot + x, cov);
+                        apply_cov(buf, row_bot + (w - 1 - x), cov);
+                    }
+                }
+            }
+        });
+        return;
+    }
+
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     let hw = w as f32 * 0.5;
     let hh = h as f32 * 0.5;
-    let corner_band = (r + 2.0).ceil() as usize;
     let band_y = corner_band.min(h);
     let band_x = corner_band.min(w);
 
@@ -1638,62 +1713,109 @@ fn draw_radial(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_
     }
 }
 
+fn particle_radial_lut() -> &'static [(u16, u16); 64] {
+    static LUT: std::sync::OnceLock<[(u16, u16); 64]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut arr = [(0u16, 0u16); 64];
+        let core_t = 1.0f32 / 2.4;
+        for (i, slot) in arr.iter_mut().enumerate() {
+            let t = (i as f32 / 63.0).sqrt();
+            if t < core_t {
+                let wf = ((1.0 - t * 2.4) * 0.5 * 256.0).clamp(0.0, 256.0) as u16;
+                let cf = (0.72 * 256.0) as u16;
+                *slot = (wf, cf);
+            } else {
+                let f = (1.0 - (t - core_t) / (1.0 - core_t)).clamp(0.0, 1.0);
+                let hf = (f * f * 0.34 * 256.0).clamp(0.0, 256.0) as u16;
+                *slot = (0, hf);
+            }
+        }
+        arr
+    })
+}
+
 fn draw_particles(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, scale_f: f32, timeline_reserve: f32) {
     let wf = w as f32;
     let hf = h as f32;
     let avail_h = (hf - timeline_reserve).max(40.0);
 
+    // Precomputed integer wave vertical falloff (dy = -2..=24)
+    let wave_q8: [u32; 27] = std::array::from_fn(|k| {
+        let dy = k as i32 - 2;
+        let a = if dy < 0 {
+            ((1.0 + dy as f32 * 0.4) * 0.55).max(0.0)
+        } else {
+            let u = 1.0 - dy as f32 * (1.0 / 24.0);
+            u * u * 0.28
+        };
+        (a * 256.0) as u32
+    });
+
     // Subtle glowing horizon wave along the bottom (above timeline when enabled)
     let base_y = avail_h * 0.88;
     let amp_h = avail_h * 0.28;
+    let inv_wf = 1.0 / wf.max(1.0);
     for x in 0..w {
-        let t = x as f32 / wf;
+        let t = x as f32 * inv_wf;
         let fidx = t * (NUM_BANDS - 1) as f32;
         let i0 = fidx.floor() as usize;
         let i1 = (i0 + 1).min(NUM_BANDS - 1);
         let frac = fidx - i0 as f32;
         let a = view.bands[i0] * (1.0 - frac) + view.bands[i1] * frac;
-        let wy = base_y - a * amp_h;
+        let wy_i = (base_y - a * amp_h) as i32;
         let col = view
             .palette
             .sample_color_with_custom(view.custom_colors, t, 0.85, view.phase);
-        for dy in -2i32..=24 {
-            let py = wy as i32 + dy;
-            if dy < 0 {
-                add_px(buf, w, h, x as i32, py, col, (1.0 + dy as f32 * 0.4) * 0.55);
-            } else {
-                let u = 1.0 - dy as f32 * (1.0 / 24.0);
-                add_px(buf, w, h, x as i32, py, col, u * u * 0.28);
+        let xi = x as i32;
+        for (k, &aq8) in wave_q8.iter().enumerate() {
+            if aq8 > 0 {
+                add_px_q8(buf, w, h, xi, wy_i + k as i32 - 2, col, aq8);
             }
         }
     }
 
-    // Neon bokeh particles pulsing with bass
+    // Neon bokeh particles pulsing with bass (LUT-accelerated: zero per-pixel sqrt or float add)
+    let lut = particle_radial_lut();
+    let wi = w as i32;
+    let hi = h as i32;
     for p in &view.fx.particles {
         let px = p.x * wf;
         let py = p.y * hf;
         let r = (p.size * (0.9 + view.bass * 1.15)) * scale_f;
         let halo_r = r * 2.4;
+        if halo_r <= 0.5 {
+            continue;
+        }
+        let halo_r2 = halo_r * halo_r;
+        let inv_halo_r2 = 63.0 / halo_r2;
         let col = view
             .palette
             .sample_color_with_custom(view.custom_colors, p.hue_t, 0.9, view.phase);
-        let brightness = (p.alpha * (0.65 + view.bass * 0.85)).clamp(0.15, 1.0);
+        let brightness_q8 = ((p.alpha * (0.65 + view.bass * 0.85)).clamp(0.15, 1.0) * 256.0) as u32;
 
-        let x0 = (px - halo_r).floor() as i32;
-        let x1 = (px + halo_r).ceil() as i32;
-        let y0 = (py - halo_r).floor() as i32;
-        let y1 = (py + halo_r).ceil() as i32;
+        let x0 = ((px - halo_r).floor() as i32).max(0);
+        let x1 = ((px + halo_r).ceil() as i32).min(wi - 1);
+        let y0 = ((py - halo_r).floor() as i32).max(0);
+        let y1 = ((py + halo_r).ceil() as i32).min(hi - 1);
         for y in y0..=y1 {
             let dy = y as f32 + 0.5 - py;
+            let dy2 = dy * dy;
+            if dy2 >= halo_r2 {
+                continue;
+            }
             for x in x0..=x1 {
                 let dx = x as f32 + 0.5 - px;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < r {
-                    add_px(buf, w, h, x, y, (255, 255, 255), (1.0 - dist / r) * brightness * 0.5);
-                    add_px(buf, w, h, x, y, col, brightness * 0.72);
-                } else if dist < halo_r {
-                    let f = 1.0 - (dist - r) / (halo_r - r);
-                    add_px(buf, w, h, x, y, col, f * f * brightness * 0.34);
+                let d2 = dx * dx + dy2;
+                if d2 >= halo_r2 {
+                    continue;
+                }
+                let idx = (d2 * inv_halo_r2).min(63.0) as usize;
+                let (w_q8, c_q8) = lut[idx];
+                if w_q8 > 0 {
+                    add_px_q8(buf, w, h, x, y, (255, 255, 255), (w_q8 as u32 * brightness_q8) >> 8);
+                }
+                if c_q8 > 0 {
+                    add_px_q8(buf, w, h, x, y, col, (c_q8 as u32 * brightness_q8) >> 8);
                 }
             }
         }
@@ -2009,6 +2131,9 @@ pub fn draw_bottom_scrim(buf: &mut [u32], w: usize, h: usize, pal: Palette, scal
     let band_h = (36.0 * scale_f).round().max(1.0) as usize;
     let y0 = h.saturating_sub(band_h);
     let span = (h - y0).max(1) as f32;
+    let sr = pal.bg.0 as u32;
+    let sg = pal.bg.1 as u32;
+    let sb = pal.bg.2 as u32;
     for y in y0..h {
         let t = (y - y0) as f32 / span;
         let alpha = if t < 0.45 {
@@ -2016,8 +2141,21 @@ pub fn draw_bottom_scrim(buf: &mut [u32], w: usize, h: usize, pal: Palette, scal
         } else {
             0.72 + ((t - 0.45) / 0.55) * 0.18
         };
-        for x in 0..w {
-            blend_px(buf, w, h, x as i32, y as i32, pal.bg, alpha);
+        let a_q8 = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+        let inv_q8 = 256 - a_q8;
+        let pre_r = sr * a_q8;
+        let pre_g = sg * a_q8;
+        let pre_b = sb * a_q8;
+        let row = y * w;
+        for px in &mut buf[row..row + w] {
+            let dst = *px;
+            let dr = (dst >> 16) & 0xFF;
+            let dg = (dst >> 8) & 0xFF;
+            let db = dst & 0xFF;
+            let r = (dr * inv_q8 + pre_r + 128) >> 8;
+            let g = (dg * inv_q8 + pre_g + 128) >> 8;
+            let b = (db * inv_q8 + pre_b + 128) >> 8;
+            *px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
         }
     }
 }
@@ -2716,5 +2854,32 @@ mod tests {
             assert_eq!((pbuf[0] >> 24) & 0xFF, 0);
             assert!((pbuf[(ph as usize / 2) * pw as usize + pw as usize / 2] >> 24) & 0xFF > 200);
         }
+    }
+
+    #[test]
+    fn corner_alpha_cache_matches_symmetric_rounded_rect() {
+        let w = 120usize;
+        let h = 64usize;
+        let mut buf = vec![0xFF33_6699u32; w * h];
+        apply_rounded_alpha_premul_with_text_rows(&mut buf, w, h, 14.0, 0);
+        // All 4 extreme outer corners must be fully transparent
+        assert_eq!(buf[0], 0);
+        assert_eq!(buf[w - 1], 0);
+        assert_eq!(buf[(h - 1) * w], 0);
+        assert_eq!(buf[(h - 1) * w + (w - 1)], 0);
+        // Center pixel must remain fully opaque
+        assert_eq!((buf[(h / 2) * w + w / 2] >> 24) & 0xFF, 255);
+        // Check exact 4-way corner symmetry across the quadrant
+        for y in 0..16 {
+            for x in 0..16 {
+                let a = (buf[y * w + x] >> 24) & 0xFF;
+                assert_eq!(a, (buf[y * w + (w - 1 - x)] >> 24) & 0xFF);
+                assert_eq!(a, (buf[(h - 1 - y) * w + x] >> 24) & 0xFF);
+                assert_eq!(a, (buf[(h - 1 - y) * w + (w - 1 - x)] >> 24) & 0xFF);
+            }
+        }
+        // Particle LUT sanity: brightest white core at index 0, fades to 0 at index 63
+        let plut = particle_radial_lut();
+        assert!(plut[0].0 > plut[10].0 && plut[63].0 == 0 && plut[63].1 == 0);
     }
 }

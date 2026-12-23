@@ -1,5 +1,5 @@
 use crate::dsp::NUM_BANDS;
-use crate::render::{add_px, blend_px, sd_round_rect, FxState, VizAiFx};
+use crate::render::{add_px, add_px_q8, blend_px_q8, pack_px, sd_round_rect, FxState, VizAiFx};
 use crate::scene_pack::SceneReactivity;
 use crate::theme::{lerp_rgb, shade_color, CustomColors, Palette, PaletteKind};
 use std::f32::consts::{PI, TAU};
@@ -321,10 +321,12 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
         let span = (max_r2 - dy2).sqrt();
         let x0 = ((cx - span).floor() as i32).max(0) as usize;
         let x1 = ((cx + span).ceil() as i32).min(w as i32 - 1).max(0) as usize;
-        for x in x0..=x1 {
+        let mut x = x0;
+        while x <= x1 {
             let dx = x as f32 + 0.5 - cx;
             let dist2 = dx * dx + dy2;
             if dist2 >= max_r2 {
+                x += 1;
                 continue;
             }
             let dist = dist2.sqrt();
@@ -401,18 +403,29 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
                     g.clamp(0.0, 255.0) as u8,
                     b.clamp(0.0, 255.0) as u8,
                 );
-                let cov = (0.9 - sd).clamp(0.0, 1.0);
-                blend_px(buf, w, h, x as i32, y as i32, col, cov);
+                if sd < -3.0 && x + 1 <= x1 {
+                    let px = pack_px(col.0, col.1, col.2);
+                    let row = y * w;
+                    buf[row + x] = px;
+                    buf[row + x + 1] = px;
+                    x += 2;
+                    continue;
+                }
+                let cov_q8 = ((0.9 - sd).clamp(0.0, 1.0) * 256.0) as u32;
+                blend_px_q8(buf, w, h, x as i32, y as i32, col, cov_q8);
             } else if sd < halo_w {
                 let hu = 1.0 - sd * inv_halo;
-                let halo = hu * hu * hu * halo_strength;
-                let glow_col = (
-                    (ca_r + (cc_r - ca_r) * ang_u) as u8,
-                    (ca_g + (cc_g - ca_g) * ang_u) as u8,
-                    (ca_b + (cc_b - ca_b) * ang_u) as u8,
-                );
-                add_px(buf, w, h, x as i32, y as i32, glow_col, halo);
+                let halo_q8 = (hu * hu * hu * halo_strength * 256.0) as u32;
+                if halo_q8 > 0 {
+                    let glow_col = (
+                        (ca_r + (cc_r - ca_r) * ang_u) as u8,
+                        (ca_g + (cc_g - ca_g) * ang_u) as u8,
+                        (ca_b + (cc_b - ca_b) * ang_u) as u8,
+                    );
+                    add_px_q8(buf, w, h, x as i32, y as i32, glow_col, halo_q8);
+                }
             }
+            x += 1;
         }
     }
 
