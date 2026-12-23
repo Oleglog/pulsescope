@@ -1,17 +1,321 @@
 use serde::Deserialize;
 use std::cmp::Ordering;
+use std::ffi::{c_void, OsStr};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Security::{GetTokenInformation, TokenUIAccess, TOKEN_QUERY};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 const REPO_API_LATEST: &str = "https://api.github.com/repos/Oleglog/pulsescope/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Oleglog/pulsescope/releases";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const UIACCESS_INSTALL_SUBDIR: &str = "PulseScope";
+
+static UIA_INSTALLING: AtomicBool = AtomicBool::new(false);
+static UIA_STATUS: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn uia_status_lock() -> &'static Mutex<String> {
+    UIA_STATUS.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn set_uia_status(msg: impl Into<String>) {
+    if let Ok(mut g) = uia_status_lock().lock() {
+        *g = msg.into();
+    }
+    REV.fetch_add(1, AtomicOrdering::Release);
+}
+
+pub fn uiaccess_status_message() -> String {
+    uia_status_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn is_uiaccess_active() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| unsafe {
+        let mut tok: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 || tok.is_null() {
+            return false;
+        }
+        let mut val: u32 = 0;
+        let mut ret: u32 = 0;
+        let ok = GetTokenInformation(
+            tok,
+            TokenUIAccess,
+            (&mut val as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret,
+        ) != 0;
+        CloseHandle(tok);
+        ok && val != 0
+    })
+}
+
+pub fn is_in_program_files(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    if norm.starts_with("c:\\program files\\") || norm.starts_with("c:\\program files (x86)\\") {
+        return true;
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = std::env::var_os(var) {
+            let mut prefix = pf.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            if !prefix.ends_with('\\') {
+                prefix.push('\\');
+            }
+            if !prefix.is_empty() && norm.starts_with(&prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn uiaccess_install_path() -> PathBuf {
+    let base = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    base.join(UIACCESS_INSTALL_SUBDIR).join("pulsescope.exe")
+}
+
+pub fn manifest_four_part_version(v: &str) -> String {
+    let trimmed = v.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts: Vec<u32> = core
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().unwrap_or(0))
+        .take(4)
+        .collect();
+    while parts.len() < 4 {
+        parts.push(0);
+    }
+    format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+}
+
+fn to_wide_os(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+const UIACCESS_PS_TEMPLATE: &str = r#"$ErrorActionPreference = 'Stop'
+try { Wait-Process -Id __PID__ -ErrorAction SilentlyContinue } catch {}
+Start-Sleep -Milliseconds 350
+
+$src = __SRC__
+$dst = __DST__
+$bak = "$dst.bak"
+$deleteSrc = __DEL_SRC__
+$createShortcut = __SHORTCUT__
+
+$dstDir = Split-Path -Parent $dst
+New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class PulseScopePeManifest {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern IntPtr BeginUpdateResourceW(string file, bool deleteExisting);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool UpdateResourceW(IntPtr hUpdate, IntPtr type, IntPtr name, ushort lang, byte[] data, uint cb);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool EndUpdateResourceW(IntPtr hUpdate, bool discard);
+
+    public static void Embed(string exePath, byte[] xml) {
+        IntPtr h = BeginUpdateResourceW(exePath, false);
+        if (h == IntPtr.Zero) throw new Exception("BeginUpdateResourceW failed: " + Marshal.GetLastWin32Error());
+        bool ok = UpdateResourceW(h, (IntPtr)24, (IntPtr)1, 1033, xml, (uint)xml.Length);
+        if (!ok) {
+            int err = Marshal.GetLastWin32Error();
+            EndUpdateResourceW(h, true);
+            throw new Exception("UpdateResourceW failed: " + err);
+        }
+        if (!EndUpdateResourceW(h, false)) {
+            throw new Exception("EndUpdateResourceW failed: " + Marshal.GetLastWin32Error());
+        }
+    }
+}
+"@
+
+$manifestXml = @'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="__VER4__" processorArchitecture="amd64" name="PulseScope" type="win32" />
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="true" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+</assembly>
+'@
+
+try {
+    $samePath = [string]::Equals([System.IO.Path]::GetFullPath($src), [System.IO.Path]::GetFullPath($dst), [System.StringComparison]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $dst) {
+        Copy-Item -LiteralPath $dst -Destination $bak -Force
+    }
+    if (-not $samePath) {
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
+
+    $xmlBytes = [System.Text.Encoding]::UTF8.GetBytes($manifestXml)
+    [PulseScopePeManifest]::Embed($dst, $xmlBytes)
+
+    $certSubject = 'CN=PulseScope Local UIAccess'
+    $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq $certSubject -and $_.HasPrivateKey } | Sort-Object NotAfter -Descending | Select-Object -First 1
+    if (-not $cert) {
+        $cert = New-SelfSignedCertificate -Subject $certSubject -Type CodeSigningCert -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddYears(10)
+    }
+    $thumb = $cert.Thumbprint
+    $hasRoot = @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Thumbprint -eq $thumb }).Count -gt 0
+    $hasPub = @(Get-ChildItem Cert:\LocalMachine\TrustedPublisher | Where-Object { $_.Thumbprint -eq $thumb }).Count -gt 0
+    if (-not $hasRoot -or -not $hasPub) {
+        $cerPath = Join-Path $env:TEMP ("pulsescope_uia_" + $PID + ".cer")
+        try {
+            Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
+            if (-not $hasRoot) { Import-Certificate -FilePath $cerPath -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null }
+            if (-not $hasPub) { Import-Certificate -FilePath $cerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null }
+        } finally {
+            Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $sig = Set-AuthenticodeSignature -FilePath $dst -Certificate $cert
+    if ($sig.Status -ne 'Valid') {
+        throw "Authenticode signature invalid: $($sig.Status) $($sig.StatusMessage)"
+    }
+
+    if ($createShortcut) {
+        try {
+            $ws = New-Object -ComObject WScript.Shell
+            foreach ($dir in @([Environment]::GetFolderPath('Desktop'), (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'))) {
+                if ($dir -and (Test-Path -LiteralPath $dir)) {
+                    $lnk = $ws.CreateShortcut((Join-Path $dir 'PulseScope.lnk'))
+                    $lnk.TargetPath = $dst
+                    $lnk.WorkingDirectory = $dstDir
+                    $lnk.Description = 'PulseScope (UIAccess)'
+                    $lnk.Save()
+                }
+            }
+        } catch {}
+    }
+} catch {
+    if (Test-Path -LiteralPath $bak) {
+        Copy-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue
+    }
+} finally {
+    if ($deleteSrc) {
+        Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Start-Process -FilePath $dst
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+"#;
+
+fn build_uiaccess_ps_script(
+    pid: u32,
+    src_exe: &str,
+    dst_exe: &str,
+    version: &str,
+    delete_src: bool,
+    create_shortcut: bool,
+) -> String {
+    let body = UIACCESS_PS_TEMPLATE
+        .replace("__PID__", &pid.to_string())
+        .replace("__SRC__", &ps_quote(src_exe))
+        .replace("__DST__", &ps_quote(dst_exe))
+        .replace("__VER4__", &manifest_four_part_version(version))
+        .replace("__DEL_SRC__", if delete_src { "$true" } else { "$false" })
+        .replace("__SHORTCUT__", if create_shortcut { "$true" } else { "$false" });
+    format!("\u{FEFF}{body}")
+}
+
+fn spawn_elevated_ps1(script_path: &Path) -> bool {
+    let verb = to_wide_os("runas");
+    let file = to_wide_os("powershell.exe");
+    let params_s = format!(
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
+        script_path.to_string_lossy()
+    );
+    let params = to_wide_os(&params_s);
+    let res = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            ptr::null(),
+            SW_HIDE,
+        )
+    };
+    (res as usize) > 32
+}
+
+pub fn install_uiaccess_self() {
+    if is_uiaccess_active() {
+        return;
+    }
+    if UIA_INSTALLING
+        .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(current_exe) = std::env::current_exe() else {
+        UIA_INSTALLING.store(false, AtomicOrdering::Release);
+        set_uia_status("Не найден путь к текущему .exe");
+        return;
+    };
+    let dst_exe = uiaccess_install_path();
+    let pid = std::process::id();
+    let script_path = std::env::temp_dir().join(format!("pulsescope_uiaccess_install_{pid}.ps1"));
+    let script = build_uiaccess_ps_script(
+        pid,
+        &current_exe.to_string_lossy(),
+        &dst_exe.to_string_lossy(),
+        env!("CARGO_PKG_VERSION"),
+        false,
+        true,
+    );
+    if fs::write(&script_path, script).is_err() {
+        UIA_INSTALLING.store(false, AtomicOrdering::Release);
+        set_uia_status("Не удалось создать скрипт установки");
+        return;
+    }
+    if !spawn_elevated_ps1(&script_path) {
+        let _ = fs::remove_file(&script_path);
+        UIA_INSTALLING.store(false, AtomicOrdering::Release);
+        set_uia_status("Отменено (нужны права администратора)");
+        return;
+    }
+    set_uia_status("Установка в Program Files (UIAccess)...");
+    EXIT_REQUESTED.store(true, AtomicOrdering::Release);
+}
 
 #[derive(Debug, Clone, Default)]
 pub enum UpdateStatus {
@@ -455,32 +759,37 @@ pub fn download_and_install() {
             let script_path = std::env::temp_dir()
                 .join(format!("pulsescope_apply_{}.ps1", std::process::id()));
             let pid = std::process::id();
-            let ps_quote = |p: &str| format!("'{}'", p.replace('\'', "''"));
             let exe_s = current_exe.to_string_lossy();
             let staged_s = staged_path.to_string_lossy();
-            let bak_s = format!("{exe_s}.bak");
-            // Save UTF-8 BOM PowerShell script so Cyrillic/space paths work reliably on Russian Windows
-            let script = format!(
-                "\u{FEFF}$ErrorActionPreference = 'Stop'\r\n\
-                 try {{ Wait-Process -Id {pid} -ErrorAction SilentlyContinue }} catch {{}}\r\n\
-                 Start-Sleep -Milliseconds 300\r\n\
-                 $exe = {exe_q}\r\n\
-                 $staged = {staged_q}\r\n\
-                 $bak = {bak_q}\r\n\
-                 try {{\r\n\
-                   if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination $bak -Force }}\r\n\
-                   Copy-Item -LiteralPath $staged -Destination $exe -Force\r\n\
-                 }} catch {{\r\n\
-                   if (Test-Path -LiteralPath $bak) {{ Copy-Item -LiteralPath $bak -Destination $exe -Force }}\r\n\
-                 }} finally {{\r\n\
-                   Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue\r\n\
-                 }}\r\n\
-                 Start-Process -FilePath $exe\r\n\
-                 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n",
-                exe_q = ps_quote(&exe_s),
-                staged_q = ps_quote(&staged_s),
-                bak_q = ps_quote(&bak_s),
-            );
+            let preserve_uiaccess = is_uiaccess_active() || is_in_program_files(&current_exe);
+
+            let script = if preserve_uiaccess {
+                build_uiaccess_ps_script(pid, &staged_s, &exe_s, &latest, true, false)
+            } else {
+                let bak_s = format!("{exe_s}.bak");
+                // Save UTF-8 BOM PowerShell script so Cyrillic/space paths work reliably on Russian Windows
+                format!(
+                    "\u{FEFF}$ErrorActionPreference = 'Stop'\r\n\
+                     try {{ Wait-Process -Id {pid} -ErrorAction SilentlyContinue }} catch {{}}\r\n\
+                     Start-Sleep -Milliseconds 300\r\n\
+                     $exe = {exe_q}\r\n\
+                     $staged = {staged_q}\r\n\
+                     $bak = {bak_q}\r\n\
+                     try {{\r\n\
+                       if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination $bak -Force }}\r\n\
+                       Copy-Item -LiteralPath $staged -Destination $exe -Force\r\n\
+                     }} catch {{\r\n\
+                       if (Test-Path -LiteralPath $bak) {{ Copy-Item -LiteralPath $bak -Destination $exe -Force }}\r\n\
+                     }} finally {{\r\n\
+                       Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue\r\n\
+                     }}\r\n\
+                     Start-Process -FilePath $exe\r\n\
+                     Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n",
+                    exe_q = ps_quote(&exe_s),
+                    staged_q = ps_quote(&staged_s),
+                    bak_q = ps_quote(&bak_s),
+                )
+            };
 
             if fs::write(&script_path, script).is_err() {
                 let _ = fs::remove_file(&staged_path);
@@ -491,19 +800,24 @@ pub fn download_and_install() {
                 return;
             }
 
-            let spawned = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-File",
-                    &script_path.to_string_lossy(),
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-            if spawned.is_err() {
+            let launched = if preserve_uiaccess {
+                spawn_elevated_ps1(&script_path)
+            } else {
+                Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-File",
+                        &script_path.to_string_lossy(),
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .is_ok()
+            };
+            if !launched {
                 let _ = fs::remove_file(&staged_path);
                 let _ = fs::remove_file(&script_path);
                 set_status(
@@ -664,5 +978,39 @@ mod tests {
             h.finalize_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn is_in_program_files_matches_standard_paths() {
+        assert!(is_in_program_files(Path::new(r"C:\Program Files\PulseScope\pulsescope.exe")));
+        assert!(is_in_program_files(Path::new(r"c:\program files (x86)\PulseScope\pulsescope.exe")));
+        assert!(!is_in_program_files(Path::new(r"C:\Users\Admin\Downloads\pulsescope.exe")));
+    }
+
+    #[test]
+    fn manifest_four_part_version_formats_cleanly() {
+        assert_eq!(manifest_four_part_version("0.47.0"), "0.47.0.0");
+        assert_eq!(manifest_four_part_version("v1.2.3-beta"), "1.2.3.0");
+        assert_eq!(manifest_four_part_version("2.5"), "2.5.0.0");
+    }
+
+    #[test]
+    fn uiaccess_script_contains_manifest_and_signing() {
+        let s = build_uiaccess_ps_script(
+            1234,
+            r"C:\Temp\a'b.exe",
+            r"C:\Program Files\PulseScope\pulsescope.exe",
+            "0.47.0",
+            true,
+            true,
+        );
+        assert!(s.starts_with('\u{FEFF}'));
+        assert!(s.contains("Wait-Process -Id 1234"));
+        assert!(s.contains(r"'C:\Temp\a''b.exe'"));
+        assert!(s.contains(r#"uiAccess="true""#));
+        assert!(s.contains(r#"version="0.47.0.0""#));
+        assert!(s.contains("Set-AuthenticodeSignature"));
+        assert!(s.contains("$deleteSrc = $true"));
+        assert!(s.contains("$createShortcut = $true"));
     }
 }

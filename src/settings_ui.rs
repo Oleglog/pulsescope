@@ -50,7 +50,7 @@ fn base_h_for_tab(tab: usize) -> i32 {
         1 => 516,
         2 => 620,
         3 => 534,
-        4 => 804,
+        4 => 816,
         5 => 610,
         _ => 380,
     }
@@ -112,6 +112,7 @@ enum HoverTarget {
     EdgeHeightSlider,
     DeskFps(usize),
     FsFps(usize),
+    UiAccessBtn,
     SourcePreset(usize),
     SourceBox,
     HotkeyRow(usize),
@@ -133,6 +134,7 @@ struct VisibleFlags {
     stt_on: bool,
     form: WindowForm,
     update_ready: bool,
+    uiaccess_active: bool,
 }
 
 fn hit_hover(
@@ -268,6 +270,9 @@ fn hit_hover(
             }
             if lay.source_box.contains(x, y) {
                 return HoverTarget::SourceBox;
+            }
+            if !vis.uiaccess_active && lay.uiaccess_btn.contains(x, y) {
+                return HoverTarget::UiAccessBtn;
             }
             for (i, r) in lay.desk_fps_btns.iter().enumerate() {
                 if r.contains(x, y) {
@@ -437,7 +442,7 @@ struct TabLayout {
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
     tog_autohide: BoxRc,
-    fs_hint_rc: BoxRc,
+    uiaccess_btn: BoxRc,
     desk_fps_lbl: BoxRc,
     desk_fps_btns: [BoxRc; 4],
     fs_fps_lbl: BoxRc,
@@ -647,23 +652,23 @@ impl TabLayout {
         let edge_h_lbl_rc = BoxRc { l: mx, t: edge_int_slider.b + s(6), r: mx + m_inner, b: edge_int_slider.b + s(22) };
         let edge_h_slider = BoxRc { l: mx, t: edge_h_lbl_rc.b + s(2), r: mx + m_inner, b: edge_h_lbl_rc.b + s(20) };
 
-        let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(212) };
+        let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(226) };
         let wy = win_card.t + s(26);
         let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(24) };
         let tog_topmost = BoxRc { l: mx, t: wy + s(26), r: mx + m_inner, b: wy + s(50) };
         let tog_autohide = BoxRc { l: mx, t: wy + s(52), r: mx + m_inner, b: wy + s(76) };
-        let fs_hint_rc = BoxRc { l: mx, t: wy + s(78), r: mx + m_inner, b: wy + s(94) };
+        let uiaccess_btn = BoxRc { l: mx, t: wy + s(80), r: mx + m_inner, b: wy + s(106) };
         let fbw = s(48);
         let fgap = s(4);
         let f_tot = fbw * 4 + fgap * 3;
         let fx0 = mx + m_inner - f_tot;
-        let dfy = wy + s(100);
+        let dfy = wy + s(114);
         let desk_fps_lbl = BoxRc { l: mx, t: dfy, r: fx0 - s(8), b: dfy + s(26) };
         let desk_fps_btns = std::array::from_fn(|i| {
             let bl = fx0 + i as i32 * (fbw + fgap);
             BoxRc { l: bl, t: dfy, r: bl + fbw, b: dfy + s(26) }
         });
-        let ffy = wy + s(132);
+        let ffy = wy + s(146);
         let fs_fps_lbl = BoxRc { l: mx, t: ffy, r: fx0 - s(8), b: ffy + s(26) };
         let fs_fps_btns = std::array::from_fn(|i| {
             let bl = fx0 + i as i32 * (fbw + fgap);
@@ -783,7 +788,7 @@ impl TabLayout {
             tog_mini,
             tog_topmost,
             tog_autohide,
-            fs_hint_rc,
+            uiaccess_btn,
             desk_fps_lbl,
             desk_fps_btns,
             fs_fps_lbl,
@@ -2034,6 +2039,30 @@ unsafe fn present_settings() {
                 draw_toggle_anim(buf, uw, uh, lay.tog_mini, cur.tog_anim[1], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_topmost, cur.tog_anim[2], cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_autohide, cur.tog_anim[11], cur.dpi);
+                let uia_on = updater::is_uiaccess_active();
+                let uia_hov = cur.hover == HoverTarget::UiAccessBtn;
+                let (uia_fill, uia_bord) = if uia_on {
+                    (SOFT_ACTIVE, BORDER_RIM)
+                } else if uia_hov {
+                    (PILL_HOVER, BORDER_RIM)
+                } else {
+                    (PILL_BG, BORDER_STRONG)
+                };
+                fill_round(buf, uw, uh, lay.uiaccess_btn, uia_fill, uia_bord, sc(7));
+                if uia_on {
+                    fill_circle(
+                        buf,
+                        uw,
+                        uh,
+                        (
+                            (lay.uiaccess_btn.l + scale(12, cur.dpi)) as f32,
+                            ((lay.uiaccess_btn.t + lay.uiaccess_btn.b) / 2) as f32,
+                        ),
+                        sc(3),
+                        ACCENT,
+                        ACCENT,
+                    );
+                }
                 for (i, &cap) in FpsCap::ALL.iter().enumerate() {
                     let on_d = settings.desktop_fps_cap == cap;
                     let hov_d = cur.hover == HoverTarget::DeskFps(i);
@@ -2621,7 +2650,23 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер)", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Поверх всех окон (на рабочем столе)", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Показывать в полноэкранном режиме", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "Для игр нужен режим «Оконный без рамки» (Borderless)", lay.fs_hint_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                if updater::is_uiaccess_active() {
+                    let lbl_rc = RECT {
+                        left: lay.uiaccess_btn.l + scale(22, cur.dpi),
+                        top: lay.uiaccess_btn.t,
+                        right: lay.uiaccess_btn.r - scale(8, cur.dpi),
+                        bottom: lay.uiaccess_btn.b,
+                    };
+                    draw_text(surf.dc, cur.font_small, "Поверх полноэкранных игр (FSO): UIAccess активен", lbl_rc, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                } else {
+                    let st_msg = updater::uiaccess_status_message();
+                    let btn_lbl = if st_msg.is_empty() {
+                        "Включить поверх полноэкранных игр (установить UIAccess)"
+                    } else {
+                        st_msg.as_str()
+                    };
+                    draw_text(surf.dc, cur.font_small, btn_lbl, lay.uiaccess_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                }
                 draw_text(surf.dc, cur.font_small, "FPS на рабочем столе", lay.desk_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "FPS в полноэкранном (фон)", lay.fs_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 for (i, &cap) in FpsCap::ALL.iter().enumerate() {
@@ -2861,11 +2906,11 @@ pub fn tick_and_draw(dt: f32) {
         needs_paint = true;
     }
 
-    // Live-refresh the Updates tab when background GitHub check/download advances
+    // Live-refresh Updates / Window tabs when background check/download/UIAccess status advances
     let upd_rev = updater::state_rev();
     if upd_rev != cur.last_update_rev {
         cur.last_update_rev = upd_rev;
-        if cur.active_tab == 6 {
+        if cur.active_tab == 6 || cur.active_tab == 4 {
             needs_paint = true;
         }
     }
@@ -2933,6 +2978,7 @@ pub fn tick_and_draw(dt: f32) {
                     stt_on: settings.show_stt,
                     form: settings.window_form,
                     update_ready: matches!(updater::snapshot().status, UpdateStatus::Available { .. }),
+                    uiaccess_active: updater::is_uiaccess_active(),
                 };
                 let next_hover = hit_hover(&lay, cur.active_tab, vis, cur.win_w, cur.win_h, pt.x, pt.y);
                 if next_hover != cur.hover {
@@ -3385,6 +3431,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
+                    if !updater::is_uiaccess_active() && lay.uiaccess_btn.contains(x, y) {
+                        updater::install_uiaccess_self();
+                        sync_settings_ui();
+                        return 0;
+                    }
                     for (i, &rc) in lay.desk_fps_btns.iter().enumerate() {
                         if rc.contains(x, y) {
                             ui::set_desktop_fps_cap(FpsCap::ALL[i]);
@@ -3827,6 +3878,7 @@ mod tests {
             stt_on: true,
             form: WindowForm::DynamicIsland,
             update_ready: true,
+            uiaccess_active: false,
         };
         let all_off = VisibleFlags {
             joker_on: false,
@@ -3838,6 +3890,7 @@ mod tests {
             stt_on: false,
             form: WindowForm::Card,
             update_ready: false,
+            uiaccess_active: true,
         };
 
         let (h0, lay0) = lay_for(0);
@@ -3891,6 +3944,9 @@ mod tests {
         assert_eq!(hit_hover(&lay4, 4, all_off, w, h4, rix, riy), HoverTarget::None);
         let (ex, ey) = center(lay4.exit_btn);
         assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, ex, ey), HoverTarget::ExitBtn);
+        let (ux, uy) = center(lay4.uiaccess_btn);
+        assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, ux, uy), HoverTarget::UiAccessBtn);
+        assert_eq!(hit_hover(&lay4, 4, all_off, w, h4, ux, uy), HoverTarget::None);
         let (spx, spy) = center(lay4.source_presets[1]);
         assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, spx, spy), HoverTarget::SourcePreset(1));
 
@@ -4039,7 +4095,7 @@ mod tests {
                 ("tog_mini", lay4.tog_mini),
                 ("tog_top", lay4.tog_topmost),
                 ("tog_autohide", lay4.tog_autohide),
-                ("fs_hint", lay4.fs_hint_rc),
+                ("uiaccess_btn", lay4.uiaccess_btn),
                 ("desk_fps_lbl", lay4.desk_fps_lbl),
                 ("desk_fps0", lay4.desk_fps_btns[0]),
                 ("desk_fps1", lay4.desk_fps_btns[1]),
