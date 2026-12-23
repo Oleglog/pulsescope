@@ -51,6 +51,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -67,22 +68,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjects,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, UpdateLayeredWindowIndirect, WaitMessage, GWL_EXSTYLE, GW_HWNDPREV,
-    HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MSG, PM_REMOVE, RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
-    WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    UpdateLayeredWindow, UpdateLayeredWindowIndirect, WaitMessage, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, GWL_EXSTYLE, GW_HWNDPREV, HICON, HMENU, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
+    RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONUP,
+    WM_SETCURSOR, WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 2;
 pub const WINDOW_CLASS_NAME: &str = "PulseScopeMainClass";
 
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_FS_RECHECK: u32 = WM_APP + 3;
 const BASE_WIDTH: i32 = 660;
 const BASE_HEIGHT: i32 = 250;
 const MINI_WIDTH: i32 = 340;
@@ -268,6 +272,7 @@ struct AppState {
     win_y: i32,
     win_w: i32,
     win_h: i32,
+    card_clamped_from: Option<(i32, i32)>,
     normal_size: (i32, i32),
     surface: Option<DibSurface>,
     text_scratch: Option<DibSurface>,
@@ -489,6 +494,7 @@ impl AppState {
             win_y: 200,
             win_w: BASE_WIDTH,
             win_h: BASE_HEIGHT,
+            card_clamped_from: None,
             normal_size: (BASE_WIDTH, BASE_HEIGHT),
             surface: None,
             text_scratch: None,
@@ -539,6 +545,28 @@ thread_local! {
     static MAIN_HWND: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
     static VOL_POPUP_HWND: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
     static DPI_CELL: Cell<i32> = const { Cell::new(96) };
+    static FG_EVENT_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(ptr::null_mut()) };
+    static MIN_EVENT_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(ptr::null_mut()) };
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZEEND)
+        && id_object == 0
+        && id_child == 0
+    {
+        let main = MAIN_HWND.with(Cell::get);
+        if !main.is_null() {
+            PostMessageW(main, WM_FS_RECHECK, 0, 0);
+        }
+    }
 }
 
 fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
@@ -646,7 +674,8 @@ pub fn set_window_form(form: WindowForm) {
     with_state(|s| {
         if s.settings.window_form == WindowForm::Card && form != WindowForm::Card {
             if !is_stretched_card_size(s.win_w, s.win_h, mon_w, dpi) {
-                s.settings.card_geom = Some((s.win_x, s.win_y, s.win_w, s.win_h));
+                let (sx, sy) = s.card_clamped_from.unwrap_or((s.win_x, s.win_y));
+                s.settings.card_geom = Some((sx, sy, s.win_w, s.win_h));
             }
         } else if form == WindowForm::Card {
             let def_sz = (scale(BASE_WIDTH, dpi), scale(BASE_HEIGHT, dpi));
@@ -665,6 +694,7 @@ pub fn set_window_form(form: WindowForm) {
                 s.normal_size = (gw, gh);
             }
         }
+        s.card_clamped_from = None;
         s.settings.window_form = form;
         s.save();
     });
@@ -1425,7 +1455,106 @@ fn hit_test_resize_edge(cx: i32, cy: i32, w: i32, h: i32, dpi: i32, mini: bool) 
 fn rect_covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> bool {
     let (wl, wt, wr, wb) = win;
     let (ml, mt, mr, mb) = mon;
-    wl <= ml + 2 && wt <= mt + 2 && wr >= mr - 2 && wb >= mb - 2
+    wl <= ml + 4 && wt <= mt + 4 && wr >= mr - 4 && wb >= mb - 4
+}
+
+fn clamp_card_to_bounds(x: i32, y: i32, w: i32, h: i32, bounds: RECT) -> (i32, i32) {
+    let max_x = (bounds.right - w).max(bounds.left);
+    let max_y = (bounds.bottom - h).max(bounds.top);
+    (x.clamp(bounds.left, max_x), y.clamp(bounds.top, max_y))
+}
+
+fn sync_fullscreen_and_zorder(hwnd: HWND, schedule_followup: bool) {
+    let (want_fs, show_in_fs, desktop_topmost, visible) = with_state(|s| {
+        let now = Instant::now();
+        let want = s.visible || s.settings.hotkeys.global_enabled;
+        if want {
+            s.last_fs_check = if schedule_followup {
+                // Schedule one quick follow-up check (~120 ms later) to beat games that re-assert TOPMOST after focus.
+                now.checked_sub(Duration::from_millis(330)).unwrap_or(now)
+            } else {
+                now
+            };
+        }
+        (
+            want,
+            s.settings.show_in_fullscreen(),
+            s.settings.topmost,
+            s.visible,
+        )
+    })
+    .unwrap_or((false, false, true, false));
+    if !want_fs || hwnd.is_null() {
+        return;
+    }
+
+    let pop_hwnd = VOL_POPUP_HWND.with(Cell::get);
+    let fs_opt = unsafe {
+        is_other_app_fullscreen_on_same_monitor(hwnd, settings_ui::settings_hwnd(), pop_hwnd)
+    };
+    if let Some(is_fs) = fs_opt {
+        let fg = unsafe { GetForegroundWindow() };
+        let (vis_action, z_action, pop_top) = with_state(|s| {
+            let fs_changed = s.fs_active != is_fs;
+            if fs_changed {
+                s.fs_active = is_fs;
+                s.cached_monitor = None;
+                s.force_redraw = true;
+                s.idle_settled = false;
+                if !is_fs {
+                    unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
+                }
+            }
+            let vis_act = if !visible {
+                None
+            } else if !show_in_fs && is_fs && !s.fs_hidden {
+                s.fs_hidden = true;
+                unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
+                sync_mir_state(s);
+                Some(false)
+            } else if (!is_fs || show_in_fs) && s.fs_hidden {
+                s.fs_hidden = false;
+                s.force_redraw = true;
+                s.idle_settled = false;
+                sync_mir_state(s);
+                Some(true)
+            } else {
+                None
+            };
+            let eff_top = effective_topmost(desktop_topmost, show_in_fs, is_fs);
+            let need_z = if !visible || s.fs_hidden {
+                None
+            } else if is_fs && show_in_fs {
+                // Re-assert HWND_TOPMOST above newly focused borderless/FSO games even if desktop topmost is off.
+                if fs_changed || unsafe { !is_hwnd_above_fg(hwnd, fg) } {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else if fs_changed {
+                Some(eff_top)
+            } else {
+                None
+            };
+            let pop_z = s.vol_popup_visible
+                && is_fs
+                && show_in_fs
+                && unsafe { !is_hwnd_above_fg(pop_hwnd, fg) };
+            (vis_act, need_z, pop_z)
+        })
+        .unwrap_or((None, None, false));
+        if let Some(show) = vis_action {
+            unsafe {
+                ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+        if let Some(top) = z_action {
+            apply_topmost(hwnd, top);
+        }
+        if pop_top {
+            apply_topmost(pop_hwnd, true);
+        }
+    }
 }
 
 unsafe fn is_other_app_fullscreen_on_same_monitor(
@@ -3259,13 +3388,10 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_layout, edge_h_px, show_in_fs, desktop_topmost, need_fs_check, visible) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_layout, edge_h_px, need_fs_check) = with_state(|s| {
         let now = Instant::now();
         let want_fs = s.visible || s.settings.hotkeys.global_enabled;
         let due = want_fs && now.duration_since(s.last_fs_check).as_millis() >= 450;
-        if due {
-            s.last_fs_check = now;
-        }
         (
             s.hover_anim,
             s.win_w,
@@ -3275,80 +3401,13 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             s.settings.window_form == WindowForm::EdgeAura,
             s.settings.edge_layout,
             s.settings.edge_height_px,
-            s.settings.show_in_fullscreen(),
-            s.settings.topmost,
             due,
-            s.visible,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, EdgeLayoutPreset::Center, 24, false, true, false, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, EdgeLayoutPreset::Center, 24, false));
 
     if need_fs_check {
-        let pop_hwnd = VOL_POPUP_HWND.with(Cell::get);
-        let fs_opt = unsafe {
-            is_other_app_fullscreen_on_same_monitor(hwnd, settings_ui::settings_hwnd(), pop_hwnd)
-        };
-        if let Some(is_fs) = fs_opt {
-            let fg = unsafe { GetForegroundWindow() };
-            let (vis_action, z_action, pop_top) = with_state(|s| {
-                let fs_changed = s.fs_active != is_fs;
-                if fs_changed {
-                    s.fs_active = is_fs;
-                    s.cached_monitor = None;
-                    if !is_fs {
-                        unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
-                    }
-                }
-                let vis_act = if !visible {
-                    None
-                } else if !show_in_fs && is_fs && !s.fs_hidden {
-                    s.fs_hidden = true;
-                    unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
-                    sync_mir_state(s);
-                    Some(false)
-                } else if (!is_fs || show_in_fs) && s.fs_hidden {
-                    s.fs_hidden = false;
-                    s.force_redraw = true;
-                    s.idle_settled = false;
-                    sync_mir_state(s);
-                    Some(true)
-                } else {
-                    None
-                };
-                let eff_top = effective_topmost(desktop_topmost, show_in_fs, is_fs);
-                let need_z = if !visible || s.fs_hidden {
-                    None
-                } else if is_fs && show_in_fs {
-                    // Re-assert HWND_TOPMOST above newly focused borderless/FSO games even if desktop topmost is off.
-                    if fs_changed || unsafe { !is_hwnd_above_fg(hwnd, fg) } {
-                        Some(true)
-                    } else {
-                        None
-                    }
-                } else if fs_changed {
-                    Some(eff_top)
-                } else {
-                    None
-                };
-                let pop_z = s.vol_popup_visible
-                    && is_fs
-                    && show_in_fs
-                    && unsafe { !is_hwnd_above_fg(pop_hwnd, fg) };
-                (vis_act, need_z, pop_z)
-            })
-            .unwrap_or((None, None, false));
-            if let Some(show) = vis_action {
-                unsafe {
-                    ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
-                }
-            }
-            if let Some(top) = z_action {
-                apply_topmost(hwnd, top);
-            }
-            if pop_top {
-                apply_topmost(pop_hwnd, true);
-            }
-        }
+        sync_fullscreen_and_zorder(hwnd, false);
     }
 
     let fallback_actions = with_state(|s| {
@@ -3548,7 +3607,13 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             on_edge_seek,
         );
         apply_ex_style(hwnd, WS_EX_TRANSPARENT, want_ct, &mut state.last_click_through);
-        apply_ex_style(hwnd, WS_EX_NOACTIVATE, is_edge_now, &mut state.last_no_activate);
+        // Never steal focus from fullscreen/borderless games when clicking controls in any form.
+        apply_ex_style(
+            hwnd,
+            WS_EX_NOACTIVATE,
+            is_edge_now || state.fs_active,
+            &mut state.last_no_activate,
+        );
         let want_raw_wheel = edge_aura_wants_raw_wheel(
             is_edge_now,
             state.fs_active,
@@ -3977,6 +4042,7 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                         state.win_y = edge_bounds.bottom - max_h;
                     }
                     WindowForm::DynamicIsland => {
+                        let bounds = if state.fs_active { mon_rc } else { work };
                         let target_exp = if state.hovered { 1.0 } else { 0.0 };
                         target_island_exp = target_exp;
                         state.island_expand += (target_exp - state.island_expand) * (1.0 - (-9.0 * dt).exp());
@@ -3987,12 +4053,12 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                         state.win_w = ew.round() as i32;
                         state.win_h = eh.round() as i32;
 
-                        let default_cx = work.left + (work.right - work.left) / 2;
-                        let default_y = work.top + scale(10, dpi);
+                        let default_cx = bounds.left + (bounds.right - bounds.left) / 2;
+                        let default_y = bounds.top + scale(10, dpi);
                         let (cx, ay) = state.settings.island_pos.unwrap_or((default_cx, default_y));
                         state.win_x = (cx - state.win_w / 2)
-                            .clamp(work.left + 8, (work.right - state.win_w - 8).max(work.left + 8));
-                        let work_mid_y = (work.top + work.bottom) / 2;
+                            .clamp(bounds.left + 8, (bounds.right - state.win_w - 8).max(bounds.left + 8));
+                        let work_mid_y = (bounds.top + bounds.bottom) / 2;
                         let coll_hi = coll_h.round() as i32;
                         let raw_y = if ay + coll_hi / 2 > work_mid_y {
                             ay + coll_hi - state.win_h
@@ -4000,11 +4066,12 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                             ay
                         };
                         state.win_y = raw_y
-                            .clamp(work.top + 8, (work.bottom - state.win_h - 8).max(work.top + 8));
+                            .clamp(bounds.top + 8, (bounds.bottom - state.win_h - 8).max(bounds.top + 8));
                     }
                     WindowForm::Card => {
                         state.island_expand = 1.0;
                         if state.settings.dock_to_player {
+                            state.card_clamped_from = None;
                             if let Some((pl, pt, pr, pb)) = state.media_info.window_rect {
                                 let gap = scale(8, dpi);
                                 let target_x = ((pl + pr - state.win_w) / 2)
@@ -4020,6 +4087,19 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                                 };
                                 state.win_x += ((target_x - state.win_x) as f32 * (1.0 - (-8.0 * dt).exp())).round() as i32;
                                 state.win_y += ((target_y - state.win_y) as f32 * (1.0 - (-8.0 * dt).exp())).round() as i32;
+                            }
+                        } else {
+                            let bounds = if state.fs_active { mon_rc } else { work };
+                            let (base_x, base_y) = state.card_clamped_from.unwrap_or((state.win_x, state.win_y));
+                            let (cx, cy) = clamp_card_to_bounds(base_x, base_y, state.win_w, state.win_h, bounds);
+                            if (cx, cy) != (base_x, base_y) {
+                                state.card_clamped_from = Some((base_x, base_y));
+                                state.win_x = cx;
+                                state.win_y = cy;
+                            } else if state.card_clamped_from.is_some() {
+                                state.win_x = base_x;
+                                state.win_y = base_y;
+                                state.card_clamped_from = None;
                             }
                         }
                     }
@@ -4388,11 +4468,26 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_MOUSEACTIVATE => {
-            if with_state(|s| s.settings.window_form == WindowForm::EdgeAura).unwrap_or(false) {
+            if with_state(|s| s.settings.window_form == WindowForm::EdgeAura || s.fs_active)
+                .unwrap_or(false)
+            {
                 MA_NOACTIVATE as isize
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+        }
+        WM_DISPLAYCHANGE => {
+            with_state(|s| {
+                s.cached_monitor = None;
+                s.force_redraw = true;
+                s.idle_settled = false;
+            });
+            sync_fullscreen_and_zorder(hwnd, true);
+            0
+        }
+        WM_FS_RECHECK => {
+            sync_fullscreen_and_zorder(hwnd, true);
+            0
         }
         WM_SETCURSOR => {
             let (mini, anim, w, h, show_mc, show_rep, j_on, d_on, form, edge_layout, has_dur) = with_state(|s| {
@@ -4709,7 +4804,12 @@ unsafe extern "system" fn wnd_proc(
                     start_y: wy,
                 })
             };
-            with_state(|s| s.drag = action);
+            with_state(|s| {
+                s.drag = action;
+                if matches!(action, DragAction::Move { .. } | DragAction::Resize { .. }) {
+                    s.card_clamped_from = None;
+                }
+            });
             SetCapture(hwnd);
             0
         }
@@ -5050,6 +5150,22 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            let fg_h = FG_EVENT_HOOK.with(|c| {
+                let h = c.get();
+                c.set(ptr::null_mut());
+                h
+            });
+            if !fg_h.is_null() {
+                UnhookWinEvent(fg_h);
+            }
+            let min_h = MIN_EVENT_HOOK.with(|c| {
+                let h = c.get();
+                c.set(ptr::null_mut());
+                h
+            });
+            if !min_h.is_null() {
+                UnhookWinEvent(min_h);
+            }
             with_state(|s| {
                 unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
                 s.hotkey_mgr.unregister_all(hwnd);
@@ -5167,6 +5283,27 @@ pub fn run() {
             return;
         }
         MAIN_HWND.with(|c| c.set(hwnd));
+
+        let fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            ptr::null_mut(),
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        FG_EVENT_HOOK.with(|c| c.set(fg_hook));
+        let min_hook = SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZEEND,
+            EVENT_SYSTEM_MINIMIZEEND,
+            ptr::null_mut(),
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        MIN_EVENT_HOOK.with(|c| c.set(min_hook));
 
         let pop_class = to_wide(VOL_POPUP_CLASS);
         let pwc = WNDCLASSW {
@@ -5380,8 +5517,18 @@ mod tests {
     fn fullscreen_rect_coverage_check() {
         assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
         assert!(rect_covers_monitor((-1, -1, 1921, 1081), (0, 0, 1920, 1080)));
+        assert!(rect_covers_monitor((3, 2, 1917, 1078), (0, 0, 1920, 1080)));
         assert!(!rect_covers_monitor((100, 100, 1500, 900), (0, 0, 1920, 1080)));
         assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn clamp_card_to_bounds_handles_resolution_shrink() {
+        let mon_small = RECT { left: 0, top: 0, right: 1280, bottom: 1024 };
+        assert_eq!(clamp_card_to_bounds(993, 248, 512, 311, mon_small), (768, 248));
+        assert_eq!(clamp_card_to_bounds(-20, 900, 512, 311, mon_small), (0, 713));
+        let mon_full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(clamp_card_to_bounds(993, 248, 512, 311, mon_full), (993, 248));
     }
 
     #[test]

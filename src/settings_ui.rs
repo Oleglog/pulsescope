@@ -50,7 +50,7 @@ fn base_h_for_tab(tab: usize) -> i32 {
         1 => 516,
         2 => 620,
         3 => 534,
-        4 => 788,
+        4 => 804,
         5 => 610,
         _ => 380,
     }
@@ -437,6 +437,7 @@ struct TabLayout {
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
     tog_autohide: BoxRc,
+    fs_hint_rc: BoxRc,
     desk_fps_lbl: BoxRc,
     desk_fps_btns: [BoxRc; 4],
     fs_fps_lbl: BoxRc,
@@ -646,22 +647,23 @@ impl TabLayout {
         let edge_h_lbl_rc = BoxRc { l: mx, t: edge_int_slider.b + s(6), r: mx + m_inner, b: edge_int_slider.b + s(22) };
         let edge_h_slider = BoxRc { l: mx, t: edge_h_lbl_rc.b + s(2), r: mx + m_inner, b: edge_h_lbl_rc.b + s(20) };
 
-        let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(196) };
+        let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(212) };
         let wy = win_card.t + s(26);
         let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(24) };
         let tog_topmost = BoxRc { l: mx, t: wy + s(26), r: mx + m_inner, b: wy + s(50) };
         let tog_autohide = BoxRc { l: mx, t: wy + s(52), r: mx + m_inner, b: wy + s(76) };
+        let fs_hint_rc = BoxRc { l: mx, t: wy + s(78), r: mx + m_inner, b: wy + s(94) };
         let fbw = s(48);
         let fgap = s(4);
         let f_tot = fbw * 4 + fgap * 3;
         let fx0 = mx + m_inner - f_tot;
-        let dfy = wy + s(84);
+        let dfy = wy + s(100);
         let desk_fps_lbl = BoxRc { l: mx, t: dfy, r: fx0 - s(8), b: dfy + s(26) };
         let desk_fps_btns = std::array::from_fn(|i| {
             let bl = fx0 + i as i32 * (fbw + fgap);
             BoxRc { l: bl, t: dfy, r: bl + fbw, b: dfy + s(26) }
         });
-        let ffy = wy + s(116);
+        let ffy = wy + s(132);
         let fs_fps_lbl = BoxRc { l: mx, t: ffy, r: fx0 - s(8), b: ffy + s(26) };
         let fs_fps_btns = std::array::from_fn(|i| {
             let bl = fx0 + i as i32 * (fbw + fgap);
@@ -781,6 +783,7 @@ impl TabLayout {
             tog_mini,
             tog_topmost,
             tog_autohide,
+            fs_hint_rc,
             desk_fps_lbl,
             desk_fps_btns,
             fs_fps_lbl,
@@ -2618,6 +2621,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "Мини-режим (фикс. размер)", RECT { left: lay.tog_mini.l, top: lay.tog_mini.t, right: lay.tog_mini.r - scale(48, cur.dpi), bottom: lay.tog_mini.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Поверх всех окон (на рабочем столе)", RECT { left: lay.tog_topmost.l, top: lay.tog_topmost.t, right: lay.tog_topmost.r - scale(48, cur.dpi), bottom: lay.tog_topmost.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Показывать в полноэкранном режиме", RECT { left: lay.tog_autohide.l, top: lay.tog_autohide.t, right: lay.tog_autohide.r - scale(48, cur.dpi), bottom: lay.tog_autohide.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "Для игр нужен режим «Оконный без рамки» (Borderless)", lay.fs_hint_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "FPS на рабочем столе", lay.desk_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "FPS в полноэкранном (фон)", lay.fs_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 for (i, &cap) in FpsCap::ALL.iter().enumerate() {
@@ -4035,6 +4039,7 @@ mod tests {
                 ("tog_mini", lay4.tog_mini),
                 ("tog_top", lay4.tog_topmost),
                 ("tog_autohide", lay4.tog_autohide),
+                ("fs_hint", lay4.fs_hint_rc),
                 ("desk_fps_lbl", lay4.desk_fps_lbl),
                 ("desk_fps0", lay4.desk_fps_btns[0]),
                 ("desk_fps1", lay4.desk_fps_btns[1]),
