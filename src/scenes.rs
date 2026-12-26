@@ -115,6 +115,21 @@ fn draw_circle_outline_aa(
     alpha: f32,
     additive: bool,
 ) {
+    draw_circle_outline_aa_ex(buf, dims, center, r, thick, col, alpha, additive, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_circle_outline_aa_ex(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    center: (f32, f32),
+    r: f32,
+    thick: f32,
+    col: (u8, u8, u8),
+    alpha: f32,
+    additive: bool,
+    premul: bool,
+) {
     let (w, h) = dims;
     let (cx, cy) = center;
     let r_out = r + thick + 1.0;
@@ -137,7 +152,9 @@ fn draw_circle_outline_aa(
             let d = ((dx * dx + dy2).sqrt() - r).abs();
             if d < thick + 0.8 {
                 let cov = (thick + 0.8 - d).clamp(0.0, 1.0) * alpha;
-                if additive {
+                if premul {
+                    blend_premul_px(buf, w, h, x, y, col, cov);
+                } else if additive {
                     add_px(buf, w, h, x, y, col, cov);
                 } else {
                     blend_px(buf, w, h, x, y, col, cov);
@@ -547,9 +564,26 @@ pub fn draw_instrumental_bloom(
     pal: Palette,
     open_factor: f32,
 ) {
+    draw_instrumental_bloom_ex(buf, dims, center, scale_f, phase, pal, open_factor, 1.0, false);
+}
+
+/// Premultiplied-alpha and opacity-aware variant of `draw_instrumental_bloom` (for EdgeAura).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_instrumental_bloom_ex(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    center: (f32, f32),
+    scale_f: f32,
+    phase: f32,
+    pal: Palette,
+    open_factor: f32,
+    opacity: f32,
+    premul: bool,
+) {
     let (cx, cy) = center;
     let f = open_factor.clamp(0.0, 1.0);
-    if f <= 0.02 {
+    let op = opacity.clamp(0.0, 1.0);
+    if f <= 0.02 || op <= 0.01 {
         return;
     }
     let base_r = (16.0 + f * 12.0) * scale_f;
@@ -559,15 +593,16 @@ pub fn draw_instrumental_bloom(
         let px = cx + ang.cos() * base_r * 0.58;
         let py = cy + ang.sin() * base_r * 0.58;
         let col = if p.is_multiple_of(2) { pal.accent } else { pal.stop_c };
-        draw_circle_outline_aa(
+        draw_circle_outline_aa_ex(
             buf,
             dims,
             (px, py),
             base_r * 0.45,
             0.7 * scale_f,
             col,
-            0.28 * f,
-            true,
+            0.28 * f * op,
+            !premul,
+            premul,
         );
     }
 }
@@ -1189,5 +1224,30 @@ mod tests {
         draw_edge_aura(&mut buf, 320, 24, &ctx);
         assert!((buf[23 * 320 + 80] >> 24) > 0);
         assert!((buf[23 * 320 + 160] >> 24) > 0);
+
+        let mut premul_buf = vec![0u32; 160 * 120];
+        draw_instrumental_bloom_ex(
+            &mut premul_buf,
+            (160, 120),
+            (80.0, 60.0),
+            1.0,
+            0.7,
+            ctx.pal,
+            0.9,
+            0.75,
+            true,
+        );
+        let mut lit = 0usize;
+        for &px in &premul_buf {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a, "invalid premul pixel {px:#010x}");
+            if a > 0 {
+                lit += 1;
+            }
+        }
+        assert!(lit > 40);
     }
 }

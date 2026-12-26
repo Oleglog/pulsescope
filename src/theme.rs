@@ -377,6 +377,8 @@ pub struct AppSettings {
     pub edge_intensity_pct: u8,
     #[serde(default = "default_edge_height")]
     pub edge_height_px: u8,
+    #[serde(default = "default_true")]
+    pub edge_show_subtitles: bool,
     #[serde(default)]
     pub dock_to_player: bool,
     #[serde(default = "default_true")]
@@ -485,6 +487,7 @@ impl Default for AppSettings {
             edge_layout: EdgeLayoutPreset::Center,
             edge_intensity_pct: default_edge_intensity(),
             edge_height_px: default_edge_height(),
+            edge_show_subtitles: true,
             dock_to_player: false,
             living_lyrics: true,
             atmosphere_fx: true,
@@ -814,6 +817,7 @@ mod tests {
             edge_layout: EdgeLayoutPreset::Left,
             edge_intensity_pct: 120,
             edge_height_px: 30,
+            edge_show_subtitles: false,
             dock_to_player: true,
             living_lyrics: true,
             atmosphere_fx: false,
@@ -869,6 +873,7 @@ mod tests {
         assert_eq!(legacy.window_form, WindowForm::Card);
         assert_eq!(legacy.active_custom_hero_id, None);
         assert_eq!(legacy.active_dancers, None);
+        assert!(legacy.edge_show_subtitles);
         assert!(!legacy.show_in_fullscreen());
 
         let legacy_fs_on: AppSettings =

@@ -49,8 +49,8 @@ fn base_h_for_tab(tab: usize) -> i32 {
         0 => 458,
         1 => 516,
         2 => 620,
-        3 => 534,
-        4 => 816,
+        3 => 598,
+        4 => 836,
         5 => 610,
         _ => 380,
     }
@@ -418,6 +418,8 @@ struct TabLayout {
     paste_key_btn: BoxRc,
     clear_key_btn: BoxRc,
     intel_status_rc: BoxRc,
+    edge_sub_card: BoxRc,
+    tog_edge_sub_tab3: BoxRc,
     // Tab 4: Window & Forms
     source_card: BoxRc,
     source_presets: [BoxRc; 3],
@@ -438,6 +440,7 @@ struct TabLayout {
     edge_int_slider: BoxRc,
     edge_h_lbl_rc: BoxRc,
     edge_h_slider: BoxRc,
+    tog_edge_subtitles: BoxRc,
     win_card: BoxRc,
     tog_mini: BoxRc,
     tog_topmost: BoxRc,
@@ -613,6 +616,8 @@ impl TabLayout {
         let paste_key_btn = BoxRc { l: mx, t: key_status_rc.b + s(10), r: mx + kw, b: key_status_rc.b + s(42) };
         let clear_key_btn = BoxRc { l: mx + kw + gap, t: key_status_rc.b + s(10), r: mx + m_inner, b: key_status_rc.b + s(42) };
         let intel_status_rc = BoxRc { l: mx, t: paste_key_btn.b + s(8), r: mx + m_inner, b: stt_card.b - s(8) };
+        let edge_sub_card = BoxRc { l: pad, t: stt_card.b + s(12), r: pad + inner, b: stt_card.b + s(66) };
+        let tog_edge_sub_tab3 = BoxRc { l: mx, t: edge_sub_card.t + s(24), r: mx + m_inner, b: edge_sub_card.t + s(50) };
 
         // Tab 4: Window & Forms (Card | DynamicIsland | EdgeAura + mini ribbon preview)
         let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(182) };
@@ -629,7 +634,7 @@ impl TabLayout {
         let tog_media = BoxRc { l: mx, t: source_box.b + s(10), r: mx + m_inner, b: source_box.b + s(36) };
         let tog_media_ctrl = BoxRc { l: mx, t: tog_media.b + s(6), r: mx + m_inner, b: tog_media.b + s(32) };
 
-        let spatial_card = BoxRc { l: pad, t: source_card.b + s(12), r: pad + inner, b: source_card.b + s(284) };
+        let spatial_card = BoxRc { l: pad, t: source_card.b + s(12), r: pad + inner, b: source_card.b + s(304) };
         let fy = spatial_card.t + s(30);
         let forms = [
             BoxRc { l: mx, t: fy, r: mx + m3w, b: fy + s(34) },
@@ -639,18 +644,19 @@ impl TabLayout {
         let form_desc_rc = BoxRc { l: mx, t: forms[0].b + s(6), r: mx + m_inner, b: forms[0].b + s(24) };
         let tog_dock = BoxRc { l: mx, t: form_desc_rc.b + s(8), r: mx + m_inner, b: form_desc_rc.b + s(42) };
         let reset_island_btn = tog_dock;
-        let edge_lbl_rc = BoxRc { l: mx, t: form_desc_rc.b + s(4), r: mx + m_inner, b: form_desc_rc.b + s(22) };
+        let edge_lbl_rc = BoxRc { l: mx, t: form_desc_rc.b + s(4), r: mx + m_inner, b: form_desc_rc.b + s(20) };
         let epy = edge_lbl_rc.b + s(4);
         let edge_presets = [
             BoxRc { l: mx, t: epy, r: mx + m3w, b: epy + s(30) },
             BoxRc { l: mx + m3w + gap, t: epy, r: mx + m3w * 2 + gap, b: epy + s(30) },
             BoxRc { l: mx + (m3w + gap) * 2, t: epy, r: mx + m_inner, b: epy + s(30) },
         ];
-        let edge_preview_rc = BoxRc { l: mx, t: edge_presets[0].b + s(8), r: mx + m_inner, b: edge_presets[0].b + s(34) };
+        let edge_preview_rc = BoxRc { l: mx, t: edge_presets[0].b + s(6), r: mx + m_inner, b: edge_presets[0].b + s(28) };
         let edge_int_lbl_rc = BoxRc { l: mx, t: edge_preview_rc.b + s(6), r: mx + m_inner, b: edge_preview_rc.b + s(22) };
         let edge_int_slider = BoxRc { l: mx, t: edge_int_lbl_rc.b + s(2), r: mx + m_inner, b: edge_int_lbl_rc.b + s(20) };
-        let edge_h_lbl_rc = BoxRc { l: mx, t: edge_int_slider.b + s(6), r: mx + m_inner, b: edge_int_slider.b + s(22) };
+        let edge_h_lbl_rc = BoxRc { l: mx, t: edge_int_slider.b + s(4), r: mx + m_inner, b: edge_int_slider.b + s(20) };
         let edge_h_slider = BoxRc { l: mx, t: edge_h_lbl_rc.b + s(2), r: mx + m_inner, b: edge_h_lbl_rc.b + s(20) };
+        let tog_edge_subtitles = BoxRc { l: mx, t: edge_h_slider.b + s(6), r: mx + m_inner, b: edge_h_slider.b + s(30) };
 
         let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(226) };
         let wy = win_card.t + s(26);
@@ -765,6 +771,8 @@ impl TabLayout {
             paste_key_btn,
             clear_key_btn,
             intel_status_rc,
+            edge_sub_card,
+            tog_edge_sub_tab3,
             source_card,
             source_presets,
             source_box,
@@ -784,6 +792,7 @@ impl TabLayout {
             edge_int_slider,
             edge_h_lbl_rc,
             edge_h_slider,
+            tog_edge_subtitles,
             win_card,
             tog_mini,
             tog_topmost,
@@ -887,7 +896,7 @@ struct SettingsState {
     active_tab: usize,
     tab_anim: f32,
     hover: HoverTarget,
-    tog_anim: [f32; 22],
+    tog_anim: [f32; 23],
     drag: DragTarget,
     last_cover_rgb: CustomColors,
     last_update_rev: u64,
@@ -920,7 +929,7 @@ impl SettingsState {
             hover: HoverTarget::None,
             tog_anim: [
                 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0,
-                1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0,
+                1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
             ],
             drag: DragTarget::None,
             last_cover_rgb: CustomColors {
@@ -1950,6 +1959,10 @@ unsafe fn present_settings() {
                     let chov = cur.hover == HoverTarget::ClearKeyBtn;
                     fill_round(buf, uw, uh, lay.clear_key_btn, if chov { EXIT_BG_HOVER } else { EXIT_BG }, if chov { EXIT_BORDER_HOVER } else { EXIT_BORDER }, sc(8));
                 }
+
+                // EdgeAura subtitles card
+                fill_round(buf, uw, uh, lay.edge_sub_card, CARD_BG, BORDER, sc(12));
+                draw_toggle_anim(buf, uw, uh, lay.tog_edge_sub_tab3, cur.tog_anim[22], cur.dpi);
             }
             4 => {
                 // Source card + filter presets (secondary active hierarchy)
@@ -2031,6 +2044,7 @@ unsafe fn present_settings() {
                             let kr = if active { sc(9) } else { sc(7) };
                             fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
                         }
+                        draw_toggle_anim(buf, uw, uh, lay.tog_edge_subtitles, cur.tog_anim[22], cur.dpi);
                     }
                 }
 
@@ -2578,6 +2592,9 @@ unsafe fn present_settings() {
                 }
                 let hint = ui::intel_status_label();
                 draw_text(surf.dc, cur.font_small, &hint, lay.intel_status_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+
+                draw_text(surf.dc, cur.font_small, "Режим «Кромка»", RECT { left: lay.edge_sub_card.l + scale(12, cur.dpi), top: lay.edge_sub_card.t + scale(6, cur.dpi), right: lay.edge_sub_card.r - scale(12, cur.dpi), bottom: lay.edge_sub_card.t + scale(22, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Субтитры и текст в Кромке (можно откл. в играх)", RECT { left: lay.tog_edge_sub_tab3.l, top: lay.tog_edge_sub_tab3.t, right: lay.tog_edge_sub_tab3.r - scale(48, cur.dpi), bottom: lay.tog_edge_sub_tab3.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
             }
             4 => {
                 draw_text(surf.dc, cur.font_small, "Источник трека", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
@@ -2643,6 +2660,7 @@ unsafe fn present_settings() {
                         draw_text(surf.dc, cur.font_small, &int_lbl, lay.edge_int_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
                         let h_lbl = format!("Высота кромки: {} px", settings.edge_height_px);
                         draw_text(surf.dc, cur.font_small, &h_lbl, lay.edge_h_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
+                        draw_text(surf.dc, cur.font_small, "Субтитры и текст в режиме Кромки", RECT { left: lay.tog_edge_subtitles.l, top: lay.tog_edge_subtitles.t, right: lay.tog_edge_subtitles.r - scale(48, cur.dpi), bottom: lay.tog_edge_subtitles.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                     }
                 }
 
@@ -2946,6 +2964,7 @@ pub fn tick_and_draw(dt: f32) {
         if settings.hotkeys.global_enabled { 1.0 } else { 0.0 },
         if settings.show_in_fullscreen() { 0.0 } else { 1.0 },
         if settings.hotkeys.require_safe_mods { 1.0 } else { 0.0 },
+        if settings.edge_show_subtitles { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -3326,6 +3345,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             return 0;
                         }
                     }
+                    if lay.tog_edge_sub_tab3.contains(x, y) {
+                        ui::set_edge_show_subtitles(!settings.edge_show_subtitles);
+                        sync_settings_ui();
+                        return 0;
+                    }
                 }
                 4 => {
                     let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
@@ -3412,6 +3436,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                 set_st(c);
                                 SetCapture(hwnd);
                                 update_drag(&lay, x, y, false);
+                                return 0;
+                            }
+                            if lay.tog_edge_subtitles.contains(x, y) {
+                                ui::set_edge_show_subtitles(!settings.edge_show_subtitles);
+                                sync_settings_ui();
                                 return 0;
                             }
                         }
@@ -3773,6 +3802,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.hotkeys.global_enabled { 1.0 } else { 0.0 },
             if settings.show_in_fullscreen() { 0.0 } else { 1.0 },
             if settings.hotkeys.require_safe_mods { 1.0 } else { 0.0 },
+            if settings.edge_show_subtitles { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
         last_cover_rgb: ui::current_cover_colors(),
@@ -4062,6 +4092,7 @@ mod tests {
                 ("paste_key", lay3.paste_key_btn),
                 ("clear_key", lay3.clear_key_btn),
                 ("intel_status", lay3.intel_status_rc),
+                ("tog_edge_sub_tab3", lay3.tog_edge_sub_tab3),
             ];
             for (n, r) in tab3 {
                 assert_in_bounds(r, w, h3, n);
@@ -4092,6 +4123,7 @@ mod tests {
                 ("edge_int_sl", lay4.edge_int_slider),
                 ("edge_h_lbl", lay4.edge_h_lbl_rc),
                 ("edge_h_sl", lay4.edge_h_slider),
+                ("tog_edge_subtitles", lay4.tog_edge_subtitles),
                 ("tog_mini", lay4.tog_mini),
                 ("tog_top", lay4.tog_topmost),
                 ("tog_autohide", lay4.tog_autohide),
