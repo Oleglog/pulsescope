@@ -203,11 +203,23 @@ impl SettingsState {
     }
 }
 
+type ThumbCache = std::collections::HashMap<String, Option<Vec<(u8, u8, u8, u8)>>>;
+
+struct EdgePreviewParams {
+    layout: EdgeLayoutPreset,
+    palette: PaletteKind,
+    custom: CustomColors,
+    intensity_pct: u8,
+    height_px: u8,
+    show_subs: bool,
+    dpi: i32,
+}
+
 thread_local! {
     static STATE: Cell<SettingsState> = const { Cell::new(SettingsState::empty()) };
     static SURFACE: std::cell::RefCell<Option<DibBuf>> = const { std::cell::RefCell::new(None) };
     static BACKUP_STATUS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static THUMB_CACHE: std::cell::RefCell<std::collections::HashMap<String, Option<Vec<(u8, u8, u8, u8)>>>> =
+    static THUMB_CACHE: std::cell::RefCell<ThumbCache> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -581,14 +593,17 @@ fn draw_edge_preview(
     w: usize,
     h: usize,
     rc: BoxRc,
-    layout: EdgeLayoutPreset,
-    colors: (PaletteKind, CustomColors),
-    intensity_pct: u8,
-    height_px: u8,
-    show_subs: bool,
-    dpi: i32,
+    p: EdgePreviewParams,
 ) {
-    let (pal, custom) = colors;
+    let EdgePreviewParams {
+        layout,
+        palette: pal,
+        custom,
+        intensity_pct,
+        height_px,
+        show_subs,
+        dpi,
+    } = p;
     fill_round(buf, w, h, rc, BG_TOP, BORDER, scale(8, dpi) as f32);
     let h_frac = ((height_px as f32 - 12.0) / 44.0).clamp(0.0, 1.0);
     let ribbon_h = ((rc.h() as f32 * (0.34 + h_frac * 0.48)).round() as i32).clamp(scale(14, dpi), rc.h() - scale(4, dpi));
@@ -1407,12 +1422,15 @@ unsafe fn present_settings() {
                             uw,
                             uh,
                             lay.edge_preview_rc,
-                            settings.edge_layout,
-                            (settings.palette, cov_cols),
-                            settings.edge_intensity_pct,
-                            settings.edge_height_px,
-                            settings.edge_show_subtitles,
-                            cur.dpi,
+                            EdgePreviewParams {
+                                layout: settings.edge_layout,
+                                palette: settings.palette,
+                                custom: cov_cols,
+                                intensity_pct: settings.edge_intensity_pct,
+                                height_px: settings.edge_height_px,
+                                show_subs: settings.edge_show_subtitles,
+                                dpi: cur.dpi,
+                            },
                         );
                         let th = scale(6, cur.dpi);
                         for (rc, frac, active) in [
