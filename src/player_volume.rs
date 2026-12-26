@@ -6,9 +6,9 @@ use std::ffi::c_void;
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::core::VARIANT;
 use windows::Win32::Foundation::HWND as WinHWND;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
-use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationTogglePattern,
@@ -304,8 +304,8 @@ impl DirectVolumeDriver {
         }
         let created: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()? };
-        let slider_var = make_i32_variant(UIA_SliderControlTypeId.0);
-        let button_var = make_i32_variant(UIA_ButtonControlTypeId.0);
+        let slider_var = VARIANT::from(UIA_SliderControlTypeId.0);
+        let button_var = VARIANT::from(UIA_ButtonControlTypeId.0);
         let sc = unsafe {
             created
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &slider_var)
@@ -666,15 +666,6 @@ fn click_slider_background(hwnd: HWND, slider: &IUIAutomationElement, frac: f32)
     }
 }
 
-fn make_i32_variant(v: i32) -> VARIANT {
-    let mut var: VARIANT = unsafe { std::mem::zeroed() };
-    unsafe {
-        var.Anonymous.Anonymous.vt = VT_I4;
-        var.Anonymous.Anonymous.Anonymous.lVal = v;
-    }
-    var
-}
-
 fn discover_uia_controls(
     uia: &IUIAutomation,
     slider_cond: &IUIAutomationCondition,
@@ -716,7 +707,7 @@ fn discover_uia_controls(
         }
 
         // Filtered Slider query returns only player sliders even on 2000+ node browse/playlist pages
-        let mut found_slider: Option<(IUIAutomationElement, IUIAutomationRangeValuePattern, f64, f64, bool)> =
+        let mut found_slider: Option<(IUIAutomationElement, IUIAutomationRangeValuePattern, f64, f64)> =
             None;
         for i in 0..sl_count {
             let Ok(el) = sliders.GetElement(i) else {
@@ -748,15 +739,15 @@ fn discover_uia_controls(
                 .CurrentBoundingRectangle()
                 .is_ok_and(|rc| (rc.right - rc.left) >= 20 || (rc.bottom - rc.top) >= 20);
             if has_rect {
-                found_slider = Some((el, range, min_v, max_v, true));
+                found_slider = Some((el, range, min_v, max_v));
                 break;
             }
             if found_slider.is_none() {
-                found_slider = Some((el, range, min_v, max_v, false));
+                found_slider = Some((el, range, min_v, max_v));
             }
         }
 
-        let (slider, range, min, max, _) = found_slider?;
+        let (slider, range, min, max) = found_slider?;
 
         // Filtered Button query finds the mute button without ever pulling Text/Group/Image nodes
         let mut found_mute: Option<IUIAutomationElement> = None;
