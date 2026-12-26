@@ -8,18 +8,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND as WinHWND;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationRangeValuePattern, IUIAutomationTogglePattern, ToggleState_On,
-    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_InvokePatternId,
-    UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TogglePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationTogglePattern,
+    ToggleState_On, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_InvokePatternId, UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TogglePatternId,
 };
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETOBJECT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_USER,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_USER,
 };
 
 const OBJID_CLIENT: isize = -4;
@@ -38,9 +39,10 @@ const POTPLAYER_CLASSES: [&str; 2] = ["PotPlayer64", "PotPlayer"];
 const POT_GET_VOLUME: usize = 0x5000;
 const POT_SET_VOLUME: usize = 0x5001;
 
-const UIA_CACHE_TTL: Duration = Duration::from_secs(15);
-const UIA_MISS_COOLDOWN: Duration = Duration::from_secs(4);
-const WAKE_COOLDOWN: Duration = Duration::from_secs(10);
+const UIA_CACHE_TTL: Duration = Duration::from_secs(120);
+const UIA_MISS_COOLDOWN: Duration = Duration::from_secs(8);
+const UIA_STALE_COOLDOWN: Duration = Duration::from_millis(500);
+const WAKE_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectSource {
@@ -65,12 +67,14 @@ struct CachedUiaTarget {
     min: f64,
     max: f64,
     cached_at: Instant,
-    range_works: Option<bool>,
 }
 
 pub struct DirectVolumeDriver {
     uia: Option<IUIAutomation>,
+    slider_cond: Option<IUIAutomationCondition>,
+    button_cond: Option<IUIAutomationCondition>,
     cached: Option<CachedUiaTarget>,
+    range_works_by_app: HashMap<String, bool>,
     last_wake: HashMap<isize, Instant>,
     last_miss: Option<(String, Instant)>,
     last_nonzero: HashMap<isize, f32>,
@@ -80,7 +84,10 @@ impl DirectVolumeDriver {
     pub fn new() -> Self {
         Self {
             uia: None,
+            slider_cond: None,
+            button_cond: None,
             cached: None,
+            range_works_by_app: HashMap::new(),
             last_wake: HashMap::new(),
             last_miss: None,
             last_nonzero: HashMap::new(),
@@ -289,17 +296,38 @@ impl DirectVolumeDriver {
         None
     }
 
-    fn ensure_uia(&mut self) -> Option<IUIAutomation> {
-        if let Some(ref uia) = self.uia {
-            return Some(uia.clone());
+    fn ensure_uia(&mut self) -> Option<(IUIAutomation, IUIAutomationCondition, IUIAutomationCondition)> {
+        if let (Some(ref uia), Some(ref sc), Some(ref bc)) =
+            (&self.uia, &self.slider_cond, &self.button_cond)
+        {
+            return Some((uia.clone(), sc.clone(), bc.clone()));
         }
         let created: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()? };
+        let slider_var = make_i32_variant(UIA_SliderControlTypeId.0);
+        let button_var = make_i32_variant(UIA_ButtonControlTypeId.0);
+        let sc = unsafe {
+            created
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &slider_var)
+                .ok()?
+        };
+        let bc = unsafe {
+            created
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &button_var)
+                .ok()?
+        };
         self.uia = Some(created.clone());
-        Some(created)
+        self.slider_cond = Some(sc.clone());
+        self.button_cond = Some(bc.clone());
+        Some((created, sc, bc))
     }
 
-    fn ensure_target(&mut self, target_pid: Option<u32>, app_name: &str) -> Option<&mut CachedUiaTarget> {
+    fn ensure_target(
+        &mut self,
+        target_pid: Option<u32>,
+        app_name: &str,
+        force_now: bool,
+    ) -> Option<&mut CachedUiaTarget> {
         let cache_valid = self.cached.as_ref().is_some_and(|c| {
             c.app_name.eq_ignore_ascii_case(app_name)
                 && c.cached_at.elapsed() < UIA_CACHE_TTL
@@ -311,15 +339,25 @@ impl DirectVolumeDriver {
         }
         self.cached = None;
 
-        if let Some((ref missed_app, at)) = self.last_miss {
-            if missed_app.eq_ignore_ascii_case(app_name) && at.elapsed() < UIA_MISS_COOLDOWN {
-                return None;
+        if !force_now {
+            if let Some((ref missed_app, at)) = self.last_miss {
+                if missed_app.eq_ignore_ascii_case(app_name) && at.elapsed() < UIA_MISS_COOLDOWN {
+                    return None;
+                }
             }
         }
 
         let (hwnd, pid) = find_player_window(target_pid, app_name)?;
-        let uia = self.ensure_uia()?;
-        let discovered = discover_uia_controls(&uia, hwnd, pid, app_name, &mut self.last_wake);
+        let (uia, slider_cond, button_cond) = self.ensure_uia()?;
+        let discovered = discover_uia_controls(
+            &uia,
+            &slider_cond,
+            &button_cond,
+            hwnd,
+            pid,
+            app_name,
+            &mut self.last_wake,
+        );
         match discovered {
             Some(target) => {
                 self.last_miss = None;
@@ -335,11 +373,18 @@ impl DirectVolumeDriver {
 
     fn read_uia(&mut self, target_pid: Option<u32>, app_name: &str) -> Option<DirectState> {
         let (hwnd, read_res) = {
-            let target = self.ensure_target(target_pid, app_name)?;
+            let target = self.ensure_target(target_pid, app_name, false)?;
             (target.hwnd, read_cached_state(target))
         };
         if read_res.is_none() {
+            // Delay re-scan slightly so fullscreen/page transitions (e.g. Liner 'F') never stutter
             self.cached = None;
+            self.last_miss = Some((
+                app_name.to_string(),
+                Instant::now()
+                    .checked_sub(UIA_MISS_COOLDOWN.saturating_sub(UIA_STALE_COOLDOWN))
+                    .unwrap_or_else(Instant::now),
+            ));
             return None;
         }
         let (lvl, muted) = read_res?;
@@ -360,67 +405,75 @@ impl DirectVolumeDriver {
         level: f32,
     ) -> Option<DirectState> {
         let frac = clamp_volume(level);
-        let (hwnd, range_works, min_v, max_v, range, slider) = {
-            let target = self.ensure_target(target_pid, app_name)?;
-            (
-                target.hwnd,
-                target.range_works,
-                target.min,
-                target.max,
-                target.range.clone(),
-                target.slider.clone(),
-            )
-        };
-        let before = read_range_norm(&range, min_v, max_v);
+        let app_key = app_name.trim().to_ascii_lowercase();
+        for attempt in 0..2 {
+            let force_now = attempt == 0;
+            let (hwnd, min_v, max_v, range, slider) = {
+                let target = self.ensure_target(target_pid, app_name, force_now)?;
+                (
+                    target.hwnd,
+                    target.min,
+                    target.max,
+                    target.range.clone(),
+                    target.slider.clone(),
+                )
+            };
+            let range_works = self.range_works_by_app.get(&app_key).copied();
+            let before = if range_works == Some(false) {
+                None
+            } else {
+                read_range_norm(&range, min_v, max_v)
+            };
 
-        let target_val = min_v + (max_v - min_v) * (frac as f64);
-        let mut applied_via_range = false;
-        if range_works != Some(false) {
-            let ok = unsafe { range.SetValue(target_val).is_ok() };
-            if ok {
-                if range_works == Some(true) {
-                    applied_via_range = true;
-                } else {
-                    thread::sleep(Duration::from_millis(55));
-                    if let Some(after) = read_range_norm(&range, min_v, max_v) {
-                        let moved = before.is_some_and(|b| (after - b).abs() >= 0.005);
-                        if moved && (after - frac).abs() <= 0.035 {
-                            applied_via_range = true;
-                            if let Some(ref mut c) = self.cached {
-                                c.range_works = Some(true);
-                            }
-                        } else if before.is_some_and(|b| (frac - b).abs() >= 0.02) {
-                            // Custom React/Radix slider ignores UIA SetValue; switch to background click
-                            if let Some(ref mut c) = self.cached {
-                                c.range_works = Some(false);
+            let target_val = min_v + (max_v - min_v) * (frac as f64);
+            let mut applied_via_range = false;
+            if range_works != Some(false) {
+                let ok = unsafe { range.SetValue(target_val).is_ok() };
+                if ok {
+                    if range_works == Some(true) {
+                        applied_via_range = true;
+                    } else {
+                        thread::sleep(Duration::from_millis(45));
+                        if let Some(after) = read_range_norm(&range, min_v, max_v) {
+                            let moved = before.is_some_and(|b| (after - b).abs() >= 0.005);
+                            if moved && (after - frac).abs() <= 0.035 {
+                                applied_via_range = true;
+                                self.range_works_by_app.insert(app_key.clone(), true);
+                            } else if before.is_some_and(|b| (frac - b).abs() >= 0.02) {
+                                // Custom React/Radix slider ignores UIA SetValue; remember per app
+                                self.range_works_by_app.insert(app_key.clone(), false);
                             }
                         }
                     }
+                } else {
+                    // Element may have been unmounted during view transition (e.g. Liner 'F'); retry discovery once
+                    self.cached = None;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    self.range_works_by_app.insert(app_key.clone(), false);
                 }
-            } else if let Some(ref mut c) = self.cached {
-                c.range_works = Some(false);
             }
-        }
 
-        if !applied_via_range {
-            if !click_slider_background(hwnd, &slider, frac) {
+            if !applied_via_range && !click_slider_background(hwnd, &slider, frac) {
                 self.cached = None;
+                if attempt == 0 {
+                    // Element likely unmounted during view switch (e.g. Liner 'F'); re-acquire once
+                    continue;
+                }
                 return None;
             }
-            thread::sleep(Duration::from_millis(35));
-        }
 
-        let muted = read_range_norm(&range, min_v, max_v)
-            .map(|v| v <= 0.001)
-            .unwrap_or(frac <= 0.001);
-        if frac > 0.01 {
-            self.last_nonzero.insert(hwnd as isize, frac);
+            if frac > 0.01 {
+                self.last_nonzero.insert(hwnd as isize, frac);
+            }
+            return Some(DirectState {
+                level: frac,
+                muted: frac <= 0.001,
+                source: DirectSource::Ui,
+            });
         }
-        Some(DirectState {
-            level: frac,
-            muted,
-            source: DirectSource::Ui,
-        })
+        None
     }
 
     fn toggle_mute_uia(
@@ -429,7 +482,7 @@ impl DirectVolumeDriver {
         app_name: &str,
     ) -> Option<DirectState> {
         let (hwnd, cur_lvl, cur_muted, mute_btn_opt) = {
-            let target = self.ensure_target(target_pid, app_name)?;
+            let target = self.ensure_target(target_pid, app_name, true)?;
             let (lvl, muted) = read_cached_state(target)?;
             (target.hwnd, lvl, muted, target.mute_btn.clone())
         };
@@ -439,7 +492,7 @@ impl DirectVolumeDriver {
                 unsafe { btn.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
             {
                 if unsafe { inv.Invoke().is_ok() } {
-                    thread::sleep(Duration::from_millis(55));
+                    thread::sleep(Duration::from_millis(45));
                     let next = self
                         .cached
                         .as_ref()
@@ -605,28 +658,39 @@ fn click_slider_background(hwnd: HWND, slider: &IUIAutomationElement, frac: f32)
             return false;
         }
         let lparam = ((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize);
+        let _ = PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, lparam);
         let ok1 = PostMessageW(msg_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam) != 0;
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(8));
         let ok2 = PostMessageW(msg_hwnd, WM_LBUTTONUP, 0, lparam) != 0;
         ok1 && ok2
     }
 }
 
+fn make_i32_variant(v: i32) -> VARIANT {
+    let mut var: VARIANT = unsafe { std::mem::zeroed() };
+    unsafe {
+        var.Anonymous.Anonymous.vt = VT_I4;
+        var.Anonymous.Anonymous.Anonymous.lVal = v;
+    }
+    var
+}
+
 fn discover_uia_controls(
     uia: &IUIAutomation,
+    slider_cond: &IUIAutomationCondition,
+    button_cond: &IUIAutomationCondition,
     hwnd: HWND,
     pid: u32,
     app_name: &str,
     last_wake: &mut HashMap<isize, Instant>,
 ) -> Option<CachedUiaTarget> {
     unsafe {
-        let cond = uia.CreateTrueCondition().ok()?;
         let mut root = uia.ElementFromHandle(WinHWND(hwnd as isize)).ok()?;
-        let mut arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
-        let mut count = arr.Length().unwrap_or(0);
+        let mut sliders = root.FindAll(TreeScope_Descendants, slider_cond).ok()?;
+        let mut sl_count = sliders.Length().unwrap_or(0);
 
         // Electron/Chromium keeps its web accessibility tree dormant until a client sends WM_GETOBJECT
-        if count <= 14 {
+        if sl_count == 0 {
             let key = hwnd as isize;
             let should_wake = last_wake
                 .get(&key)
@@ -646,44 +710,62 @@ fn discover_uia_controls(
                 );
                 thread::sleep(Duration::from_millis(220));
                 root = uia.ElementFromHandle(WinHWND(hwnd as isize)).ok()?;
-                arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
-                count = arr.Length().unwrap_or(0);
+                sliders = root.FindAll(TreeScope_Descendants, slider_cond).ok()?;
+                sl_count = sliders.Length().unwrap_or(0);
             }
         }
 
-        let mut found_slider: Option<(IUIAutomationElement, IUIAutomationRangeValuePattern, f64, f64)> =
+        // Filtered Slider query returns only player sliders even on 2000+ node browse/playlist pages
+        let mut found_slider: Option<(IUIAutomationElement, IUIAutomationRangeValuePattern, f64, f64, bool)> =
             None;
-        let mut found_mute: Option<IUIAutomationElement> = None;
+        for i in 0..sl_count {
+            let Ok(el) = sliders.GetElement(i) else {
+                continue;
+            };
+            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let aid = el
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            if !is_volume_slider_label(&name, &aid) {
+                continue;
+            }
+            let Ok(range) =
+                el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            else {
+                continue;
+            };
+            let min_v = range.CurrentMinimum().unwrap_or(0.0);
+            let max_v = range.CurrentMaximum().unwrap_or(100.0);
+            let ro = range
+                .CurrentIsReadOnly()
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            if ro || max_v <= min_v {
+                continue;
+            }
+            let has_rect = el
+                .CurrentBoundingRectangle()
+                .is_ok_and(|rc| (rc.right - rc.left) >= 20 || (rc.bottom - rc.top) >= 20);
+            if has_rect {
+                found_slider = Some((el, range, min_v, max_v, true));
+                break;
+            }
+            if found_slider.is_none() {
+                found_slider = Some((el, range, min_v, max_v, false));
+            }
+        }
 
-        for i in 0..count.min(400) {
-            let Ok(el) = arr.GetElement(i) else {
-                continue;
-            };
-            let Ok(ct) = el.CurrentControlType() else {
-                continue;
-            };
-            if ct == UIA_SliderControlTypeId && found_slider.is_none() {
-                let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-                let aid = el
-                    .CurrentAutomationId()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                if is_volume_slider_label(&name, &aid) {
-                    if let Ok(range) = el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(
-                        UIA_RangeValuePatternId,
-                    ) {
-                        let min_v = range.CurrentMinimum().unwrap_or(0.0);
-                        let max_v = range.CurrentMaximum().unwrap_or(100.0);
-                        let ro = range
-                            .CurrentIsReadOnly()
-                            .map(|b| b.as_bool())
-                            .unwrap_or(false);
-                        if !ro && max_v > min_v {
-                            found_slider = Some((el, range, min_v, max_v));
-                        }
-                    }
-                }
-            } else if ct == UIA_ButtonControlTypeId && found_mute.is_none() {
+        let (slider, range, min, max, _) = found_slider?;
+
+        // Filtered Button query finds the mute button without ever pulling Text/Group/Image nodes
+        let mut found_mute: Option<IUIAutomationElement> = None;
+        if let Ok(buttons) = root.FindAll(TreeScope_Descendants, button_cond) {
+            let btn_count = buttons.Length().unwrap_or(0);
+            for i in 0..btn_count {
+                let Ok(el) = buttons.GetElement(i) else {
+                    continue;
+                };
                 let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
                 let aid = el
                     .CurrentAutomationId()
@@ -691,14 +773,11 @@ fn discover_uia_controls(
                     .unwrap_or_default();
                 if is_mute_button_label(&name, &aid) {
                     found_mute = Some(el);
+                    break;
                 }
-            }
-            if found_slider.is_some() && found_mute.is_some() {
-                break;
             }
         }
 
-        let (slider, range, min, max) = found_slider?;
         Some(CachedUiaTarget {
             hwnd,
             pid,
@@ -709,7 +788,6 @@ fn discover_uia_controls(
             min,
             max,
             cached_at: Instant::now(),
-            range_works: None,
         })
     }
 }

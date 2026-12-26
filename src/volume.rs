@@ -1,7 +1,7 @@
 use crate::media::process_friendly_app;
 use crate::player_volume::{DirectSource, DirectVolumeDriver};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,8 +36,8 @@ impl VolumeBackend {
 }
 
 enum VolCmd {
-    Set(f32),
-    ToggleMute,
+    Set(u64, f32),
+    ToggleMute(u64),
     SetTarget { pid: Option<u32>, app_name: String },
 }
 
@@ -45,6 +45,7 @@ pub struct VolumeController {
     level_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     backend: Arc<AtomicU8>,
+    cmd_seq: Arc<AtomicU64>,
     tx: mpsc::Sender<VolCmd>,
 }
 
@@ -66,19 +67,22 @@ impl VolumeController {
         let level_bits = Arc::new(AtomicU32::new(0.5f32.to_bits()));
         let muted = Arc::new(AtomicBool::new(false));
         let backend = Arc::new(AtomicU8::new(VolumeBackend::Master as u8));
+        let cmd_seq = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel();
 
         let lb = Arc::clone(&level_bits);
         let mt = Arc::clone(&muted);
         let bk = Arc::clone(&backend);
+        let sq = Arc::clone(&cmd_seq);
         let _ = thread::Builder::new()
             .name("pulsescope-volume".to_string())
-            .spawn(move || worker_loop(lb, mt, bk, rx));
+            .spawn(move || worker_loop(lb, mt, bk, sq, rx));
 
         Self {
             level_bits,
             muted,
             backend,
+            cmd_seq,
             tx,
         }
     }
@@ -103,9 +107,10 @@ impl VolumeController {
     pub fn set_level(&self, level: f32) -> (f32, bool) {
         let clamped = clamp_volume(level);
         let new_mute = clamped <= 0.001;
+        let seq = self.cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.level_bits.store(clamped.to_bits(), Ordering::Release);
         self.muted.store(new_mute, Ordering::Release);
-        let _ = self.tx.send(VolCmd::Set(clamped));
+        let _ = self.tx.send(VolCmd::Set(seq, clamped));
         (clamped, new_mute)
     }
 
@@ -119,17 +124,19 @@ impl VolumeController {
         } else {
             is_muted
         };
+        let seq = self.cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.level_bits.store(next.to_bits(), Ordering::Release);
         self.muted.store(new_mute, Ordering::Release);
-        let _ = self.tx.send(VolCmd::Set(next));
+        let _ = self.tx.send(VolCmd::Set(seq, next));
         (next, new_mute)
     }
 
     pub fn toggle_mute(&self) -> (f32, bool) {
         let cur = clamp_volume(f32::from_bits(self.level_bits.load(Ordering::Acquire)));
         let next_m = !self.muted.load(Ordering::Acquire);
+        let seq = self.cmd_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.muted.store(next_m, Ordering::Release);
-        let _ = self.tx.send(VolCmd::ToggleMute);
+        let _ = self.tx.send(VolCmd::ToggleMute(seq));
         (cur, next_m)
     }
 }
@@ -235,15 +242,19 @@ fn sync_current(
     level_bits: &AtomicU32,
     muted: &AtomicBool,
     backend: &AtomicU8,
+    cmd_seq: &AtomicU64,
+    seen_seq: u64,
 ) -> bool {
     if let Some(st) = direct.read(target_pid, target_app) {
-        level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
-        muted.store(st.muted, Ordering::Release);
         let b = match st.source {
             DirectSource::Api => VolumeBackend::PlayerApi,
             DirectSource::Ui => VolumeBackend::PlayerUi,
         };
         backend.store(b as u8, Ordering::Release);
+        if cmd_seq.load(Ordering::Acquire) == seen_seq {
+            level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+            muted.store(st.muted, Ordering::Release);
+        }
         return true;
     }
     if let Some(ref mgr) = handles.sessions {
@@ -251,9 +262,11 @@ fn sync_current(
             if let Some(first) = list.first() {
                 unsafe {
                     if let (Ok(lvl), Ok(m)) = (first.GetMasterVolume(), first.GetMute()) {
-                        level_bits.store(clamp_volume(lvl).to_bits(), Ordering::Release);
-                        muted.store(m.as_bool(), Ordering::Release);
                         backend.store(VolumeBackend::Mixer as u8, Ordering::Release);
+                        if cmd_seq.load(Ordering::Acquire) == seen_seq {
+                            level_bits.store(clamp_volume(lvl).to_bits(), Ordering::Release);
+                            muted.store(m.as_bool(), Ordering::Release);
+                        }
                         return true;
                     }
                 }
@@ -267,9 +280,11 @@ fn sync_current(
         let Ok(m) = handles.endpoint.GetMute() else {
             return false;
         };
-        level_bits.store(clamp_volume(lvl).to_bits(), Ordering::Release);
-        muted.store(m.as_bool(), Ordering::Release);
         backend.store(VolumeBackend::Master as u8, Ordering::Release);
+        if cmd_seq.load(Ordering::Acquire) == seen_seq {
+            level_bits.store(clamp_volume(lvl).to_bits(), Ordering::Release);
+            muted.store(m.as_bool(), Ordering::Release);
+        }
         true
     }
 }
@@ -282,6 +297,8 @@ fn apply_volume_cmd(
     target_app: &str,
     name_cache: &mut HashMap<u32, String>,
     cmd_set: Option<f32>,
+    applied_seq: u64,
+    cmd_seq: &AtomicU64,
     backend: &AtomicU8,
     level_bits: &AtomicU32,
     muted_out: &AtomicBool,
@@ -291,13 +308,16 @@ fn apply_volume_cmd(
         None => direct.toggle_mute(target_pid, target_app),
     };
     if let Some(st) = direct_res {
-        level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
-        muted_out.store(st.muted, Ordering::Release);
         let b = match st.source {
             DirectSource::Api => VolumeBackend::PlayerApi,
             DirectSource::Ui => VolumeBackend::PlayerUi,
         };
         backend.store(b as u8, Ordering::Release);
+        // Never overwrite a newer optimistic drag/scroll value queued while this command was executing
+        if cmd_seq.load(Ordering::Acquire) == applied_seq {
+            level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+            muted_out.store(st.muted, Ordering::Release);
+        }
         return true;
     }
     if let Some(ref mgr) = handles.sessions {
@@ -314,7 +334,9 @@ fn apply_volume_cmd(
                                 let r2 = s.SetMute(c <= 0.001, std::ptr::null()).is_ok();
                                 any_ok |= r1 && r2;
                             }
-                            muted_out.store(c <= 0.001, Ordering::Release);
+                            if cmd_seq.load(Ordering::Acquire) == applied_seq {
+                                muted_out.store(c <= 0.001, Ordering::Release);
+                            }
                         }
                         None => {
                             let cur_m = list[0].GetMute().map(|b| b.as_bool()).unwrap_or(false);
@@ -322,7 +344,7 @@ fn apply_volume_cmd(
                             for s in &list {
                                 any_ok |= s.SetMute(nm, std::ptr::null()).is_ok();
                             }
-                            if any_ok {
+                            if any_ok && cmd_seq.load(Ordering::Acquire) == applied_seq {
                                 muted_out.store(nm, Ordering::Release);
                             }
                         }
@@ -343,7 +365,9 @@ fn apply_volume_cmd(
                     .SetMasterVolumeLevelScalar(c, std::ptr::null())
                     .is_ok();
                 let r2 = handles.endpoint.SetMute(c <= 0.001, std::ptr::null()).is_ok();
-                muted_out.store(c <= 0.001, Ordering::Release);
+                if cmd_seq.load(Ordering::Acquire) == applied_seq {
+                    muted_out.store(c <= 0.001, Ordering::Release);
+                }
                 r1 && r2
             }
             None => {
@@ -354,7 +378,7 @@ fn apply_volume_cmd(
                     .unwrap_or(false);
                 let nm = !cur_m;
                 let ok = handles.endpoint.SetMute(nm, std::ptr::null()).is_ok();
-                if ok {
+                if ok && cmd_seq.load(Ordering::Acquire) == applied_seq {
                     muted_out.store(nm, Ordering::Release);
                 }
                 ok
@@ -367,6 +391,7 @@ fn worker_loop(
     level_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     backend: Arc<AtomicU8>,
+    cmd_seq: Arc<AtomicU64>,
     rx: mpsc::Receiver<VolCmd>,
 ) {
     unsafe {
@@ -381,6 +406,7 @@ fn worker_loop(
     let mut last_cmd_at: Option<Instant> = None;
 
     if let Some(ref h) = handles {
+        let seen = cmd_seq.load(Ordering::Acquire);
         sync_current(
             h,
             &mut direct,
@@ -390,6 +416,8 @@ fn worker_loop(
             &level_bits,
             &muted,
             &backend,
+            &cmd_seq,
+            seen,
         );
     }
 
@@ -400,11 +428,11 @@ fn worker_loop(
         }
         match rx.recv_timeout(Duration::from_millis(1_500)) {
             Ok(first_cmd) => {
-                let mut latest_vol: Option<Option<f32>> = None; // Some(Some(lvl)) = Set, Some(None) = ToggleMute
+                let mut latest_vol: Option<(u64, Option<f32>)> = None;
                 let mut target_changed = false;
                 let mut queue_cmd = |cmd: VolCmd| match cmd {
-                    VolCmd::Set(lvl) => latest_vol = Some(Some(lvl)),
-                    VolCmd::ToggleMute => latest_vol = Some(None),
+                    VolCmd::Set(seq, lvl) => latest_vol = Some((seq, Some(lvl))),
+                    VolCmd::ToggleMute(seq) => latest_vol = Some((seq, None)),
                     VolCmd::SetTarget { pid, app_name } => {
                         if pid != target_pid || !app_name.eq_ignore_ascii_case(&target_app) {
                             target_pid = pid;
@@ -424,7 +452,7 @@ fn worker_loop(
                     handles = open_audio();
                 }
                 if let Some(ref h) = handles {
-                    if let Some(cmd_opt) = latest_vol {
+                    if let Some((seq, cmd_opt)) = latest_vol {
                         last_cmd_at = Some(Instant::now());
                         if !apply_volume_cmd(
                             h,
@@ -433,14 +461,17 @@ fn worker_loop(
                             &target_app,
                             &mut name_cache,
                             cmd_opt,
+                            seq,
+                            &cmd_seq,
                             &backend,
                             &level_bits,
                             &muted,
                         ) {
                             handles = open_audio();
                         }
-                    } else if target_changed
-                        && !sync_current(
+                    } else if target_changed {
+                        let seen = cmd_seq.load(Ordering::Acquire);
+                        if !sync_current(
                             h,
                             &mut direct,
                             target_pid,
@@ -449,19 +480,22 @@ fn worker_loop(
                             &level_bits,
                             &muted,
                             &backend,
-                        )
-                    {
-                        handles = open_audio();
+                            &cmd_seq,
+                            seen,
+                        ) {
+                            handles = open_audio();
+                        }
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let allow_poll = last_cmd_at
-                    .map(|t| t.elapsed() >= Duration::from_millis(450))
+                    .map(|t| t.elapsed() >= Duration::from_millis(900))
                     .unwrap_or(true);
                 if !allow_poll {
                     continue;
                 }
+                let seen = cmd_seq.load(Ordering::Acquire);
                 if let Some(ref h) = handles {
                     if !sync_current(
                         h,
@@ -472,6 +506,8 @@ fn worker_loop(
                         &level_bits,
                         &muted,
                         &backend,
+                        &cmd_seq,
+                        seen,
                     ) {
                         handles = open_audio();
                     }
@@ -487,6 +523,8 @@ fn worker_loop(
                             &level_bits,
                             &muted,
                             &backend,
+                            &cmd_seq,
+                            seen,
                         );
                     }
                 }

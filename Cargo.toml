@@ -1,6 +1,6 @@
 [package]
 name = "pulsescope"
-version = "0.49.3"
+version = "0.49.4"
 edition = "2021"
 description = "Lightweight high-refresh-rate Windows system audio visualizer (WASAPI loopback + FFT + SMTC)"
 
@@ -24,6 +24,8 @@ windows = { version = "0.54", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_UI_Accessibility",
 ] }
 windows-sys = { version = "0.59", features = [
