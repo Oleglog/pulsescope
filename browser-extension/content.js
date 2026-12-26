@@ -146,6 +146,45 @@
     input.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
+  function clickRoleSlider(slider, frac) {
+    const rect = slider.getBoundingClientRect();
+    if (!rect || (rect.width < 12 && rect.height < 12)) return false;
+    const f = Math.max(0, Math.min(1, frac));
+    const vertical = rect.height > rect.width * 2;
+    const cx = vertical ? rect.left + rect.width / 2 : rect.left + 1 + (rect.width - 2) * f;
+    const cy = vertical ? rect.bottom - 1 - (rect.height - 2) * f : rect.top + rect.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    slider.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerId: 1, pointerType: "mouse" }));
+    slider.dispatchEvent(new MouseEvent("mousedown", opts));
+    slider.dispatchEvent(new PointerEvent("pointerup", { ...opts, buttons: 0, pointerId: 1, pointerType: "mouse" }));
+    slider.dispatchEvent(new MouseEvent("mouseup", { ...opts, buttons: 0 }));
+    slider.dispatchEvent(new MouseEvent("click", { ...opts, buttons: 0 }));
+    return true;
+  }
+
+  function findCustomVolumeSlider() {
+    return document.querySelector(
+      '[role="slider"][aria-label*="громк" i], [role="slider"][aria-label*="volume" i], [data-testid="volume-bar"] [role="slider"]'
+    );
+  }
+
+  function findMuteButton() {
+    return document.querySelector(
+      'button[data-a-target="player-mute-unmute-button"], button[data-testid="volume-bar-toggle-mute-button"], button[aria-label*="выключить звук" i], button[aria-label*="включить звук" i], button[aria-label*="без звука" i], button[aria-label*="mute" i], button[aria-label*="unmute" i]'
+    );
+  }
+
+  function readRoleSliderFrac(slider) {
+    if (!slider) return null;
+    const now = Number(slider.getAttribute("aria-valuenow"));
+    const min = Number(slider.getAttribute("aria-valuemin") || 0);
+    const max = Number(slider.getAttribute("aria-valuemax") || 100);
+    if (!Number.isFinite(now) || !Number.isFinite(min) || !Number.isFinite(max) || max <= min) {
+      return null;
+    }
+    return Math.max(0, Math.min(1, (now - min) / (max - min)));
+  }
+
   function applyCommand(cmd, media) {
     if (!cmd || typeof cmd.seq !== "number" || cmd.seq <= lastAckSeq) {
       return;
@@ -197,13 +236,23 @@
         if (slider instanceof HTMLInputElement) {
           const max = Number(slider.max || 1);
           setReactRangeValue(slider, max > 2 ? Math.round(v * max) : v);
+        } else {
+          const roleSlider = findCustomVolumeSlider();
+          if (roleSlider instanceof HTMLElement) {
+            clickRoleSlider(roleSlider, v);
+          }
         }
         if (media) {
           media.volume = v;
         }
       }
       if (typeof cmd.set_muted === "boolean" && media) {
-        media.muted = cmd.set_muted;
+        const muteBtn = findMuteButton();
+        if (media.muted !== cmd.set_muted && muteBtn instanceof HTMLElement) {
+          muteBtn.click();
+        } else {
+          media.muted = cmd.set_muted;
+        }
       }
     }
 
@@ -241,7 +290,14 @@
       return;
     }
     const isPlaying = Boolean(media && !media.paused && !media.ended && media.readyState > 0);
-    const vol = IS_YT && ytState ? ytState.volume : media ? media.volume : 1;
+    const customFrac = !IS_YT && !IS_TWITCH ? readRoleSliderFrac(findCustomVolumeSlider()) : null;
+    const vol = IS_YT && ytState
+      ? ytState.volume
+      : customFrac !== null
+        ? customFrac
+        : media
+          ? media.volume
+          : 1;
     const muted = IS_YT && ytState ? ytState.muted : media ? media.muted : false;
     const rep = readRepeatMode(media);
 

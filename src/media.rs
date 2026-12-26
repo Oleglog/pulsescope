@@ -229,6 +229,9 @@ pub fn friendly_app_name(aumid: &str) -> String {
         ("yandexmusic", "Яндекс Музыка"),
         ("yandex.music", "Яндекс Музыка"),
         ("yandex music", "Яндекс Музыка"),
+        ("youtube music", "YouTube Music"),
+        ("youtubemusic", "YouTube Music"),
+        ("pear desktop", "YouTube Music"),
         ("liner", "Liner"),
         ("thorium", "Thorium"),
         ("chrome", "Chrome"),
@@ -240,6 +243,9 @@ pub fn friendly_app_name(aumid: &str) -> String {
         ("telegram", "Telegram"),
         ("discord", "Discord"),
         ("vlc", "VLC"),
+        ("potplayer", "PotPlayer"),
+        ("mpc-hc", "MPC-HC"),
+        ("mpv", "mpv"),
         ("foobar2000", "foobar2000"),
         ("aimp", "AIMP"),
         ("zune", "Media Player"),
@@ -374,6 +380,7 @@ pub fn is_music_player(app_name: &str) -> bool {
         app_name.trim().to_lowercase().as_str(),
         "spotify"
             | "яндекс музыка"
+            | "youtube music"
             | "liner"
             | "apple music"
             | "itunes"

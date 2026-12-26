@@ -11,6 +11,7 @@ mod joker;
 mod lyrics;
 mod media;
 mod music_ai;
+mod player_volume;
 mod render;
 mod scene_pack;
 mod scenes;

@@ -33,7 +33,7 @@ use crate::theme::{
 };
 use crate::track_intel::{normalize_track_key, TrackGuidance, TrackMemoryStore};
 use crate::vad::LiveVadMonitor;
-use crate::volume::VolumeController;
+use crate::volume::{VolumeBackend, VolumeController};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -2463,10 +2463,18 @@ unsafe fn present_widget(hwnd: HWND) {
         let active_br = state.active_bridge();
         let src_hud_owned = if let Some(ref b) = active_br {
             Some(b.site.clone())
-        } else if state.volume.is_per_app() && !state.media_info.app_name.is_empty() {
-            Some(state.media_info.app_name.clone())
         } else {
-            None
+            match state.volume.backend() {
+                VolumeBackend::PlayerApi | VolumeBackend::PlayerUi
+                    if !state.media_info.app_name.is_empty() =>
+                {
+                    Some(format!("{} · Плеер", state.media_info.app_name))
+                }
+                VolumeBackend::Mixer if !state.media_info.app_name.is_empty() => {
+                    Some(format!("{} · Микшер", state.media_info.app_name))
+                }
+                _ => Some("Система".to_string()),
+            }
         };
         let src_hud_opt = src_hud_owned.as_deref();
         let show_rep_now =

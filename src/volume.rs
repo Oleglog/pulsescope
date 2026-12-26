@@ -1,6 +1,7 @@
 use crate::media::process_friendly_app;
+use crate::player_volume::{DirectSource, DirectVolumeDriver};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +15,26 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VolumeBackend {
+    Master = 0,
+    Mixer = 1,
+    PlayerApi = 2,
+    PlayerUi = 3,
+}
+
+impl VolumeBackend {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Mixer,
+            2 => Self::PlayerApi,
+            3 => Self::PlayerUi,
+            _ => Self::Master,
+        }
+    }
+}
+
 enum VolCmd {
     Set(f32),
     ToggleMute,
@@ -23,7 +44,7 @@ enum VolCmd {
 pub struct VolumeController {
     level_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
-    is_per_app: Arc<AtomicBool>,
+    backend: Arc<AtomicU8>,
     tx: mpsc::Sender<VolCmd>,
 }
 
@@ -44,20 +65,20 @@ impl VolumeController {
     pub fn start() -> Self {
         let level_bits = Arc::new(AtomicU32::new(0.5f32.to_bits()));
         let muted = Arc::new(AtomicBool::new(false));
-        let is_per_app = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(AtomicU8::new(VolumeBackend::Master as u8));
         let (tx, rx) = mpsc::channel();
 
         let lb = Arc::clone(&level_bits);
         let mt = Arc::clone(&muted);
-        let pa = Arc::clone(&is_per_app);
+        let bk = Arc::clone(&backend);
         let _ = thread::Builder::new()
             .name("pulsescope-volume".to_string())
-            .spawn(move || worker_loop(lb, mt, pa, rx));
+            .spawn(move || worker_loop(lb, mt, bk, rx));
 
         Self {
             level_bits,
             muted,
-            is_per_app,
+            backend,
             tx,
         }
     }
@@ -75,8 +96,8 @@ impl VolumeController {
         (lvl, m)
     }
 
-    pub fn is_per_app(&self) -> bool {
-        self.is_per_app.load(Ordering::Acquire)
+    pub fn backend(&self) -> VolumeBackend {
+        VolumeBackend::from_u8(self.backend.load(Ordering::Acquire))
     }
 
     pub fn set_level(&self, level: f32) -> (f32, bool) {
@@ -204,15 +225,27 @@ fn collect_target_sessions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_current(
     handles: &AudioHandles,
+    direct: &mut DirectVolumeDriver,
     target_pid: Option<u32>,
     target_app: &str,
     name_cache: &mut HashMap<u32, String>,
     level_bits: &AtomicU32,
     muted: &AtomicBool,
-    is_per_app: &AtomicBool,
+    backend: &AtomicU8,
 ) -> bool {
+    if let Some(st) = direct.read(target_pid, target_app) {
+        level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+        muted.store(st.muted, Ordering::Release);
+        let b = match st.source {
+            DirectSource::Api => VolumeBackend::PlayerApi,
+            DirectSource::Ui => VolumeBackend::PlayerUi,
+        };
+        backend.store(b as u8, Ordering::Release);
+        return true;
+    }
     if let Some(ref mgr) = handles.sessions {
         if let Some(list) = collect_target_sessions(mgr, target_pid, target_app, name_cache) {
             if let Some(first) = list.first() {
@@ -220,7 +253,7 @@ fn sync_current(
                     if let (Ok(lvl), Ok(m)) = (first.GetMasterVolume(), first.GetMute()) {
                         level_bits.store(clamp_volume(lvl).to_bits(), Ordering::Release);
                         muted.store(m.as_bool(), Ordering::Release);
-                        is_per_app.store(true, Ordering::Release);
+                        backend.store(VolumeBackend::Mixer as u8, Ordering::Release);
                         return true;
                     }
                 }
@@ -236,24 +269,41 @@ fn sync_current(
         };
         level_bits.store(clamp_volume(lvl).to_bits(), Ordering::Release);
         muted.store(m.as_bool(), Ordering::Release);
-        is_per_app.store(false, Ordering::Release);
+        backend.store(VolumeBackend::Master as u8, Ordering::Release);
         true
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_volume_cmd(
     handles: &AudioHandles,
+    direct: &mut DirectVolumeDriver,
     target_pid: Option<u32>,
     target_app: &str,
     name_cache: &mut HashMap<u32, String>,
     cmd_set: Option<f32>,
-    is_per_app: &AtomicBool,
+    backend: &AtomicU8,
+    level_bits: &AtomicU32,
     muted_out: &AtomicBool,
 ) -> bool {
+    let direct_res = match cmd_set {
+        Some(lvl) => direct.set_level(target_pid, target_app, lvl),
+        None => direct.toggle_mute(target_pid, target_app),
+    };
+    if let Some(st) = direct_res {
+        level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+        muted_out.store(st.muted, Ordering::Release);
+        let b = match st.source {
+            DirectSource::Api => VolumeBackend::PlayerApi,
+            DirectSource::Ui => VolumeBackend::PlayerUi,
+        };
+        backend.store(b as u8, Ordering::Release);
+        return true;
+    }
     if let Some(ref mgr) = handles.sessions {
         if let Some(list) = collect_target_sessions(mgr, target_pid, target_app, name_cache) {
             if !list.is_empty() {
-                is_per_app.store(true, Ordering::Release);
+                backend.store(VolumeBackend::Mixer as u8, Ordering::Release);
                 let mut any_ok = false;
                 unsafe {
                     match cmd_set {
@@ -282,8 +332,8 @@ fn apply_volume_cmd(
             }
         }
     }
-    // Fallback to Windows master volume when no source audio session matches
-    is_per_app.store(false, Ordering::Release);
+    // Fallback to Windows master volume when no direct player control or audio session matches
+    backend.store(VolumeBackend::Master as u8, Ordering::Release);
     unsafe {
         match cmd_set {
             Some(lvl) => {
@@ -316,13 +366,14 @@ fn apply_volume_cmd(
 fn worker_loop(
     level_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
-    is_per_app: Arc<AtomicBool>,
+    backend: Arc<AtomicU8>,
     rx: mpsc::Receiver<VolCmd>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut handles = open_audio();
+    let mut direct = DirectVolumeDriver::new();
     let mut target_pid: Option<u32> = None;
     let mut target_app = String::new();
     let mut name_cache: HashMap<u32, String> = HashMap::new();
@@ -332,12 +383,13 @@ fn worker_loop(
     if let Some(ref h) = handles {
         sync_current(
             h,
+            &mut direct,
             target_pid,
             &target_app,
             &mut name_cache,
             &level_bits,
             &muted,
-            &is_per_app,
+            &backend,
         );
     }
 
@@ -357,6 +409,7 @@ fn worker_loop(
                         if pid != target_pid || !app_name.eq_ignore_ascii_case(&target_app) {
                             target_pid = pid;
                             target_app = app_name;
+                            direct.on_target_changed(&target_app);
                             name_cache.clear();
                             last_cache_clear = Instant::now();
                             target_changed = true;
@@ -375,11 +428,13 @@ fn worker_loop(
                         last_cmd_at = Some(Instant::now());
                         if !apply_volume_cmd(
                             h,
+                            &mut direct,
                             target_pid,
                             &target_app,
                             &mut name_cache,
                             cmd_opt,
-                            &is_per_app,
+                            &backend,
+                            &level_bits,
                             &muted,
                         ) {
                             handles = open_audio();
@@ -387,12 +442,13 @@ fn worker_loop(
                     } else if target_changed
                         && !sync_current(
                             h,
+                            &mut direct,
                             target_pid,
                             &target_app,
                             &mut name_cache,
                             &level_bits,
                             &muted,
-                            &is_per_app,
+                            &backend,
                         )
                     {
                         handles = open_audio();
@@ -401,7 +457,7 @@ fn worker_loop(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let allow_poll = last_cmd_at
-                    .map(|t| t.elapsed() >= Duration::from_millis(300))
+                    .map(|t| t.elapsed() >= Duration::from_millis(450))
                     .unwrap_or(true);
                 if !allow_poll {
                     continue;
@@ -409,12 +465,13 @@ fn worker_loop(
                 if let Some(ref h) = handles {
                     if !sync_current(
                         h,
+                        &mut direct,
                         target_pid,
                         &target_app,
                         &mut name_cache,
                         &level_bits,
                         &muted,
-                        &is_per_app,
+                        &backend,
                     ) {
                         handles = open_audio();
                     }
@@ -423,12 +480,13 @@ fn worker_loop(
                     if let Some(ref h) = handles {
                         sync_current(
                             h,
+                            &mut direct,
                             target_pid,
                             &target_app,
                             &mut name_cache,
                             &level_bits,
                             &muted,
-                            &is_per_app,
+                            &backend,
                         );
                     }
                 }
