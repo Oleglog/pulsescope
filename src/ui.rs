@@ -621,7 +621,7 @@ pub fn set_mode(mode: VizMode) {
     });
 }
 
-const EDGE_SUBTITLE_STAGE_H: i32 = 128;
+const EDGE_SUBTITLE_STAGE_H: i32 = 96;
 
 fn edge_aura_total_height(base_h: i32, subs_active: bool, dpi: i32) -> i32 {
     let rib_max = edge_aura_ribbon_max_h(dpi).max(scale(base_h, dpi));
@@ -2738,28 +2738,30 @@ unsafe fn present_widget(hwnd: HWND) {
                     && state.stt_fade > 0.02;
 
                 if has_lyrics_text || has_bloom || show_edge_stt {
-                    let memes_floor = if edge_memes_on { 46.0 * scale_f } else { 0.0 };
-                    let floor_h = state.edge_aura_h.max(memes_floor);
-                    let sub_bottom_f =
-                        (uh as f32 - floor_h - (6.0 + 4.0 * h_ease) * scale_f).max(36.0 * scale_f);
+                    let collapsed_floor =
+                        (state.edge_aura_h * 0.48).clamp(8.0 * scale_f, 28.0 * scale_f);
+                    let controls_top = edge_aura_top_row_y(h, dpi).0 as f32;
+                    let hovered_floor = (uh as f32 - controls_top + 4.0 * scale_f).max(24.0 * scale_f);
+                    let floor_h = collapsed_floor + (hovered_floor - collapsed_floor) * h_ease;
+                    let sub_bottom_f = (uh as f32 - floor_h).max(24.0 * scale_f);
                     let lyric_max_w = (w - scale(48, dpi)).min(scale(780, dpi)).max(120);
                     let pad_x = (w - lyric_max_w) / 2;
                     let center_x = w as f32 * 0.5;
                     let stt_reserve = if show_edge_stt {
-                        (22.0 + 6.0 * h_ease) * scale_f
+                        (18.0 + 6.0 * h_ease) * scale_f
                     } else {
                         0.0
                     };
-                    let lyrics_bottom_f = (sub_bottom_f - stt_reserve).max(28.0 * scale_f);
-                    let stage_h_f = ((74.0 + 34.0 * h_ease) * scale_f)
-                        .min(lyrics_bottom_f - 4.0 * scale_f)
-                        .max(24.0 * scale_f);
+                    let lyrics_bottom_f = (sub_bottom_f - stt_reserve).max(24.0 * scale_f);
+                    let stage_h_f = ((54.0 + 28.0 * h_ease) * scale_f)
+                        .min(lyrics_bottom_f - 2.0 * scale_f)
+                        .max(20.0 * scale_f);
                     let stage_top = (lyrics_bottom_f - stage_h_f).round().max(0.0) as i32;
                     let clip_y1 = lyrics_bottom_f
                         .round()
                         .clamp(stage_top as f32 + 1.0, h as f32) as i32;
-                    let center_y = stage_top as f32 + (clip_y1 - stage_top) as f32 * 0.48;
-                    let line_gap = ((21.0 + 10.0 * h_ease) * scale_f)
+                    let center_y = stage_top as f32 + (clip_y1 - stage_top) as f32 * 0.52;
+                    let line_gap = ((15.0 + 10.0 * h_ease) * scale_f)
                         .min((clip_y1 - stage_top) as f32 * 0.34);
 
                     if h_ease > 0.02 {
@@ -2781,11 +2783,10 @@ unsafe fn present_widget(hwnd: HWND) {
                         let scrim_top = if has_lyrics_text || has_bloom {
                             (stage_top - scale(4, dpi)).max(0)
                         } else {
-                            (sub_bottom_f - 28.0 * scale_f).round().max(0.0) as i32
+                            (sub_bottom_f - 24.0 * scale_f).round().max(0.0) as i32
                         };
                         let scrim_bot =
-                            (uh as f32 - state.edge_aura_h + 6.0 * scale_f).round().min(h as f32)
-                                as i32;
+                            (uh as f32 - floor_h + 10.0 * scale_f).round().min(h as f32) as i32;
                         draw_edge_subtitle_scrim(
                             pixels,
                             (uw, uh),
@@ -6068,7 +6069,7 @@ mod tests {
         for dpi in [96, 120, 144] {
             let h_no_sub = edge_aura_total_height(30, false, dpi);
             let h_sub = edge_aura_total_height(30, true, dpi);
-            assert!(h_sub > h_no_sub + scale(100, dpi));
+            assert!(h_sub > h_no_sub + scale(80, dpi));
 
             let hit_unhovered = edge_aura_hit_top_y(h_sub, 0.0, 30, dpi);
             let hit_hovered = edge_aura_hit_top_y(h_sub, 1.0, 30, dpi);
