@@ -795,6 +795,77 @@ pub fn active_media_app_name() -> String {
     with_state(|s| s.media_info.app_name.clone()).unwrap_or_default()
 }
 
+pub fn toggle_main_visibility() {
+    let hwnd = main_hwnd();
+    if !hwnd.is_null() {
+        toggle_visibility(hwnd);
+    }
+}
+
+pub fn current_audio_bars_mini() -> [f32; 8] {
+    with_state(|s| {
+        if !s.active_audio && !s.media_info.is_playing {
+            return [0.0; 8];
+        }
+        let bands = &s.analyzer.bands;
+        let step = (bands.len() / 8).max(1);
+        let mut out = [0.0f32; 8];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let start = (i * step).min(bands.len());
+            let end = ((i + 1) * step).min(bands.len());
+            if start < end {
+                let mut sum = 0.0f32;
+                for &v in &bands[start..end] {
+                    sum += v;
+                }
+                *slot = (sum / (end - start) as f32).clamp(0.0, 1.0);
+            }
+        }
+        out
+    })
+    .unwrap_or([0.0; 8])
+}
+
+pub fn current_lyrics_status() -> crate::lyrics::LyricsSourceStatus {
+    with_state(|s| s.lyrics.status()).unwrap_or(crate::lyrics::LyricsSourceStatus::Idle)
+}
+
+pub fn clear_lyrics_cache() -> usize {
+    with_state(|s| s.lyrics.clear_disk_cache()).unwrap_or(0)
+}
+
+pub fn current_lyrics_offsets_list() -> Vec<(String, i32)> {
+    with_state(|s| {
+        s.settings
+            .lyrics_offsets_by_app
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub fn remove_lyrics_offset_for_app(app_key: &str) {
+    with_state(|s| {
+        s.settings.reset_lyrics_offset_for_app(app_key);
+        s.save();
+    });
+}
+
+pub fn open_data_folder() {
+    let dir = AppSettings::default_path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+}
+
+pub fn hero_thumbnail_20(id: &str) -> Option<Vec<(u8, u8, u8, u8)>> {
+    let lib_dir = dancer::dancer_library_dir();
+    dancer::hero_thumbnail_20(id, &lib_dir)
+}
+
 pub fn bridge_status_label() -> String {
     with_state(|s| {
         let (cnt, site, playing) = s.bridge.status_summary();

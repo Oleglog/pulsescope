@@ -449,6 +449,74 @@ fn decode_custom_anim(path: &Path) -> Option<SpriteAnim> {
     frames_to_sprite_anim(vec![Frame::new(rgba)], Some(MAX_CUSTOM_DIM))
 }
 
+fn downsample_anim_thumb_20(anim: &SpriteAnim) -> Option<Vec<(u8, u8, u8, u8)>> {
+    let frame = anim.frames.first()?;
+    if anim.width == 0 || anim.height == 0 || frame.rgba.len() < anim.width * anim.height * 4 {
+        return None;
+    }
+    let out_sz = 20usize;
+    let sw = anim.width as f32;
+    let sh = anim.height as f32;
+    let sc = (out_sz as f32 / sw.max(sh)).min(out_sz as f32 / 1.0);
+    let dw = (sw * sc).round().clamp(1.0, out_sz as f32);
+    let dh = (sh * sc).round().clamp(1.0, out_sz as f32);
+    let ox = (out_sz as f32 - dw) * 0.5;
+    let oy = (out_sz as f32 - dh) * 0.5;
+    let mut out = vec![(0u8, 0u8, 0u8, 0u8); out_sz * out_sz];
+    for y in 0..out_sz {
+        let sy_f = (y as f32 + 0.5 - oy) / sc;
+        if sy_f < 0.0 || sy_f >= sh {
+            continue;
+        }
+        let sy = (sy_f.floor() as usize).min(anim.height - 1);
+        for x in 0..out_sz {
+            let sx_f = (x as f32 + 0.5 - ox) / sc;
+            if sx_f < 0.0 || sx_f >= sw {
+                continue;
+            }
+            let sx = (sx_f.floor() as usize).min(anim.width - 1);
+            let idx = (sy * anim.width + sx) * 4;
+            out[y * out_sz + x] = (
+                frame.rgba[idx],
+                frame.rgba[idx + 1],
+                frame.rgba[idx + 2],
+                frame.rgba[idx + 3],
+            );
+        }
+    }
+    Some(out)
+}
+
+/// Returns a cached-friendly 20x20 straight-RGBA thumbnail of the first frame for a hero ID.
+pub fn hero_thumbnail_20(id: &str, lib_dir: &Path) -> Option<Vec<(u8, u8, u8, u8)>> {
+    if let Some(kind) = DancerKind::from_hero_id(id) {
+        let anim = match kind {
+            DancerKind::Breakdance => builtin_anim(ActiveSprite::Breakdance)?,
+            DancerKind::Combo | DancerKind::Toothless => builtin_anim(ActiveSprite::Toothless)?,
+        };
+        return downsample_anim_thumb_20(anim);
+    }
+    if !is_safe_hero_id(id) {
+        return None;
+    }
+    let dir = hero_dir_in(lib_dir, id);
+    for ext in PACK_EXTS {
+        let p = dir.join(format!("{MAIN_SLOT_NAME}.{ext}"));
+        if !p.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&p).ok()?;
+        let anim = if ext == "gif" {
+            decode_gif(&bytes, Some(48), 1)?
+        } else {
+            let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+            frames_to_sprite_anim(vec![Frame::new(rgba)], Some(48))?
+        };
+        return downsample_anim_thumb_20(&anim);
+    }
+    None
+}
+
 fn resolve_anim_from(
     custom_main: Option<&SpriteAnim>,
     r: SpriteRef,

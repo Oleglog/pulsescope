@@ -297,6 +297,34 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LyricsSourceStatus {
+    #[default]
+    Idle,
+    Searching,
+    Synced,
+    SyncedCached,
+    Plain,
+    PlainCached,
+    NotFound,
+    NotFoundCached,
+}
+
+impl LyricsSourceStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Ожидание трека",
+            Self::Searching => "Поиск в LRCLIB…",
+            Self::Synced => "LRCLIB: синхронно",
+            Self::SyncedCached => "Кэш: синхронно",
+            Self::Plain => "LRCLIB: обычный текст",
+            Self::PlainCached => "Кэш: обычный текст",
+            Self::NotFound => "LRCLIB: не найдено",
+            Self::NotFoundCached => "Кэш: не найдено",
+        }
+    }
+}
+
 struct SharedState {
     enabled: bool,
     desired_raw_key: String,
@@ -308,6 +336,8 @@ struct SharedState {
     active_lyrics: TrackLyrics,
     structure: LyricStructure,
     structure_rev: u64,
+    status: LyricsSourceStatus,
+    clear_cache_rev: u64,
 }
 
 impl Default for SharedState {
@@ -323,6 +353,8 @@ impl Default for SharedState {
             active_lyrics: TrackLyrics::Empty,
             structure: LyricStructure::default(),
             structure_rev: 0,
+            status: LyricsSourceStatus::Idle,
+            clear_cache_rev: 0,
         }
     }
 }
@@ -371,6 +403,11 @@ impl LyricsMonitor {
                 if !same_norm {
                     guard.active_lyrics = TrackLyrics::Empty;
                     guard.structure = LyricStructure::default();
+                    guard.status = if guard.desired_cache_key.is_empty() {
+                        LyricsSourceStatus::Idle
+                    } else {
+                        LyricsSourceStatus::Searching
+                    };
                 } else {
                     guard.structure.track_key = guard.desired_raw_key.clone();
                 }
@@ -379,6 +416,41 @@ impl LyricsMonitor {
                 guard.desired_duration_ms = duration_ms;
             }
         }
+    }
+
+    pub fn status(&self) -> LyricsSourceStatus {
+        self.state
+            .lock()
+            .map(|g| {
+                if !g.enabled || g.desired_cache_key.is_empty() {
+                    LyricsSourceStatus::Idle
+                } else {
+                    g.status
+                }
+            })
+            .unwrap_or(LyricsSourceStatus::Idle)
+    }
+
+    pub fn clear_disk_cache(&self) -> usize {
+        let dir = lyrics_cache_dir();
+        let mut removed = 0usize;
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && fs::remove_file(&p).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        if let Ok(mut g) = self.state.lock() {
+            g.clear_cache_rev = g.clear_cache_rev.wrapping_add(1);
+            if !g.desired_cache_key.is_empty() {
+                g.status = LyricsSourceStatus::Searching;
+            }
+        }
+        removed
     }
 
     pub fn structure_if_changed(&self, last_rev: &mut u64) -> Option<LyricStructure> {
@@ -549,9 +621,17 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
     let mut last_fetched_cache_key = String::new();
     let mut last_fetched_had_dur = false;
     let mut last_fetched_synced = false;
+    let mut last_clear_rev = 0u64;
 
     loop {
-        let req = state.lock().ok().and_then(|g| {
+        let req = state.lock().ok().and_then(|mut g| {
+            if g.clear_cache_rev != last_clear_rev {
+                last_clear_rev = g.clear_cache_rev;
+                cache.clear();
+                last_fetched_cache_key.clear();
+                last_fetched_had_dur = false;
+                last_fetched_synced = false;
+            }
             if !g.enabled || g.desired_cache_key.is_empty() {
                 return None;
             }
@@ -562,6 +642,7 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
             if same_key && !retry_for_dur {
                 None
             } else {
+                g.status = LyricsSourceStatus::Searching;
                 Some((
                     g.desired_raw_key.clone(),
                     g.desired_cache_key.clone(),
@@ -579,6 +660,7 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
         };
 
         let has_dur = dur_ms >= 10_000;
+        let mut from_cache = false;
         let cached_opt = if retry_for_dur {
             None
         } else {
@@ -599,6 +681,7 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
         };
 
         let result_opt = if let Some((lyrics, synced, had_dur)) = cached_opt {
+            from_cache = true;
             Some((lyrics, synced, had_dur))
         } else {
             match fetch_lrclib(&artist, &title, dur_ms) {
@@ -671,9 +754,18 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
                         ..Default::default()
                     },
                 };
+                let status = match (&result, from_cache) {
+                    (TrackLyrics::Synced { .. }, true) => LyricsSourceStatus::SyncedCached,
+                    (TrackLyrics::Synced { .. }, false) => LyricsSourceStatus::Synced,
+                    (TrackLyrics::Plain { .. }, true) => LyricsSourceStatus::PlainCached,
+                    (TrackLyrics::Plain { .. }, false) => LyricsSourceStatus::Plain,
+                    (TrackLyrics::Empty, true) => LyricsSourceStatus::NotFoundCached,
+                    (TrackLyrics::Empty, false) => LyricsSourceStatus::NotFound,
+                };
                 g.active_key = struct_key;
                 g.active_lyrics = result;
                 g.structure = structure;
+                g.status = status;
                 g.structure_rev = g.structure_rev.wrapping_add(1);
             }
         }
