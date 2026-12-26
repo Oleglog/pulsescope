@@ -1,14 +1,19 @@
-# PulseScope Bridge (расширение для браузера)
+# PulseScope Bridge (расширение для браузера, v1.1.0)
 
-Связывает PulseScope напрямую с ползунком громкости и кнопкой повтора **внутри самих веб-плееров** (Twitch, YouTube, YouTube Music, Яндекс Музыка Web, Spotify Web, SoundCloud, VK и др.), а не с общей громкостью всей страницы/браузера.
+Связывает PulseScope напрямую с ползунком громкости или внутренним API **внутри самих веб-плееров** (Яндекс Музыка Web, Spotify Web, YouTube, YouTube Music, Twitch, VK Музыка, SoundCloud, Звук, Apple Music, Deezer, Tidal, Bandcamp и др.), не подменяя громкость всей вкладки или браузера.
 
-## Установка за 1 минуту (Chrome / Thorium / Edge / Brave / Opera)
+## Установка / обновление (Chrome / Thorium / Edge / Brave / Opera)
 
 1. Откройте `chrome://extensions` (или `thorium://extensions`, `edge://extensions`).
 2. Включите **Режим разработчика** (Developer mode).
-3. Нажмите **Загрузить распакованное расширение** (Load unpacked) и выберите папку `browser-extension`.
+3. Если ставите впервые — нажмите **Загрузить распакованное расширение** и выберите папку `browser-extension`.
+4. Если обновляете существующее — нажмите значок **Обновить** на карточке **PulseScope Bridge** и перезагрузите вкладки с плеерами (`F5`).
 
-Готово: при воспроизведении в поддерживаемых вкладках ползунок громкости в PulseScope будет напрямую двигать ползунок в самом плеере (а также синхронизироваться обратно, если двигать ползунок на сайте).
+## Как работает управление громкостью
+
+- **API плеера** (`youtube-main.js`, `music-main.js`): YouTube, YouTube Music (`ytmusic-player-bar.playerApi_` + синхронизация `#volume-slider`), классическая Яндекс Музыка (`externalAPI`), VK Музыка (`getAudioPlayer()`), Deezer (`dzPlayer`).
+- **Ползунок плеера** (`content.js` с поддержкой Shadow DOM и автонаведения на скрытый поповер): новая React-версия Яндекс Музыки, Spotify Web (`[data-testid="volume-bar"]`), Twitch, SoundCloud, Apple Music, Звук, Tidal и др.
+- На музыкальных сайтах расширение **не подменяет** `audio.volume` в обход ползунка плеера, если слайдер временно не найден.
 
 ## Безопасность
 

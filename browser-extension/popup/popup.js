@@ -2,8 +2,17 @@ const dot = document.getElementById("status-dot");
 const statusText = document.getElementById("status-text");
 const metaBox = document.getElementById("meta-box");
 const metaSite = document.getElementById("meta-site");
+const metaMode = document.getElementById("meta-mode");
 const metaVol = document.getElementById("meta-vol");
 const refreshBtn = document.getElementById("refresh-btn");
+
+function modeLabel(mode) {
+  if (mode === "player_api") return "API плеера";
+  if (mode === "player_ui") return "Ползунок плеера";
+  if (mode === "media") return "Медиаэлемент";
+  if (mode === "none") return "Поиск слайдера";
+  return "Подключено";
+}
 
 async function loadStatus() {
   statusText.textContent = "Проверка подключения...";
@@ -19,6 +28,7 @@ async function loadStatus() {
     if (res.active) {
       statusText.textContent = "Подключено к PulseScope";
       metaSite.textContent = res.active.site || "Вкладка";
+      metaMode.textContent = modeLabel(res.active.volume_mode);
       const pct = Math.round((Number(res.active.volume) || 0) * 100);
       metaVol.textContent = res.active.muted ? "Без звука" : `${pct}%`;
       metaBox.hidden = false;

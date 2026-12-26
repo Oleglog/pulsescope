@@ -2595,7 +2595,12 @@ unsafe fn present_widget(hwnd: HWND) {
 
         let active_br = state.active_bridge();
         let src_hud_owned = if let Some(ref b) = active_br {
-            Some(b.site.clone())
+            let label = match b.volume_mode.as_str() {
+                "player_api" | "player_ui" => format!("{} · Плеер", b.site),
+                "media" => format!("{} · Вкладка", b.site),
+                _ => b.site.clone(),
+            };
+            Some(label)
         } else {
             match state.volume.backend() {
                 VolumeBackend::PlayerApi | VolumeBackend::PlayerUi

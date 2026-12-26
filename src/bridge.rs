@@ -25,6 +25,7 @@ pub struct BridgeSnapshot {
     pub is_playing: bool,
     pub can_repeat: bool,
     pub repeat_mode: RepeatMode,
+    pub volume_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -58,6 +59,8 @@ struct SyncRequest {
     #[serde(default)]
     repeat_mode: String,
     #[serde(default)]
+    volume_mode: String,
+    #[serde(default)]
     ack_seq: u64,
 }
 
@@ -77,6 +80,7 @@ struct TabRecord {
     is_playing: bool,
     can_repeat: bool,
     repeat_mode: RepeatMode,
+    volume_mode: String,
     updated_at: Instant,
     last_cmd_at: Option<Instant>,
 }
@@ -195,6 +199,7 @@ impl BridgeInner {
             is_playing: req.is_playing,
             can_repeat: req.can_repeat,
             repeat_mode: parsed_rep,
+            volume_mode: String::new(),
             updated_at: now,
             last_cmd_at: None,
         });
@@ -203,6 +208,7 @@ impl BridgeInner {
         entry.title = clean_field(&req.title, 256);
         entry.is_playing = req.is_playing;
         entry.can_repeat = req.can_repeat;
+        entry.volume_mode = clean_field(&req.volume_mode, 32);
         entry.updated_at = now;
         if !hold_active {
             entry.volume = clamp_volume(req.volume);
@@ -379,6 +385,7 @@ fn is_music_host(host: &str) -> bool {
         || h.contains("bandcamp.com")
         || h.contains("deezer.com")
         || h.contains("tidal.com")
+        || h.contains("zvuk.com")
         || h == "music.apple.com"
 }
 
@@ -414,6 +421,7 @@ fn record_to_snapshot(t: &TabRecord) -> BridgeSnapshot {
         is_playing: t.is_playing,
         can_repeat: t.can_repeat,
         repeat_mode: t.repeat_mode,
+        volume_mode: t.volume_mode.clone(),
     }
 }
 
@@ -532,6 +540,7 @@ fn handle_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
                     "volume": t.volume,
                     "muted": t.muted,
                     "is_playing": t.is_playing,
+                    "volume_mode": t.volume_mode,
                 }
             })
             .to_string()
@@ -609,6 +618,7 @@ mod tests {
             is_playing: false,
             can_repeat: true,
             repeat_mode: "off".to_string(),
+            volume_mode: "player_api".to_string(),
             ack_seq: 0,
         });
         inner.apply_sync(SyncRequest {
@@ -621,6 +631,7 @@ mod tests {
             is_playing: true,
             can_repeat: false,
             repeat_mode: "off".to_string(),
+            volume_mode: "player_ui".to_string(),
             ack_seq: 0,
         });
 
@@ -661,6 +672,7 @@ mod tests {
             is_playing: true,
             can_repeat: false,
             repeat_mode: "off".to_string(),
+            volume_mode: "player_ui".to_string(),
             ack_seq: 0,
         });
         let (lvl, muted) = inner.enqueue_volume("tw", 0.25, false);
@@ -676,6 +688,7 @@ mod tests {
                 is_playing: true,
                 can_repeat: false,
                 repeat_mode: "off".to_string(),
+                volume_mode: "player_ui".to_string(),
                 ack_seq: 0,
             })
             .expect("pending command");
@@ -692,6 +705,7 @@ mod tests {
             is_playing: true,
             can_repeat: false,
             repeat_mode: "off".to_string(),
+            volume_mode: "player_ui".to_string(),
             ack_seq: cmd.seq,
         });
         assert!(cleared.is_none());
@@ -715,6 +729,7 @@ mod tests {
                 is_playing: false,
                 can_repeat: false,
                 repeat_mode: "off".to_string(),
+                volume_mode: "player_api".to_string(),
                 ack_seq: 0,
             });
             g.apply_sync(SyncRequest {
@@ -727,6 +742,7 @@ mod tests {
                 is_playing: true,
                 can_repeat: false,
                 repeat_mode: "off".to_string(),
+                volume_mode: "player_ui".to_string(),
                 ack_seq: 0,
             });
         }
@@ -734,5 +750,33 @@ mod tests {
         assert_eq!(cnt, 2);
         assert_eq!(site.as_deref(), Some("Twitch"));
         assert!(playing);
+    }
+
+    #[test]
+    fn volume_mode_propagates_and_defaults_for_legacy_payloads() {
+        let legacy: SyncRequest = serde_json::from_str(
+            r#"{"tab_id":"old","site":"Spotify","host":"open.spotify.com","volume":0.4,"is_playing":true}"#,
+        )
+        .expect("legacy payload should deserialize");
+        assert_eq!(legacy.volume_mode, "");
+
+        let mut inner = BridgeInner::new();
+        inner.apply_sync(legacy);
+        let snap = inner
+            .select_tab("Chrome", "", SourceFilter::MusicOnly)
+            .expect("spotify tab");
+        assert_eq!(snap.volume_mode, "");
+
+        let mut zv_inner = BridgeInner::new();
+        let zv: SyncRequest = serde_json::from_str(
+            r#"{"tab_id":"zv","site":"Звук","host":"zvuk.com","volume":0.6,"volume_mode":"player_ui","is_playing":true}"#,
+        )
+        .expect("zvuk payload should deserialize");
+        zv_inner.apply_sync(zv);
+        assert!(is_music_host("zvuk.com"));
+        let picked = zv_inner
+            .select_tab("Chrome", "", SourceFilter::MusicOnly)
+            .expect("zvuk tab");
+        assert_eq!(picked.volume_mode, "player_ui");
     }
 }
