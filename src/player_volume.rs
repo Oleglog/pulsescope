@@ -48,7 +48,7 @@ pub enum DirectSource {
     Ui,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DirectState {
     pub level: f32,
     pub muted: bool,
@@ -334,15 +334,17 @@ impl DirectVolumeDriver {
     }
 
     fn read_uia(&mut self, target_pid: Option<u32>, app_name: &str) -> Option<DirectState> {
-        let target = self.ensure_target(target_pid, app_name)?;
-        let read_res = read_cached_state(target);
+        let (hwnd, read_res) = {
+            let target = self.ensure_target(target_pid, app_name)?;
+            (target.hwnd, read_cached_state(target))
+        };
         if read_res.is_none() {
             self.cached = None;
             return None;
         }
         let (lvl, muted) = read_res?;
         if lvl > 0.01 {
-            self.last_nonzero.insert(target.hwnd as isize, lvl);
+            self.last_nonzero.insert(hwnd as isize, lvl);
         }
         Some(DirectState {
             level: lvl,
