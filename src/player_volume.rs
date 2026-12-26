@@ -480,10 +480,17 @@ pub fn is_uia_eligible_app(app_name: &str) -> bool {
 
 pub fn is_volume_slider_label(name: &str, automation_id: &str) -> bool {
     let combined = format!("{} {}", name.to_lowercase(), automation_id.to_lowercase());
+    let has_vol_token = automation_id
+        .split(|c: char| !c.is_alphanumeric())
+        .chain(name.split(|c: char| !c.is_alphanumeric()))
+        .any(|tok| {
+            let low = tok.to_ascii_lowercase();
+            low == "vol" || (low.starts_with("vol") && tok.chars().nth(3).is_some_and(|c| c.is_uppercase() || c.is_ascii_digit()))
+        });
     let has_vol = combined.contains("volume")
         || combined.contains("громк")
         || combined.contains("звук")
-        || combined.split_whitespace().any(|t| t == "vol");
+        || has_vol_token;
     let excluded = combined.contains("seek")
         || combined.contains("progress")
         || combined.contains("перемот")
@@ -824,6 +831,8 @@ mod tests {
         assert!(is_volume_slider_label("Громкость", ""));
         assert!(is_volume_slider_label("Уровень звука", ""));
         assert!(is_volume_slider_label("", "volSlider"));
+        assert!(is_volume_slider_label("", "player_vol_bar"));
+        assert!(!is_volume_slider_label("Revolve", "involved"));
         assert!(!is_volume_slider_label("Seek", ""));
         assert!(!is_volume_slider_label("Volume mic", ""));
         assert!(!is_volume_slider_label("Прогресс", "seek_volume_bar"));
