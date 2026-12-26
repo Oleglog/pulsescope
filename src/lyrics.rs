@@ -46,7 +46,7 @@ pub struct LyricsWindow {
     pub has_word_timing: bool,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 enum TrackLyrics {
     #[default]
     Empty,
