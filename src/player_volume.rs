@@ -39,6 +39,11 @@ const POTPLAYER_CLASSES: [&str; 2] = ["PotPlayer64", "PotPlayer"];
 const POT_GET_VOLUME: usize = 0x5000;
 const POT_SET_VOLUME: usize = 0x5001;
 
+// Verified Winamp IPC constants (wa_ipc.h; also supported by players exposing Winamp v1.x)
+const WINAMP_CLASS: &str = "Winamp v1.x";
+const WINAMP_IPC_SETVOLUME: isize = 122;
+const WINAMP_GET_VOLUME_QUERY: usize = (-666isize) as usize;
+
 const UIA_CACHE_TTL: Duration = Duration::from_secs(120);
 const UIA_MISS_COOLDOWN: Duration = Duration::from_secs(8);
 const UIA_STALE_COOLDOWN: Duration = Duration::from_millis(500);
@@ -194,6 +199,22 @@ impl DirectVolumeDriver {
                 source: DirectSource::Api,
             });
         }
+        if is_winamp_ipc_candidate(app_name) {
+            let hwnd = find_window_class(WINAMP_CLASS)?;
+            let raw = send_msg_timeout(hwnd, WM_USER, WINAMP_GET_VOLUME_QUERY, WINAMP_IPC_SETVOLUME)?;
+            if !(0..=255).contains(&raw) {
+                return None;
+            }
+            let level = winamp_byte_to_norm(raw);
+            if level > 0.01 {
+                self.last_nonzero.insert(hwnd as isize, level);
+            }
+            return Some(DirectState {
+                level,
+                muted: level <= 0.001,
+                source: DirectSource::Api,
+            });
+        }
         None
     }
 
@@ -226,6 +247,19 @@ impl DirectVolumeDriver {
         if app_name.to_ascii_lowercase().contains("potplayer") {
             let hwnd = find_potplayer_window()?;
             send_msg_timeout(hwnd, WM_USER, POT_SET_VOLUME, pct)?;
+            if level > 0.01 {
+                self.last_nonzero.insert(hwnd as isize, level);
+            }
+            return Some(DirectState {
+                level,
+                muted: level <= 0.001,
+                source: DirectSource::Api,
+            });
+        }
+        if is_winamp_ipc_candidate(app_name) {
+            let hwnd = find_window_class(WINAMP_CLASS)?;
+            let wb = norm_to_winamp_byte(level);
+            send_msg_timeout(hwnd, WM_USER, wb, WINAMP_IPC_SETVOLUME)?;
             if level > 0.01 {
                 self.last_nonzero.insert(hwnd as isize, level);
             }
@@ -287,6 +321,39 @@ impl DirectVolumeDriver {
                 .unwrap_or(0.5);
             let pct = (clamp_volume(restore) * 100.0).round() as isize;
             send_msg_timeout(hwnd, WM_USER, POT_SET_VOLUME, pct)?;
+            return Some(DirectState {
+                level: clamp_volume(restore),
+                muted: false,
+                source: DirectSource::Api,
+            });
+        }
+        if is_winamp_ipc_candidate(app_name) {
+            let hwnd = find_window_class(WINAMP_CLASS)?;
+            let raw = send_msg_timeout(hwnd, WM_USER, WINAMP_GET_VOLUME_QUERY, WINAMP_IPC_SETVOLUME)?;
+            if !(0..=255).contains(&raw) {
+                return None;
+            }
+            if raw > 0 {
+                self.last_nonzero
+                    .insert(hwnd as isize, winamp_byte_to_norm(raw));
+                send_msg_timeout(hwnd, WM_USER, 0, WINAMP_IPC_SETVOLUME)?;
+                return Some(DirectState {
+                    level: 0.0,
+                    muted: true,
+                    source: DirectSource::Api,
+                });
+            }
+            let restore = self
+                .last_nonzero
+                .get(&(hwnd as isize))
+                .copied()
+                .unwrap_or(0.5);
+            send_msg_timeout(
+                hwnd,
+                WM_USER,
+                norm_to_winamp_byte(restore),
+                WINAMP_IPC_SETVOLUME,
+            )?;
             return Some(DirectState {
                 level: clamp_volume(restore),
                 muted: false,
@@ -520,6 +587,21 @@ impl DirectVolumeDriver {
             self.set_uia_level(target_pid, app_name, restore)
         }
     }
+}
+
+pub fn is_winamp_ipc_candidate(app_name: &str) -> bool {
+    matches!(
+        app_name.trim().to_ascii_lowercase().as_str(),
+        "winamp" | "musicbee" | "foobar2000"
+    )
+}
+
+pub fn winamp_byte_to_norm(raw: isize) -> f32 {
+    clamp_volume((raw.clamp(0, 255) as f32) / 255.0)
+}
+
+pub fn norm_to_winamp_byte(level: f32) -> usize {
+    (clamp_volume(level) * 255.0).round().clamp(0.0, 255.0) as usize
 }
 
 pub fn is_uia_eligible_app(app_name: &str) -> bool {
@@ -943,5 +1025,20 @@ mod tests {
         assert!(!is_uia_eligible_app("Thorium"));
         assert!(!is_uia_eligible_app("cs2"));
         assert!(!is_uia_eligible_app(""));
+    }
+
+    #[test]
+    fn winamp_ipc_volume_scale_and_candidates() {
+        assert!(is_winamp_ipc_candidate("Winamp"));
+        assert!(is_winamp_ipc_candidate("MusicBee"));
+        assert!(is_winamp_ipc_candidate("foobar2000"));
+        assert!(!is_winamp_ipc_candidate("Spotify"));
+        assert_eq!(norm_to_winamp_byte(0.0), 0);
+        assert_eq!(norm_to_winamp_byte(1.0), 255);
+        assert_eq!(norm_to_winamp_byte(0.5), 128);
+        assert!((winamp_byte_to_norm(0) - 0.0).abs() < 1e-6);
+        assert!((winamp_byte_to_norm(255) - 1.0).abs() < 1e-6);
+        assert!((winamp_byte_to_norm(128) - (128.0 / 255.0)).abs() < 1e-4);
+        assert!((winamp_byte_to_norm(999) - 1.0).abs() < 1e-6);
     }
 }

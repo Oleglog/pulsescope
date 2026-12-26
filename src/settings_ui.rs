@@ -23,7 +23,8 @@ use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData,
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,28 +36,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW,
     RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow, IDC_ARROW,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, ULW_ALPHA, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
-const BASE_W: i32 = 616;
-const RAIL_W: i32 = 136;
+mod layout;
+use layout::*;
 
-fn base_h_for_tab(tab: usize) -> i32 {
-    match tab {
-        0 => 458,
-        1 => 516,
-        2 => 620,
-        3 => 598,
-        4 => 836,
-        5 => 610,
-        _ => 380,
-    }
-}
-
-const HEROES_PER_PAGE: usize = 6;
 const BUILTIN_HEROES: [(DancerKind, &str); 3] = [
     (DancerKind::Combo, "Комбо: Беззубик + Кот"),
     (DancerKind::Toothless, "Беззубик"),
@@ -83,748 +72,6 @@ const EXIT_BG_HOVER: (u8, u8, u8) = (52, 23, 27);
 const EXIT_BORDER: (u8, u8, u8) = (118, 56, 62);
 const EXIT_BORDER_HOVER: (u8, u8, u8) = (240, 113, 120);
 const EXIT_TEXT: (u8, u8, u8) = (245, 168, 173);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum HoverTarget {
-    None,
-    Close,
-    Tab(usize),
-    Mode(usize),
-    Palette(usize),
-    Slider,
-    JokerPackBtn,
-    JokerReloadBtn,
-    DancerAddBtn,
-    DancerSideBtn,
-    DancerPackBtn,
-    DancerPagePrev,
-    DancerPageNext,
-    DancerHeroRow(usize),
-    DancerHeroDel(usize),
-    OffsetBox,
-    SttProvider(usize),
-    PasteKeyBtn,
-    ClearKeyBtn,
-    Form(usize),
-    ResetIslandBtn,
-    EdgePreset(usize),
-    EdgeIntSlider,
-    EdgeHeightSlider,
-    DeskFps(usize),
-    FsFps(usize),
-    UiAccessBtn,
-    SourcePreset(usize),
-    SourceBox,
-    HotkeyRow(usize),
-    HotkeyResetBtn,
-    UpdateCheckBtn,
-    UpdateInstallBtn,
-    UpdateOpenPageBtn,
-    ExitBtn,
-}
-
-#[derive(Clone, Copy)]
-struct VisibleFlags {
-    joker_on: bool,
-    dancer_on: bool,
-    dancer_rows_vis: usize,
-    dancer_custom_start: usize, // first visible index belonging to custom GIFs
-    dancer_has_pages: bool,
-    lyrics_on: bool,
-    stt_on: bool,
-    form: WindowForm,
-    update_ready: bool,
-    uiaccess_active: bool,
-}
-
-fn hit_hover(
-    lay: &TabLayout,
-    active_tab: usize,
-    vis: VisibleFlags,
-    win_w: i32,
-    win_h: i32,
-    x: i32,
-    y: i32,
-) -> HoverTarget {
-    if x < 0 || x >= win_w || y < 0 || y >= win_h {
-        return HoverTarget::None;
-    }
-    if lay.close_btn.contains(x, y) {
-        return HoverTarget::Close;
-    }
-    for (i, t) in lay.tabs.iter().enumerate() {
-        if t.contains(x, y) {
-            return HoverTarget::Tab(i);
-        }
-    }
-    match active_tab {
-        0 => {
-            for (i, r) in lay.modes.iter().enumerate() {
-                if r.contains(x, y) {
-                    return HoverTarget::Mode(i);
-                }
-            }
-            if lay.slider_rect.contains(x, y) {
-                return HoverTarget::Slider;
-            }
-        }
-        1 => {
-            for (i, r) in lay.pals.iter().enumerate() {
-                if r.contains(x, y) {
-                    return HoverTarget::Palette(i);
-                }
-            }
-        }
-        2 => {
-            if vis.joker_on {
-                if lay.joker_pack_btn.contains(x, y) {
-                    return HoverTarget::JokerPackBtn;
-                }
-                if lay.joker_reload_btn.contains(x, y) {
-                    return HoverTarget::JokerReloadBtn;
-                }
-            }
-            if vis.dancer_on {
-                if lay.dancer_add_btn.contains(x, y) {
-                    return HoverTarget::DancerAddBtn;
-                }
-                if lay.dancer_side_btn.contains(x, y) {
-                    return HoverTarget::DancerSideBtn;
-                }
-                if lay.dancer_pack_btn.contains(x, y) {
-                    return HoverTarget::DancerPackBtn;
-                }
-                if vis.dancer_has_pages {
-                    if lay.dancer_page_prev.contains(x, y) {
-                        return HoverTarget::DancerPagePrev;
-                    }
-                    if lay.dancer_page_next.contains(x, y) {
-                        return HoverTarget::DancerPageNext;
-                    }
-                }
-                for (vis_i, &rc) in lay
-                    .dancer_list_rows
-                    .iter()
-                    .take(vis.dancer_rows_vis)
-                    .enumerate()
-                {
-                    if rc.contains(x, y) {
-                        let is_custom = vis_i >= vis.dancer_custom_start;
-                        if is_custom {
-                            let (_, _, del_rc) = hero_row_parts(rc, lay.dpi, true);
-                            if let Some(drc) = del_rc {
-                                if drc.contains(x, y) {
-                                    return HoverTarget::DancerHeroDel(vis_i);
-                                }
-                            }
-                        }
-                        return HoverTarget::DancerHeroRow(vis_i);
-                    }
-                }
-            }
-        }
-        3 => {
-            if vis.lyrics_on && lay.offset_box.contains(x, y) {
-                return HoverTarget::OffsetBox;
-            }
-            if vis.stt_on {
-                for (i, r) in lay.stt_providers.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HoverTarget::SttProvider(i);
-                    }
-                }
-                if lay.paste_key_btn.contains(x, y) {
-                    return HoverTarget::PasteKeyBtn;
-                }
-                if lay.clear_key_btn.contains(x, y) {
-                    return HoverTarget::ClearKeyBtn;
-                }
-            }
-        }
-        4 => {
-            for (i, r) in lay.forms.iter().enumerate() {
-                if r.contains(x, y) {
-                    return HoverTarget::Form(i);
-                }
-            }
-            if vis.form == WindowForm::DynamicIsland && lay.reset_island_btn.contains(x, y) {
-                return HoverTarget::ResetIslandBtn;
-            }
-            if vis.form == WindowForm::EdgeAura {
-                for (i, r) in lay.edge_presets.iter().enumerate() {
-                    if r.contains(x, y) {
-                        return HoverTarget::EdgePreset(i);
-                    }
-                }
-                if lay.edge_int_slider.contains(x, y) {
-                    return HoverTarget::EdgeIntSlider;
-                }
-                if lay.edge_h_slider.contains(x, y) {
-                    return HoverTarget::EdgeHeightSlider;
-                }
-            }
-            for (i, r) in lay.source_presets.iter().enumerate() {
-                if r.contains(x, y) {
-                    return HoverTarget::SourcePreset(i);
-                }
-            }
-            if lay.source_box.contains(x, y) {
-                return HoverTarget::SourceBox;
-            }
-            if !vis.uiaccess_active && lay.uiaccess_btn.contains(x, y) {
-                return HoverTarget::UiAccessBtn;
-            }
-            for (i, r) in lay.desk_fps_btns.iter().enumerate() {
-                if r.contains(x, y) {
-                    return HoverTarget::DeskFps(i);
-                }
-            }
-            for (i, r) in lay.fs_fps_btns.iter().enumerate() {
-                if r.contains(x, y) {
-                    return HoverTarget::FsFps(i);
-                }
-            }
-            if lay.exit_btn.contains(x, y) {
-                return HoverTarget::ExitBtn;
-            }
-        }
-        5 => {
-            for (i, r) in lay.hk_rows.iter().enumerate() {
-                if r.contains(x, y) {
-                    return HoverTarget::HotkeyRow(i);
-                }
-            }
-            if lay.hk_reset_btn.contains(x, y) {
-                return HoverTarget::HotkeyResetBtn;
-            }
-        }
-        _ => {
-            if lay.update_check_btn.contains(x, y) {
-                return HoverTarget::UpdateCheckBtn;
-            }
-            if vis.update_ready && lay.update_install_btn.contains(x, y) {
-                return HoverTarget::UpdateInstallBtn;
-            }
-            if lay.update_open_btn.contains(x, y) {
-                return HoverTarget::UpdateOpenPageBtn;
-            }
-        }
-    }
-    HoverTarget::None
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DockSide {
-    None,
-    Left,
-    Right,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DragTarget {
-    None,
-    Header { grab_dx: i32, grab_dy: i32 },
-    Opacity,
-    EdgeIntensity,
-    EdgeHeight,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct BoxRc {
-    l: i32,
-    t: i32,
-    r: i32,
-    b: i32,
-}
-
-impl BoxRc {
-    fn contains(self, x: i32, y: i32) -> bool {
-        x >= self.l && x <= self.r && y >= self.t && y <= self.b
-    }
-    fn w(self) -> i32 {
-        (self.r - self.l).max(1)
-    }
-    fn h(self) -> i32 {
-        (self.b - self.t).max(1)
-    }
-    fn to_rect(self) -> RECT {
-        RECT {
-            left: self.l,
-            top: self.t,
-            right: self.r,
-            bottom: self.b,
-        }
-    }
-    #[cfg(test)]
-    fn overlaps(self, other: Self) -> bool {
-        self.l < other.r && self.r > other.l && self.t < other.b && self.b > other.t
-    }
-}
-
-struct TabLayout {
-    header_h: i32,
-    close_btn: BoxRc,
-    tab_bar: BoxRc,
-    tabs: [BoxRc; 7],
-    live_card: BoxRc,
-    // Tab 0: Scene
-    mode_card: BoxRc,
-    modes: [BoxRc; 5],
-    mode_desc_rc: BoxRc,
-    tog_adaptive: BoxRc,
-    adaptive_sub_rc: BoxRc,
-    extras_card: BoxRc,
-    opacity_card: BoxRc,
-    tog_atmosphere: BoxRc,
-    opacity_lbl_rc: BoxRc,
-    slider_rect: BoxRc,
-    // Tab 1: Colors (6-palette gallery)
-    pal_card: BoxRc,
-    pals: [BoxRc; 6],
-    pal_hint_rc: BoxRc,
-    // Tab 2: Characters
-    joker_card: BoxRc,
-    tog_joker: BoxRc,
-    joker_desc_rc: BoxRc,
-    joker_pack_btn: BoxRc,
-    joker_reload_btn: BoxRc,
-    dancer_card: BoxRc,
-    tog_dancer: BoxRc,
-    dancer_add_btn: BoxRc,
-    dancer_side_btn: BoxRc,
-    dancer_pack_btn: BoxRc,
-    dancer_lib_lbl_rc: BoxRc,
-    dancer_page_prev: BoxRc,
-    dancer_page_lbl_rc: BoxRc,
-    dancer_page_next: BoxRc,
-    dancer_list_rows: [BoxRc; HEROES_PER_PAGE],
-    dancer_status_rc: BoxRc,
-    heroes_tip_card: BoxRc,
-    dpi: i32,
-    // Tab 3: Text & Speech
-    lyrics_card: BoxRc,
-    tog_lyrics: BoxRc,
-    lyrics_desc_rc: BoxRc,
-    tog_living_lyrics: BoxRc,
-    offset_box: BoxRc,
-    offset_minus: BoxRc,
-    offset_plus: BoxRc,
-    stt_card: BoxRc,
-    tog_silero_vad: BoxRc,
-    tog_stt: BoxRc,
-    stt_desc_rc: BoxRc,
-    stt_providers: [BoxRc; 2],
-    key_status_rc: BoxRc,
-    paste_key_btn: BoxRc,
-    clear_key_btn: BoxRc,
-    intel_status_rc: BoxRc,
-    edge_sub_card: BoxRc,
-    tog_edge_sub_tab3: BoxRc,
-    // Tab 4: Window & Forms
-    source_card: BoxRc,
-    source_presets: [BoxRc; 3],
-    source_box: BoxRc,
-    source_prev: BoxRc,
-    source_next: BoxRc,
-    tog_media: BoxRc,
-    tog_media_ctrl: BoxRc,
-    spatial_card: BoxRc,
-    forms: [BoxRc; 3],
-    form_desc_rc: BoxRc,
-    tog_dock: BoxRc,
-    reset_island_btn: BoxRc,
-    edge_lbl_rc: BoxRc,
-    edge_presets: [BoxRc; 3],
-    edge_preview_rc: BoxRc,
-    edge_int_lbl_rc: BoxRc,
-    edge_int_slider: BoxRc,
-    edge_h_lbl_rc: BoxRc,
-    edge_h_slider: BoxRc,
-    tog_edge_subtitles: BoxRc,
-    win_card: BoxRc,
-    tog_mini: BoxRc,
-    tog_topmost: BoxRc,
-    tog_autohide: BoxRc,
-    uiaccess_btn: BoxRc,
-    desk_fps_lbl: BoxRc,
-    desk_fps_btns: [BoxRc; 4],
-    fs_fps_lbl: BoxRc,
-    fs_fps_btns: [BoxRc; 4],
-    exit_btn: BoxRc,
-    // Tab 5: Hotkeys
-    hk_top_card: BoxRc,
-    tog_hk_global: BoxRc,
-    tog_hk_fs: BoxRc,
-    tog_hk_safe: BoxRc,
-    hk_list_card: BoxRc,
-    hk_hdr0_rc: BoxRc,
-    hk_hdr1_rc: BoxRc,
-    hk_rows: [BoxRc; 10],
-    hk_reset_btn: BoxRc,
-    hk_hint_rc: BoxRc,
-    // Tab 6: Updates
-    update_card: BoxRc,
-    update_ver_rc: BoxRc,
-    update_status_rc: BoxRc,
-    update_notes_rc: BoxRc,
-    update_prog_rc: BoxRc,
-    update_check_btn: BoxRc,
-    update_install_btn: BoxRc,
-    update_open_btn: BoxRc,
-    update_hint_rc: BoxRc,
-}
-
-impl TabLayout {
-    fn compute(w: i32, h: i32, dpi: i32) -> Self {
-        let s = |v: i32| (v * dpi + 48) / 96;
-        let rail_w = s(RAIL_W);
-        let pad_r = s(16);
-        let pad = rail_w + s(16);
-        let inner = w - pad - pad_r;
-        let gap = s(8);
-        let header_h = s(46);
-        let csz = s(26);
-        let close_btn = BoxRc {
-            l: w - pad_r - csz,
-            t: s(10),
-            r: w - pad_r,
-            b: s(10) + csz,
-        };
-
-        // Left vertical rail navigation (zero truncation for all 7 Russian labels)
-        let tab_bar = BoxRc {
-            l: 0,
-            t: header_h,
-            r: rail_w,
-            b: h,
-        };
-        let ty0 = header_h + s(14);
-        let th = s(34);
-        let tgap = s(4);
-        let tabs = std::array::from_fn(|i| {
-            let tt = ty0 + i as i32 * (th + tgap);
-            BoxRc { l: s(10), t: tt, r: rail_w - s(10), b: tt + th }
-        });
-
-        let top = header_h + s(14);
-        let m_inner = inner - s(24);
-        let mx = pad + s(12);
-        let m5w = (m_inner - gap * 4) / 5;
-        let m3w = (m_inner - gap * 2) / 3;
-        let hw = (m_inner - gap) / 2;
-
-        // Shared live track strip (Tabs 0 & 1)
-        let live_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(54) };
-
-        // Tab 0: Scene (live header + 5 modes with geometric glyphs + 2-column Bento row)
-        let mode_card = BoxRc { l: pad, t: live_card.b + s(12), r: pad + inner, b: live_card.b + s(190) };
-        let my1 = mode_card.t + s(34);
-        let modes = [
-            BoxRc { l: mx, t: my1, r: mx + m5w, b: my1 + s(50) },
-            BoxRc { l: mx + m5w + gap, t: my1, r: mx + m5w * 2 + gap, b: my1 + s(50) },
-            BoxRc { l: mx + (m5w + gap) * 2, t: my1, r: mx + m5w * 3 + gap * 2, b: my1 + s(50) },
-            BoxRc { l: mx + (m5w + gap) * 3, t: my1, r: mx + m5w * 4 + gap * 3, b: my1 + s(50) },
-            BoxRc { l: mx + (m5w + gap) * 4, t: my1, r: mx + m_inner, b: my1 + s(50) },
-        ];
-        let mode_desc_rc = BoxRc { l: mx, t: my1 + s(56), r: mx + m_inner, b: my1 + s(74) };
-        let tog_adaptive = BoxRc { l: mx, t: mode_card.t + s(122), r: mx + m_inner, b: mode_card.t + s(148) };
-        let adaptive_sub_rc = BoxRc { l: mx, t: tog_adaptive.b + s(2), r: mx + m_inner, b: mode_card.b - s(8) };
-
-        let bento_gap = s(10);
-        let bento_w = (inner - bento_gap) / 2;
-        let extras_card = BoxRc { l: pad, t: mode_card.b + s(12), r: pad + bento_w, b: mode_card.b + s(130) };
-        let opacity_card = BoxRc { l: extras_card.r + bento_gap, t: mode_card.b + s(12), r: pad + inner, b: mode_card.b + s(130) };
-        let tog_atmosphere = BoxRc { l: extras_card.l + s(12), t: extras_card.t + s(38), r: extras_card.r - s(12), b: extras_card.t + s(68) };
-        let opacity_lbl_rc = BoxRc { l: opacity_card.l + s(12), t: opacity_card.t + s(38), r: opacity_card.r - s(12), b: opacity_card.t + s(66) };
-        let slider_rect = BoxRc { l: opacity_card.l + s(12), t: opacity_card.t + s(76), r: opacity_card.r - s(12), b: opacity_card.t + s(98) };
-
-        // Tab 1: Colors (live header + 2x3 palette gallery with mini spectrum bars)
-        let pal_card = BoxRc { l: pad, t: live_card.b + s(12), r: pad + inner, b: live_card.b + s(360) };
-        let py0 = pal_card.t + s(36);
-        let ph = s(94);
-        let pgap = s(10);
-        let pals = [
-            BoxRc { l: mx, t: py0, r: mx + hw, b: py0 + ph },
-            BoxRc { l: mx + hw + gap, t: py0, r: mx + m_inner, b: py0 + ph },
-            BoxRc { l: mx, t: py0 + ph + pgap, r: mx + hw, b: py0 + ph * 2 + pgap },
-            BoxRc { l: mx + hw + gap, t: py0 + ph + pgap, r: mx + m_inner, b: py0 + ph * 2 + pgap },
-            BoxRc { l: mx, t: py0 + (ph + pgap) * 2, r: mx + hw, b: py0 + ph * 3 + pgap * 2 },
-            BoxRc { l: mx + hw + gap, t: py0 + (ph + pgap) * 2, r: mx + m_inner, b: py0 + ph * 3 + pgap * 2 },
-        ];
-        let pal_hint_rc = BoxRc { l: pad, t: pal_card.b + s(8), r: pad + inner, b: pal_card.b + s(28) };
-
-        // Tab 2: Characters (progressive disclosure)
-        let joker_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(132) };
-        let tog_joker = BoxRc { l: mx, t: joker_card.t + s(28), r: mx + m_inner, b: joker_card.t + s(54) };
-        let joker_desc_rc = BoxRc { l: mx, t: tog_joker.b + s(4), r: mx + m_inner, b: tog_joker.b + s(22) };
-        let joker_pack_btn = BoxRc { l: mx, t: joker_desc_rc.b + s(10), r: mx + hw, b: joker_desc_rc.b + s(42) };
-        let joker_reload_btn = BoxRc { l: mx + hw + gap, t: joker_desc_rc.b + s(10), r: mx + m_inner, b: joker_desc_rc.b + s(42) };
-
-        let dancer_card = BoxRc { l: pad, t: joker_card.b + s(12), r: pad + inner, b: joker_card.b + s(350) };
-        let tog_dancer = BoxRc { l: mx, t: dancer_card.t + s(26), r: mx + m_inner, b: dancer_card.t + s(52) };
-        let mr = mx + m_inner;
-        let ay = tog_dancer.b + s(6);
-        let d_fold_w = s(76);
-        let d_side_w = s(96);
-        let d_add_w = m_inner - gap * 2 - d_side_w - d_fold_w;
-        let dancer_add_btn = BoxRc { l: mx, t: ay, r: mx + d_add_w, b: ay + s(30) };
-        let dancer_side_btn = BoxRc { l: dancer_add_btn.r + gap, t: ay, r: dancer_add_btn.r + gap + d_side_w, b: ay + s(30) };
-        let dancer_pack_btn = BoxRc { l: dancer_side_btn.r + gap, t: ay, r: mr, b: ay + s(30) };
-
-        let lib_y = dancer_add_btn.b + s(10);
-        let dancer_lib_lbl_rc = BoxRc { l: mx, t: lib_y, r: mr - s(82), b: lib_y + s(18) };
-        let dancer_page_prev = BoxRc { l: mr - s(76), t: lib_y - s(1), r: mr - s(52), b: lib_y + s(19) };
-        let dancer_page_lbl_rc = BoxRc { l: mr - s(50), t: lib_y, r: mr - s(26), b: lib_y + s(18) };
-        let dancer_page_next = BoxRc { l: mr - s(24), t: lib_y - s(1), r: mr, b: lib_y + s(19) };
-
-        let ly0 = dancer_lib_lbl_rc.b + s(6);
-        let rh = s(28);
-        let rg = s(4);
-        let dancer_list_rows = [
-            BoxRc { l: mx, t: ly0, r: mr, b: ly0 + rh },
-            BoxRc { l: mx, t: ly0 + (rh + rg), r: mr, b: ly0 + (rh + rg) + rh },
-            BoxRc { l: mx, t: ly0 + (rh + rg) * 2, r: mr, b: ly0 + (rh + rg) * 2 + rh },
-            BoxRc { l: mx, t: ly0 + (rh + rg) * 3, r: mr, b: ly0 + (rh + rg) * 3 + rh },
-            BoxRc { l: mx, t: ly0 + (rh + rg) * 4, r: mr, b: ly0 + (rh + rg) * 4 + rh },
-            BoxRc { l: mx, t: ly0 + (rh + rg) * 5, r: mr, b: ly0 + (rh + rg) * 5 + rh },
-        ];
-        let dancer_status_rc = BoxRc { l: mx, t: dancer_list_rows[5].b + s(6), r: mr, b: dancer_card.b - s(6) };
-
-        let heroes_tip_card = BoxRc { l: pad, t: dancer_card.b + s(12), r: pad + inner, b: dancer_card.b + s(70) };
-
-        // Tab 3: Text & Speech
-        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(162) };
-        let tog_lyrics = BoxRc { l: mx, t: lyrics_card.t + s(28), r: mx + m_inner, b: lyrics_card.t + s(54) };
-        let lyrics_desc_rc = BoxRc { l: mx, t: tog_lyrics.b + s(2), r: mx + m_inner, b: tog_lyrics.b + s(20) };
-        let tog_living_lyrics = BoxRc { l: mx, t: lyrics_desc_rc.b + s(6), r: mx + m_inner, b: lyrics_desc_rc.b + s(32) };
-        let offset_box = BoxRc { l: mx, t: tog_living_lyrics.b + s(8), r: mx + m_inner, b: tog_living_lyrics.b + s(40) };
-        let oaw = s(34);
-        let offset_minus = BoxRc { l: offset_box.l, t: offset_box.t, r: offset_box.l + oaw, b: offset_box.b };
-        let offset_plus = BoxRc { l: offset_box.r - oaw, t: offset_box.t, r: offset_box.r, b: offset_box.b };
-
-        let stt_card = BoxRc { l: pad, t: lyrics_card.b + s(12), r: pad + inner, b: lyrics_card.b + s(294) };
-        let tog_silero_vad = BoxRc { l: mx, t: stt_card.t + s(28), r: mx + m_inner, b: stt_card.t + s(54) };
-        let tog_stt = BoxRc { l: mx, t: tog_silero_vad.b + s(6), r: mx + m_inner, b: tog_silero_vad.b + s(32) };
-        let stt_desc_rc = BoxRc { l: mx, t: tog_stt.b + s(2), r: mx + m_inner, b: tog_stt.b + s(20) };
-        let spy = stt_desc_rc.b + s(10);
-        let stt_providers = [
-            BoxRc { l: mx, t: spy, r: mx + hw, b: spy + s(32) },
-            BoxRc { l: mx + hw + gap, t: spy, r: mx + m_inner, b: spy + s(32) },
-        ];
-        let key_status_rc = BoxRc { l: mx, t: stt_providers[0].b + s(10), r: mx + m_inner, b: stt_providers[0].b + s(40) };
-        let kw = (m_inner - gap) * 2 / 3;
-        let paste_key_btn = BoxRc { l: mx, t: key_status_rc.b + s(10), r: mx + kw, b: key_status_rc.b + s(42) };
-        let clear_key_btn = BoxRc { l: mx + kw + gap, t: key_status_rc.b + s(10), r: mx + m_inner, b: key_status_rc.b + s(42) };
-        let intel_status_rc = BoxRc { l: mx, t: paste_key_btn.b + s(8), r: mx + m_inner, b: stt_card.b - s(8) };
-        let edge_sub_card = BoxRc { l: pad, t: stt_card.b + s(12), r: pad + inner, b: stt_card.b + s(66) };
-        let tog_edge_sub_tab3 = BoxRc { l: mx, t: edge_sub_card.t + s(24), r: mx + m_inner, b: edge_sub_card.t + s(50) };
-
-        // Tab 4: Window & Forms (Card | DynamicIsland | EdgeAura + mini ribbon preview)
-        let source_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(182) };
-        let spy_src = source_card.t + s(28);
-        let source_presets = [
-            BoxRc { l: mx, t: spy_src, r: mx + m3w, b: spy_src + s(30) },
-            BoxRc { l: mx + m3w + gap, t: spy_src, r: mx + m3w * 2 + gap, b: spy_src + s(30) },
-            BoxRc { l: mx + (m3w + gap) * 2, t: spy_src, r: mx + m_inner, b: spy_src + s(30) },
-        ];
-        let source_box = BoxRc { l: mx, t: source_presets[0].b + s(8), r: mx + m_inner, b: source_presets[0].b + s(40) };
-        let aw = s(34);
-        let source_prev = BoxRc { l: source_box.l, t: source_box.t, r: source_box.l + aw, b: source_box.b };
-        let source_next = BoxRc { l: source_box.r - aw, t: source_box.t, r: source_box.r, b: source_box.b };
-        let tog_media = BoxRc { l: mx, t: source_box.b + s(10), r: mx + m_inner, b: source_box.b + s(36) };
-        let tog_media_ctrl = BoxRc { l: mx, t: tog_media.b + s(6), r: mx + m_inner, b: tog_media.b + s(32) };
-
-        let spatial_card = BoxRc { l: pad, t: source_card.b + s(12), r: pad + inner, b: source_card.b + s(304) };
-        let fy = spatial_card.t + s(30);
-        let forms = [
-            BoxRc { l: mx, t: fy, r: mx + m3w, b: fy + s(34) },
-            BoxRc { l: mx + m3w + gap, t: fy, r: mx + m3w * 2 + gap, b: fy + s(34) },
-            BoxRc { l: mx + (m3w + gap) * 2, t: fy, r: mx + m_inner, b: fy + s(34) },
-        ];
-        let form_desc_rc = BoxRc { l: mx, t: forms[0].b + s(6), r: mx + m_inner, b: forms[0].b + s(24) };
-        let tog_dock = BoxRc { l: mx, t: form_desc_rc.b + s(8), r: mx + m_inner, b: form_desc_rc.b + s(42) };
-        let reset_island_btn = tog_dock;
-        let edge_lbl_rc = BoxRc { l: mx, t: form_desc_rc.b + s(4), r: mx + m_inner, b: form_desc_rc.b + s(20) };
-        let epy = edge_lbl_rc.b + s(4);
-        let edge_presets = [
-            BoxRc { l: mx, t: epy, r: mx + m3w, b: epy + s(30) },
-            BoxRc { l: mx + m3w + gap, t: epy, r: mx + m3w * 2 + gap, b: epy + s(30) },
-            BoxRc { l: mx + (m3w + gap) * 2, t: epy, r: mx + m_inner, b: epy + s(30) },
-        ];
-        let edge_preview_rc = BoxRc { l: mx, t: edge_presets[0].b + s(6), r: mx + m_inner, b: edge_presets[0].b + s(28) };
-        let edge_int_lbl_rc = BoxRc { l: mx, t: edge_preview_rc.b + s(6), r: mx + m_inner, b: edge_preview_rc.b + s(22) };
-        let edge_int_slider = BoxRc { l: mx, t: edge_int_lbl_rc.b + s(2), r: mx + m_inner, b: edge_int_lbl_rc.b + s(20) };
-        let edge_h_lbl_rc = BoxRc { l: mx, t: edge_int_slider.b + s(4), r: mx + m_inner, b: edge_int_slider.b + s(20) };
-        let edge_h_slider = BoxRc { l: mx, t: edge_h_lbl_rc.b + s(2), r: mx + m_inner, b: edge_h_lbl_rc.b + s(20) };
-        let tog_edge_subtitles = BoxRc { l: mx, t: edge_h_slider.b + s(6), r: mx + m_inner, b: edge_h_slider.b + s(30) };
-
-        let win_card = BoxRc { l: pad, t: spatial_card.b + s(12), r: pad + inner, b: spatial_card.b + s(226) };
-        let wy = win_card.t + s(26);
-        let tog_mini = BoxRc { l: mx, t: wy, r: mx + m_inner, b: wy + s(24) };
-        let tog_topmost = BoxRc { l: mx, t: wy + s(26), r: mx + m_inner, b: wy + s(50) };
-        let tog_autohide = BoxRc { l: mx, t: wy + s(52), r: mx + m_inner, b: wy + s(76) };
-        let uiaccess_btn = BoxRc { l: mx, t: wy + s(80), r: mx + m_inner, b: wy + s(106) };
-        let fbw = s(48);
-        let fgap = s(4);
-        let f_tot = fbw * 4 + fgap * 3;
-        let fx0 = mx + m_inner - f_tot;
-        let dfy = wy + s(114);
-        let desk_fps_lbl = BoxRc { l: mx, t: dfy, r: fx0 - s(8), b: dfy + s(26) };
-        let desk_fps_btns = std::array::from_fn(|i| {
-            let bl = fx0 + i as i32 * (fbw + fgap);
-            BoxRc { l: bl, t: dfy, r: bl + fbw, b: dfy + s(26) }
-        });
-        let ffy = wy + s(146);
-        let fs_fps_lbl = BoxRc { l: mx, t: ffy, r: fx0 - s(8), b: ffy + s(26) };
-        let fs_fps_btns = std::array::from_fn(|i| {
-            let bl = fx0 + i as i32 * (fbw + fgap);
-            BoxRc { l: bl, t: ffy, r: bl + fbw, b: ffy + s(26) }
-        });
-
-        let exit_btn = BoxRc { l: pad, t: win_card.b + s(12), r: pad + inner, b: win_card.b + s(48) };
-
-        // Tab 5: Hotkeys (grouped: Playback 0..7 + Visual/Window 7..10 with keycap chips)
-        let hk_top_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(126) };
-        let tog_hk_global = BoxRc { l: mx, t: hk_top_card.t + s(28), r: mx + m_inner, b: hk_top_card.t + s(54) };
-        let tog_hk_fs = BoxRc { l: mx, t: tog_hk_global.b + s(4), r: mx + m_inner, b: tog_hk_global.b + s(30) };
-        let tog_hk_safe = BoxRc { l: mx, t: tog_hk_fs.b + s(4), r: mx + m_inner, b: tog_hk_fs.b + s(30) };
-
-        let hk_list_card = BoxRc { l: pad, t: hk_top_card.b + s(12), r: pad + inner, b: hk_top_card.b + s(346) };
-        let hk_hdr0_rc = BoxRc { l: mx, t: hk_list_card.t + s(8), r: mx + m_inner, b: hk_list_card.t + s(24) };
-        let hk_rh = s(24);
-        let hk_rgap = s(4);
-        let g0_y = hk_hdr0_rc.b + s(4);
-        let hk_hdr1_rc = BoxRc { l: mx, t: g0_y + 7 * hk_rh + 6 * hk_rgap + s(6), r: mx + m_inner, b: g0_y + 7 * hk_rh + 6 * hk_rgap + s(22) };
-        let g1_y = hk_hdr1_rc.b + s(4);
-        let hk_rows = std::array::from_fn(|i| {
-            let rt = if i < 7 {
-                g0_y + i as i32 * (hk_rh + hk_rgap)
-            } else {
-                g1_y + (i - 7) as i32 * (hk_rh + hk_rgap)
-            };
-            BoxRc { l: mx, t: rt, r: mx + m_inner, b: rt + hk_rh }
-        });
-        let hk_reset_btn = BoxRc { l: pad, t: hk_list_card.b + s(10), r: pad + inner, b: hk_list_card.b + s(42) };
-        let hk_hint_rc = BoxRc { l: pad, t: hk_reset_btn.b + s(4), r: pad + inner, b: hk_reset_btn.b + s(26) };
-
-        // Tab 6: Updates (version hero + status badge + progress bar)
-        let update_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(270) };
-        let update_ver_rc = BoxRc { l: mx, t: update_card.t + s(34), r: mx + m_inner - s(92), b: update_card.t + s(68) };
-        let update_status_rc = BoxRc { l: mx, t: update_ver_rc.b + s(6), r: mx + m_inner, b: update_ver_rc.b + s(30) };
-        let update_notes_rc = BoxRc { l: mx, t: update_status_rc.b + s(4), r: mx + m_inner, b: update_status_rc.b + s(42) };
-        let update_prog_rc = BoxRc { l: mx, t: update_notes_rc.b + s(4), r: mx + m_inner, b: update_notes_rc.b + s(12) };
-        let update_check_btn = BoxRc { l: mx, t: update_prog_rc.b + s(8), r: mx + hw, b: update_prog_rc.b + s(44) };
-        let update_install_btn = BoxRc { l: mx + hw + gap, t: update_prog_rc.b + s(8), r: mx + m_inner, b: update_prog_rc.b + s(44) };
-        let update_open_btn = BoxRc { l: mx, t: update_check_btn.b + s(10), r: mx + m_inner, b: update_check_btn.b + s(44) };
-        let update_hint_rc = BoxRc { l: pad, t: update_card.b + s(10), r: pad + inner, b: update_card.b + s(34) };
-
-        Self {
-            header_h,
-            close_btn,
-            tab_bar,
-            tabs,
-            live_card,
-            mode_card,
-            modes,
-            mode_desc_rc,
-            tog_adaptive,
-            adaptive_sub_rc,
-            extras_card,
-            opacity_card,
-            tog_atmosphere,
-            opacity_lbl_rc,
-            slider_rect,
-            pal_card,
-            pals,
-            pal_hint_rc,
-            joker_card,
-            tog_joker,
-            joker_desc_rc,
-            joker_pack_btn,
-            joker_reload_btn,
-            dancer_card,
-            tog_dancer,
-            dancer_add_btn,
-            dancer_side_btn,
-            dancer_pack_btn,
-            dancer_lib_lbl_rc,
-            dancer_page_prev,
-            dancer_page_lbl_rc,
-            dancer_page_next,
-            dancer_list_rows,
-            dancer_status_rc,
-            heroes_tip_card,
-            dpi,
-            lyrics_card,
-            tog_lyrics,
-            lyrics_desc_rc,
-            tog_living_lyrics,
-            offset_box,
-            offset_minus,
-            offset_plus,
-            stt_card,
-            tog_silero_vad,
-            tog_stt,
-            stt_desc_rc,
-            stt_providers,
-            key_status_rc,
-            paste_key_btn,
-            clear_key_btn,
-            intel_status_rc,
-            edge_sub_card,
-            tog_edge_sub_tab3,
-            source_card,
-            source_presets,
-            source_box,
-            source_prev,
-            source_next,
-            tog_media,
-            tog_media_ctrl,
-            spatial_card,
-            forms,
-            form_desc_rc,
-            tog_dock,
-            reset_island_btn,
-            edge_lbl_rc,
-            edge_presets,
-            edge_preview_rc,
-            edge_int_lbl_rc,
-            edge_int_slider,
-            edge_h_lbl_rc,
-            edge_h_slider,
-            tog_edge_subtitles,
-            win_card,
-            tog_mini,
-            tog_topmost,
-            tog_autohide,
-            uiaccess_btn,
-            desk_fps_lbl,
-            desk_fps_btns,
-            fs_fps_lbl,
-            fs_fps_btns,
-            exit_btn,
-            hk_top_card,
-            tog_hk_global,
-            tog_hk_fs,
-            tog_hk_safe,
-            hk_list_card,
-            hk_hdr0_rc,
-            hk_hdr1_rc,
-            hk_rows,
-            hk_reset_btn,
-            hk_hint_rc,
-            update_card,
-            update_ver_rc,
-            update_status_rc,
-            update_notes_rc,
-            update_prog_rc,
-            update_check_btn,
-            update_install_btn,
-            update_open_btn,
-            update_hint_rc,
-        }
-    }
-}
 
 struct DibBuf {
     dc: HDC,
@@ -950,6 +197,15 @@ impl SettingsState {
 thread_local! {
     static STATE: Cell<SettingsState> = const { Cell::new(SettingsState::empty()) };
     static SURFACE: std::cell::RefCell<Option<DibBuf>> = const { std::cell::RefCell::new(None) };
+    static BACKUP_STATUS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn set_backup_status(msg: impl Into<String>) {
+    BACKUP_STATUS.with(|c| *c.borrow_mut() = msg.into());
+}
+
+fn backup_status() -> String {
+    BACKUP_STATUS.with(|c| c.borrow().clone())
 }
 
 fn st() -> SettingsState {
@@ -964,9 +220,6 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn scale(px: i32, dpi: i32) -> i32 {
-    (px * dpi + 48) / 96
-}
 
 fn fill_round(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, fill: (u8, u8, u8), border: (u8, u8, u8), radius: f32) {
     let cx = (rc.l + rc.r) as f32 * 0.5;
@@ -1308,34 +561,6 @@ fn layout_keycaps(label: &str, right: i32, dpi: i32) -> Vec<(&str, BoxRc)> {
     out
 }
 
-fn compute_settings_dock(
-    new_x: i32,
-    new_y: i32,
-    win_w: i32,
-    dpi: i32,
-    widget: Option<(i32, i32, i32, i32, WindowForm)>,
-) -> (i32, i32, DockSide) {
-    let Some((wl, wt, wr, _wb, form)) = widget else {
-        return (new_x, new_y, DockSide::None);
-    };
-    if form == WindowForm::EdgeAura {
-        return (new_x, new_y, DockSide::None);
-    }
-    let gap = scale(8, dpi);
-    let thr = scale(22, dpi);
-    let align_y = (new_y - wt).abs() <= scale(120, dpi);
-    if !align_y {
-        return (new_x, new_y, DockSide::None);
-    }
-    let snap_y = if (new_y - wt).abs() <= scale(28, dpi) { wt } else { new_y };
-    if (new_x - (wr + gap)).abs() <= thr {
-        return (wr + gap, snap_y, DockSide::Right);
-    }
-    if ((new_x + win_w) - (wl - gap)).abs() <= thr {
-        return (wl - gap - win_w, snap_y, DockSide::Left);
-    }
-    (new_x, new_y, DockSide::None)
-}
 
 fn media_hash(title: &str, app: &str, playing: bool) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -1374,47 +599,50 @@ fn draw_check_mark(buf: &mut [u32], w: usize, h: usize, box_rc: BoxRc, color: (u
     stroke(buf, p1, p2);
 }
 
-fn hero_row_parts(rc: BoxRc, dpi: i32, is_custom: bool) -> (BoxRc, BoxRc, Option<BoxRc>) {
-    if is_custom {
-        let del_rc = BoxRc {
-            l: rc.r - scale(24, dpi),
-            t: rc.t + scale(3, dpi),
-            r: rc.r - scale(3, dpi),
-            b: rc.b - scale(3, dpi),
-        };
-        let badge_rc = BoxRc {
-            l: del_rc.l - scale(50, dpi),
-            t: rc.t + scale(4, dpi),
-            r: del_rc.l - scale(4, dpi),
-            b: rc.b - scale(4, dpi),
-        };
-        let sel_rc = BoxRc {
-            l: rc.l,
-            t: rc.t,
-            r: badge_rc.l - scale(4, dpi),
-            b: rc.b,
-        };
-        (sel_rc, badge_rc, Some(del_rc))
-    } else {
-        let badge_rc = BoxRc {
-            l: rc.r - scale(52, dpi),
-            t: rc.t + scale(4, dpi),
-            r: rc.r - scale(4, dpi),
-            b: rc.b - scale(4, dpi),
-        };
-        let sel_rc = BoxRc {
-            l: rc.l,
-            t: rc.t,
-            r: badge_rc.l - scale(4, dpi),
-            b: rc.b,
-        };
-        (sel_rc, badge_rc, None)
-    }
-}
 
-fn clamped_hero_page(page: usize, total: usize) -> (usize, usize) {
-    let pages = total.div_ceil(HEROES_PER_PAGE).max(1);
-    (page.min(pages - 1), pages)
+unsafe fn pick_settings_json(owner: HWND, save: bool) -> Option<std::path::PathBuf> {
+    let filter_str = "Настройки JSON\0*.json\0Все файлы\0*.*\0\0";
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let title_w = to_wide(if save {
+        "Экспорт настроек PulseScope"
+    } else {
+        "Импорт настроек PulseScope"
+    });
+    let mut file_buf = vec![0u16; 1024];
+    if save {
+        let def: Vec<u16> = "pulsescope-settings.json".encode_utf16().collect();
+        let n = def.len().min(file_buf.len() - 1);
+        file_buf[..n].copy_from_slice(&def[..n]);
+    }
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.Flags = if save {
+        OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    } else {
+        OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    };
+    let ok = if save {
+        GetSaveFileNameW(&mut ofn)
+    } else {
+        GetOpenFileNameW(&mut ofn)
+    };
+    if ok != 0 {
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let mut s = String::from_utf16_lossy(&file_buf[..end]);
+        if !s.is_empty() {
+            if save && !s.to_ascii_lowercase().ends_with(".json") {
+                s.push_str(".json");
+            }
+            return Some(std::path::PathBuf::from(s));
+        }
+    }
+    None
 }
 
 unsafe fn pick_media_file(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
@@ -2045,6 +1273,8 @@ unsafe fn present_settings() {
                             fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
                         }
                         draw_toggle_anim(buf, uw, uh, lay.tog_edge_subtitles, cur.tog_anim[22], cur.dpi);
+                        let mhov = cur.hover == HoverTarget::EdgeMonBox;
+                        fill_round(buf, uw, uh, lay.edge_mon_box, if mhov { PILL_HOVER } else { PILL_BG }, if mhov { BORDER_RIM } else { BORDER }, sc(8));
                     }
                 }
 
@@ -2240,6 +1470,12 @@ unsafe fn present_settings() {
                     if ohov { BORDER_STRONG } else { BORDER },
                     sc(8),
                 );
+
+                fill_round(buf, uw, uh, lay.backup_card, CARD_BG, BORDER, sc(12));
+                let eh = cur.hover == HoverTarget::ExportBtn;
+                fill_round(buf, uw, uh, lay.export_btn, if eh { PILL_HOVER } else { PILL_BG }, if eh { BORDER_RIM } else { BORDER }, sc(8));
+                let imh = cur.hover == HoverTarget::ImportBtn;
+                fill_round(buf, uw, uh, lay.import_btn, if imh { PILL_HOVER } else { PILL_BG }, if imh { BORDER_RIM } else { BORDER }, sc(8));
             }
         }
 
@@ -2550,10 +1786,18 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, cur.font_small, "Живая типографика и цветок в проигрыше", RECT { left: lay.tog_living_lyrics.l, top: lay.tog_living_lyrics.t, right: lay.tog_living_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_living_lyrics.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                     draw_text(surf.dc, cur.font_semi, "‹", lay.offset_minus.to_rect(), TEXT_MUTED, DT_CENTER);
                     draw_text(surf.dc, cur.font_semi, "›", lay.offset_plus.to_rect(), TEXT_MUTED, DT_CENTER);
-                    let off_label = if settings.lyrics_offset_ms == 0 {
-                        "Сдвиг: 0.0 с".to_string()
+                    let active_app = ui::active_media_app_name();
+                    let eff_off = settings.effective_lyrics_offset_ms(&active_app);
+                    let off_label = if active_app.trim().is_empty() {
+                        if eff_off == 0 {
+                            "Сдвиг (общий): 0.0 с".to_string()
+                        } else {
+                            format!("Сдвиг (общий): {:+.1} с (сброс)", eff_off as f32 / 1000.0)
+                        }
+                    } else if eff_off == 0 {
+                        format!("Сдвиг · {active_app}: 0.0 с")
                     } else {
-                        format!("Сдвиг: {:+.1} с (клик — сброс)", settings.lyrics_offset_ms as f32 / 1000.0)
+                        format!("Сдвиг · {active_app}: {:+.1} с (сброс)", eff_off as f32 / 1000.0)
                     };
                     draw_text(surf.dc, cur.font_mono, &off_label, RECT { left: lay.offset_minus.r, top: lay.offset_box.t, right: lay.offset_plus.l, bottom: lay.offset_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                 } else {
@@ -2624,6 +1868,8 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_reg, src_text, RECT { left: lay.source_prev.r, top: lay.source_box.t, right: lay.source_next.l, bottom: lay.source_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_reg, "Показывать название трека", RECT { left: lay.tog_media.l, top: lay.tog_media.t, right: lay.tog_media.r - scale(48, cur.dpi), bottom: lay.tog_media.b }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Кнопки плеера при наведении", RECT { left: lay.tog_media_ctrl.l, top: lay.tog_media_ctrl.t, right: lay.tog_media_ctrl.r - scale(48, cur.dpi), bottom: lay.tog_media_ctrl.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                let bridge_lbl = ui::bridge_status_label();
+                draw_text(surf.dc, cur.font_small, &bridge_lbl, lay.bridge_status_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
 
                 draw_text(surf.dc, cur.font_small, "Форма окна", RECT { left: lay.spatial_card.l + scale(12, cur.dpi), top: lay.spatial_card.t + scale(8, cur.dpi), right: lay.spatial_card.r - scale(12, cur.dpi), bottom: lay.spatial_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 for (i, &fm) in form_vals.iter().enumerate() {
@@ -2661,6 +1907,8 @@ unsafe fn present_settings() {
                         let h_lbl = format!("Высота кромки: {} px", settings.edge_height_px);
                         draw_text(surf.dc, cur.font_small, &h_lbl, lay.edge_h_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
                         draw_text(surf.dc, cur.font_small, "Субтитры и текст в режиме Кромки", RECT { left: lay.tog_edge_subtitles.l, top: lay.tog_edge_subtitles.t, right: lay.tog_edge_subtitles.r - scale(48, cur.dpi), bottom: lay.tog_edge_subtitles.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                        let mon_lbl = ui::edge_monitor_label();
+                        draw_text(surf.dc, cur.font_small, &mon_lbl, lay.edge_mon_box.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                     }
                 }
 
@@ -2857,6 +2105,17 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_semi, &install_lbl, lay.update_install_btn.to_rect(), install_fg, DT_CENTER | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Открыть страницу релизов GitHub", lay.update_open_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 draw_text(surf.dc, cur.font_small, "Перед заменой проверяется SHA256 и создаётся копия .bak", lay.update_hint_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+
+                draw_text(surf.dc, cur.font_small, "Резервная копия настроек (без API-ключей)", RECT { left: lay.backup_card.l + scale(12, cur.dpi), top: lay.backup_card.t + scale(8, cur.dpi), right: lay.backup_card.r - scale(12, cur.dpi), bottom: lay.backup_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_semi, "Экспорт JSON…", lay.export_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_text(surf.dc, cur.font_semi, "Импорт JSON…", lay.import_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                let bstat = backup_status();
+                let btxt = if bstat.is_empty() {
+                    "Хоткеи, палитры, пресеты Кромки и сдвиги субтитров по плеерам"
+                } else {
+                    bstat.as_str()
+                };
+                draw_text(surf.dc, cur.font_small, btxt, lay.backup_status_rc.to_rect(), if bstat.is_empty() { TEXT_MUTED } else { TEXT_PRI }, DT_CENTER | DT_END_ELLIPSIS);
             }
         }
 
@@ -3073,6 +2332,39 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam & 0xFFFF) as i32).clamp(72, 384);
+            let mut c = st();
+            if new_dpi != c.dpi {
+                let old_fonts = [c.font_reg, c.font_semi, c.font_title, c.font_small, c.font_mono];
+                for f in old_fonts {
+                    if !f.is_null() {
+                        DeleteObject(f);
+                    }
+                }
+                c.dpi = new_dpi;
+                c.win_w = scale(BASE_W, new_dpi);
+                c.win_h = scale(base_h_for_tab(c.active_tab), new_dpi);
+                if lparam != 0 {
+                    let rc = *(lparam as *const RECT);
+                    c.win_x = rc.left;
+                    c.win_y = rc.top;
+                }
+                c.font_reg = create_font(12, FW_NORMAL as i32, new_dpi);
+                c.font_semi = create_font(12, FW_SEMIBOLD as i32, new_dpi);
+                c.font_title = create_font(14, FW_SEMIBOLD as i32, new_dpi);
+                c.font_small = create_font(11, FW_NORMAL as i32, new_dpi);
+                c.font_mono = create_font_face("Cascadia Mono", 11, FW_SEMIBOLD as i32, new_dpi);
+                SURFACE.with(|cell| {
+                    if let Some(old) = cell.borrow_mut().take() {
+                        old.destroy();
+                    }
+                });
+                c.dirty = true;
+                set_st(c);
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_LBUTTONDOWN => {
             if st().capturing_hk >= 0 {
@@ -3443,6 +2735,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                 sync_settings_ui();
                                 return 0;
                             }
+                            if lay.edge_mon_box.contains(x, y) {
+                                ui::cycle_edge_monitor(1);
+                                sync_settings_ui();
+                                return 0;
+                            }
                         }
                     }
                     if lay.tog_mini.contains(x, y) {
@@ -3532,6 +2829,26 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     if lay.update_open_btn.contains(x, y) {
                         updater::open_releases_page();
+                        return 0;
+                    }
+                    if lay.export_btn.contains(x, y) {
+                        if let Some(p) = pick_settings_json(hwnd, true) {
+                            match ui::export_settings_to_path(&p) {
+                                Ok(()) => set_backup_status("Настройки экспортированы (без API-ключей)"),
+                                Err(e) => set_backup_status(format!("Ошибка экспорта: {e}")),
+                            }
+                            sync_settings_ui();
+                        }
+                        return 0;
+                    }
+                    if lay.import_btn.contains(x, y) {
+                        if let Some(p) = pick_settings_json(hwnd, false) {
+                            match ui::import_settings_from_path(&p) {
+                                Ok(()) => set_backup_status("Настройки импортированы (локальные ключи сохранены)"),
+                                Err(e) => set_backup_status(format!("Ошибка импорта: {e}")),
+                            }
+                            sync_settings_ui();
+                        }
                         return 0;
                     }
                 }
@@ -4110,6 +3427,7 @@ mod tests {
                 ("src", lay4.source_box),
                 ("tog_media", lay4.tog_media),
                 ("tog_media_ctrl", lay4.tog_media_ctrl),
+                ("bridge_status", lay4.bridge_status_rc),
                 ("form0", lay4.forms[0]),
                 ("form1", lay4.forms[1]),
                 ("form2", lay4.forms[2]),
@@ -4124,6 +3442,7 @@ mod tests {
                 ("edge_h_lbl", lay4.edge_h_lbl_rc),
                 ("edge_h_sl", lay4.edge_h_slider),
                 ("tog_edge_subtitles", lay4.tog_edge_subtitles),
+                ("edge_mon_box", lay4.edge_mon_box),
                 ("tog_mini", lay4.tog_mini),
                 ("tog_top", lay4.tog_topmost),
                 ("tog_autohide", lay4.tog_autohide),
@@ -4186,6 +3505,9 @@ mod tests {
                 ("upd_install", lay6.update_install_btn),
                 ("upd_open", lay6.update_open_btn),
                 ("upd_hint", lay6.update_hint_rc),
+                ("export_btn", lay6.export_btn),
+                ("import_btn", lay6.import_btn),
+                ("backup_status", lay6.backup_status_rc),
             ];
             for (n, r) in tab6 {
                 assert_in_bounds(r, w, h6, n);

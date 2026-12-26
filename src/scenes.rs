@@ -1250,4 +1250,30 @@ mod tests {
         }
         assert!(lit > 40);
     }
+
+    #[test]
+    fn edge_aura_progress_seek_and_silence_intensity_bounds() {
+        let rc = edge_aura_progress_rect(1920, 164, 96);
+        assert!(rc.2 > rc.0 && rc.3 > rc.1 && rc.3 <= 164);
+        let mid_x = (rc.0 + rc.2) / 2;
+        let mid_y = (rc.1 + rc.3) / 2;
+        let seek_mid = edge_aura_seek_ms(mid_x, mid_y, 1920, 164, 96, 200_000).unwrap();
+        assert!((90_000..=110_000).contains(&seek_mid));
+        assert!(edge_aura_seek_ms(mid_x, 0, 1920, 164, 96, 200_000).is_none());
+
+        let mut buf_quiet = vec![0u32; 200 * 24];
+        let zero_bands = [0.0f32; NUM_BANDS];
+        let fx = FxState::new();
+        let mut qctx = sample_ctx(&zero_bands, &[], &fx);
+        qctx.bass = 0.0;
+        qctx.edge_intensity = 0.5;
+        draw_edge_aura(&mut buf_quiet, 200, 24, &qctx);
+        for &px in &buf_quiet {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a, "invalid premul pixel in silence {px:#010x}");
+        }
+    }
 }

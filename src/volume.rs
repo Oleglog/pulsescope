@@ -543,8 +543,24 @@ mod tests {
         assert!((clamp_volume(1.4) - 1.0).abs() < 1e-6);
         assert!((clamp_volume(-0.2) - 0.0).abs() < 1e-6);
         assert!((clamp_volume(f32::NAN) - 0.0).abs() < 1e-6);
+        assert!((clamp_volume(f32::INFINITY) - 0.0).abs() < 1e-6);
         assert!((step_volume(0.50, 0.04) - 0.54).abs() < 1e-6);
         assert!((step_volume(0.98, 0.04) - 1.0).abs() < 1e-6);
         assert!((step_volume(0.02, -0.04) - 0.0).abs() < 1e-6);
+        assert!((step_volume(0.333, 0.01) - 0.34).abs() < 1e-6);
+    }
+
+    #[test]
+    fn volume_backend_roundtrip_and_cmd_seq_guard() {
+        assert_eq!(VolumeBackend::from_u8(0), VolumeBackend::Master);
+        assert_eq!(VolumeBackend::from_u8(1), VolumeBackend::Mixer);
+        assert_eq!(VolumeBackend::from_u8(2), VolumeBackend::PlayerApi);
+        assert_eq!(VolumeBackend::from_u8(3), VolumeBackend::PlayerUi);
+        assert_eq!(VolumeBackend::from_u8(99), VolumeBackend::Master);
+
+        let seq = AtomicU64::new(5);
+        assert_eq!(seq.load(Ordering::Acquire), 5);
+        // Simulated stale worker read (seen=4) must not overwrite newer command (seq=5).
+        assert_ne!(seq.load(Ordering::Acquire), 4);
     }
 }

@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PROC_LOOPBACK_SR: u32 = 48_000;
+const DEVICE_WATCH_INTERVAL: Duration = Duration::from_millis(750);
 
 struct RingState {
     samples: VecDeque<f32>,
@@ -21,6 +22,7 @@ struct RingState {
     proc_side_energy_ema: f32,
     sample_rate: u32,
     last_packet: Option<Instant>,
+    active_device: String,
 }
 
 pub struct AudioCapture {
@@ -28,7 +30,14 @@ pub struct AudioCapture {
     stt_enabled: Arc<AtomicBool>,
     mir_enabled: Arc<AtomicBool>,
     mir_target_pid: Arc<AtomicU32>,
-    _stream: Option<Stream>,
+    stop_flag: Arc<AtomicBool>,
+    reconnect_count: Arc<AtomicU32>,
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
 }
 
 impl AudioCapture {
@@ -36,6 +45,8 @@ impl AudioCapture {
         let stt_enabled = Arc::new(AtomicBool::new(false));
         let mir_enabled = Arc::new(AtomicBool::new(false));
         let mir_target_pid = Arc::new(AtomicU32::new(0));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let reconnect_count = Arc::new(AtomicU32::new(0));
         let state = Arc::new(Mutex::new(RingState {
             samples: VecDeque::with_capacity(FFT_SIZE * 2),
             stt_samples: VecDeque::with_capacity(48_000 * 6),
@@ -48,29 +59,57 @@ impl AudioCapture {
             proc_side_energy_ema: 0.0,
             sample_rate: 48_000,
             last_packet: None,
+            active_device: String::new(),
         }));
 
-        let stream = build_loopback_stream(
-            Arc::clone(&state),
-            Arc::clone(&stt_enabled),
-            Arc::clone(&mir_enabled),
-        )
-        .ok();
+        let watch_state = Arc::clone(&state);
+        let watch_stt = Arc::clone(&stt_enabled);
+        let watch_mir = Arc::clone(&mir_enabled);
+        let watch_stop = Arc::clone(&stop_flag);
+        let watch_reconn = Arc::clone(&reconnect_count);
+        let _ = thread::Builder::new()
+            .name("pulsescope-audio-watch".to_string())
+            .spawn(move || {
+                loopback_watchdog_thread(
+                    watch_state,
+                    watch_stt,
+                    watch_mir,
+                    watch_stop,
+                    watch_reconn,
+                )
+            });
 
         let proc_state = Arc::clone(&state);
         let proc_mir_enabled = Arc::clone(&mir_enabled);
         let proc_pid = Arc::clone(&mir_target_pid);
+        let proc_stop = Arc::clone(&stop_flag);
         let _ = thread::Builder::new()
             .name("pulsescope-proc-loopback".to_string())
-            .spawn(move || process_loopback_thread(proc_state, proc_mir_enabled, proc_pid));
+            .spawn(move || {
+                process_loopback_thread(proc_state, proc_mir_enabled, proc_pid, proc_stop)
+            });
 
         Self {
             state,
             stt_enabled,
             mir_enabled,
             mir_target_pid,
-            _stream: stream,
+            stop_flag,
+            reconnect_count,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn active_device_name(&self) -> String {
+        self.state
+            .lock()
+            .map(|g| g.active_device.clone())
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub fn reconnect_count(&self) -> u32 {
+        self.reconnect_count.load(Ordering::Relaxed)
     }
 
     pub fn set_stt_enabled(&self, enabled: bool) {
@@ -216,8 +255,7 @@ fn push_interleaved<T: Sample>(
             let m = mono.clamp(-1.0, 1.0);
             (m, m)
         };
-        let mid = 0.5 * (left + right);
-        let side = 0.5 * (left - right);
+        let (mid, side) = stereo_mid_side(left, right);
         mid_acc += mid * mid;
         side_acc += side * side;
         frame_count += 1;
@@ -250,15 +288,110 @@ fn push_interleaved<T: Sample>(
     }
 }
 
+fn should_reconnect_loopback(
+    has_stream: bool,
+    stream_errored: bool,
+    current_device: Option<&str>,
+    active_device: &str,
+) -> bool {
+    let Some(cur) = current_device.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !has_stream || stream_errored || (!active_device.is_empty() && cur != active_device)
+}
+
+fn stereo_mid_side(left: f32, right: f32) -> (f32, f32) {
+    let l = left.clamp(-1.0, 1.0);
+    let r = right.clamp(-1.0, 1.0);
+    (0.5 * (l + r), 0.5 * (l - r))
+}
+
+fn default_output_device_name() -> Option<String> {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+}
+
+fn loopback_watchdog_thread(
+    state: Arc<Mutex<RingState>>,
+    stt_enabled: Arc<AtomicBool>,
+    mir_enabled: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    reconnect_count: Arc<AtomicU32>,
+) {
+    let err_flag = Arc::new(AtomicBool::new(false));
+    let mut active_stream: Option<Stream> = None;
+    let mut active_device = String::new();
+    let mut opened_once = false;
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let current_name = default_output_device_name();
+        let erred = err_flag.swap(false, Ordering::Relaxed);
+        if should_reconnect_loopback(
+            active_stream.is_some(),
+            erred,
+            current_name.as_deref(),
+            &active_device,
+        ) {
+            // Drop old stream before opening the replacement output endpoint.
+            active_stream = None;
+            if let Ok(mut g) = state.lock() {
+                g.last_packet = None;
+                g.active_device.clear();
+            }
+            match build_loopback_stream(
+                Arc::clone(&state),
+                Arc::clone(&stt_enabled),
+                Arc::clone(&mir_enabled),
+                Arc::clone(&err_flag),
+            ) {
+                Ok((stream, dev_name)) => {
+                    if opened_once {
+                        reconnect_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    opened_once = true;
+                    active_device = dev_name.clone();
+                    if let Ok(mut g) = state.lock() {
+                        g.active_device = dev_name;
+                    }
+                    active_stream = Some(stream);
+                }
+                Err(_) => {
+                    active_device.clear();
+                }
+            }
+        } else if current_name.is_none() && active_stream.is_some() {
+            active_stream = None;
+            active_device.clear();
+            if let Ok(mut g) = state.lock() {
+                g.last_packet = None;
+                g.active_device.clear();
+            }
+        }
+
+        // Sleep in small slices so Drop exits promptly.
+        let mut waited = Duration::ZERO;
+        while waited < DEVICE_WATCH_INTERVAL && !stop_flag.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(150));
+            waited += Duration::from_millis(150);
+        }
+    }
+}
+
 fn build_loopback_stream(
     state: Arc<Mutex<RingState>>,
     stt_enabled: Arc<AtomicBool>,
     mir_enabled: Arc<AtomicBool>,
-) -> Result<Stream, String> {
+    err_flag: Arc<AtomicBool>,
+) -> Result<(Stream, String), String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
         .ok_or_else(|| "нет устройства вывода".to_string())?;
+    let device_name = device.name().unwrap_or_default();
 
     let supported = device
         .default_output_config()
@@ -268,8 +401,9 @@ fn build_loopback_stream(
     let channels = config.channels as usize;
     let sample_rate = config.sample_rate.0;
 
-    let err_fn = |_err| {
-        // Errors can happen transiently on device switch; avoid panicking the audio thread.
+    let err_fn = move |_err| {
+        // Signal the watchdog thread to rebuild the stream cleanly on device disconnect/reset.
+        err_flag.store(true, Ordering::Relaxed);
     };
 
     let stream = match sample_format {
@@ -311,18 +445,19 @@ fn build_loopback_stream(
     .map_err(|e| e.to_string())?;
 
     stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    Ok((stream, device_name))
 }
 
 fn process_loopback_thread(
     state: Arc<Mutex<RingState>>,
     mir_enabled: Arc<AtomicBool>,
     target_pid: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
 ) {
     let _ = wasapi::initialize_mta();
     let mut byte_queue: VecDeque<u8> = VecDeque::with_capacity(32_768);
 
-    loop {
+    while !stop_flag.load(Ordering::Relaxed) {
         if !mir_enabled.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(500));
             continue;
@@ -334,13 +469,21 @@ fn process_loopback_thread(
         }
 
         byte_queue.clear();
-        let res = run_process_loopback_session(pid, &state, &mir_enabled, &target_pid, &mut byte_queue);
+        let res = run_process_loopback_session(
+            pid,
+            &state,
+            &mir_enabled,
+            &target_pid,
+            &stop_flag,
+            &mut byte_queue,
+        );
         if res.is_err() {
             if let Ok(mut guard) = state.lock() {
                 guard.proc_mir_last_packet = None;
             }
             for _ in 0..10 {
-                if !mir_enabled.load(Ordering::Relaxed)
+                if stop_flag.load(Ordering::Relaxed)
+                    || !mir_enabled.load(Ordering::Relaxed)
                     || target_pid.load(Ordering::Relaxed) != pid
                 {
                     break;
@@ -356,6 +499,7 @@ fn run_process_loopback_session(
     state: &Arc<Mutex<RingState>>,
     mir_enabled: &AtomicBool,
     target_pid: &AtomicU32,
+    stop_flag: &AtomicBool,
     byte_queue: &mut VecDeque<u8>,
 ) -> Result<(), ()> {
     let desired_format = wasapi::WaveFormat::new(
@@ -379,7 +523,10 @@ fn run_process_loopback_session(
     let cap = client.get_audiocaptureclient().map_err(|_| ())?;
     client.start_stream().map_err(|_| ())?;
 
-    while mir_enabled.load(Ordering::Relaxed) && target_pid.load(Ordering::Relaxed) == pid {
+    while !stop_flag.load(Ordering::Relaxed)
+        && mir_enabled.load(Ordering::Relaxed)
+        && target_pid.load(Ordering::Relaxed) == pid
+    {
         let new_frames = cap.get_next_packet_size().ok().flatten().unwrap_or(0);
         if new_frames > 0 {
             let needed = new_frames as usize * 8;
@@ -423,4 +570,59 @@ fn run_process_loopback_session(
 
     let _ = client.stop_stream();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ring() -> Arc<Mutex<RingState>> {
+        Arc::new(Mutex::new(RingState {
+            samples: VecDeque::with_capacity(FFT_SIZE * 2),
+            stt_samples: VecDeque::new(),
+            mir_samples: VecDeque::new(),
+            proc_mir_samples: VecDeque::new(),
+            proc_mir_last_packet: None,
+            mid_energy_ema: 0.0,
+            side_energy_ema: 0.0,
+            proc_mid_energy_ema: 0.0,
+            proc_side_energy_ema: 0.0,
+            sample_rate: 48_000,
+            last_packet: None,
+            active_device: String::new(),
+        }))
+    }
+
+    #[test]
+    fn reconnect_decision_matrix_covers_switch_error_and_missing_device() {
+        assert!(!should_reconnect_loopback(false, false, None, ""));
+        assert!(!should_reconnect_loopback(true, false, Some(""), "Speakers"));
+        assert!(should_reconnect_loopback(false, false, Some("Headphones"), ""));
+        assert!(should_reconnect_loopback(true, true, Some("Speakers"), "Speakers"));
+        assert!(should_reconnect_loopback(true, false, Some("Headphones"), "Speakers"));
+        assert!(!should_reconnect_loopback(true, false, Some("Speakers"), "Speakers"));
+    }
+
+    #[test]
+    fn stereo_mid_side_clamps_and_separates_channels() {
+        assert_eq!(stereo_mid_side(1.0, 1.0), (1.0, 0.0));
+        assert_eq!(stereo_mid_side(1.0, -1.0), (0.0, 1.0));
+        assert_eq!(stereo_mid_side(2.5, -3.0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn push_interleaved_updates_ring_stt_mir_and_side_ema() {
+        let state = test_ring();
+        let stt = AtomicBool::new(true);
+        let mir = AtomicBool::new(true);
+        let data = [1.0f32, -1.0, 0.5, -0.5, 0.25, -0.25, 0.0, 0.0];
+        push_interleaved(&state, &stt, &mir, &data, 2, 44_100);
+        let g = state.lock().unwrap();
+        assert_eq!(g.sample_rate, 44_100);
+        assert_eq!(g.samples.len(), 4);
+        assert_eq!(g.stt_samples.len(), 4);
+        assert_eq!(g.mir_samples.len(), 4);
+        assert!(g.side_energy_ema > g.mid_energy_ema);
+        assert!(g.last_packet.is_some());
+    }
 }

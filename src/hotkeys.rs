@@ -507,4 +507,20 @@ mod tests {
         assert!(!HotkeyBind::new(0, VK_RBUTTON as u32).is_safe_for_typing());
         assert!(HotkeyBind::new(MOD_CONTROL, VK_RBUTTON as u32).is_safe_for_typing());
     }
+
+    #[test]
+    fn hotkeys_config_set_bind_and_serde_roundtrip() {
+        let mut cfg = HotkeysConfig::default();
+        let side = HotkeyBind::new(0, VK_XBUTTON1 as u32);
+        cfg.set_bind(HotkeyAction::PlayPause, side);
+        assert_eq!(cfg.bind(HotkeyAction::PlayPause), side);
+        cfg.set_bind(HotkeyAction::MuteToggle, HotkeyBind::unbound());
+        assert!(!cfg.bind(HotkeyAction::MuteToggle).is_bound());
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: HotkeysConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+        assert!(HotkeyAction::VolumeUp.allow_repeat());
+        assert!(HotkeyAction::VolumeDown.allow_repeat());
+        assert!(!HotkeyAction::PlayPause.allow_repeat());
+    }
 }

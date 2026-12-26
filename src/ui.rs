@@ -40,17 +40,17 @@ use std::path::PathBuf;
 use std::ptr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    CloseHandle, BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
-    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HBITMAP, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+    EnumDisplayMonitors, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer};
@@ -79,7 +79,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONUP,
     WM_SETCURSOR, WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -234,6 +235,7 @@ struct AppState {
     last_media_filter: (String, SourceFilter),
     last_mir_enabled: bool,
     cached_monitor: Option<(RECT, RECT)>,
+    cached_edge_monitor: Option<(RECT, RECT)>,
     last_mon_check: Instant,
     edge_presented_geom: (i32, i32, i32, i32),
     prev_edge_dirty_top: usize,
@@ -456,6 +458,7 @@ impl AppState {
             last_media_filter: (settings.preferred_source.clone(), settings.source_filter),
             last_mir_enabled: true,
             cached_monitor: None,
+            cached_edge_monitor: None,
             last_mon_check: past_now,
             edge_presented_geom: (0, 0, 0, 0),
             prev_edge_dirty_top: 0,
@@ -580,9 +583,9 @@ fn main_hwnd() -> HWND {
     MAIN_HWND.with(Cell::get)
 }
 
-fn scale(px: i32, dpi: i32) -> i32 {
-    (px * dpi + 48) / 96
-}
+mod geometry;
+use geometry::*;
+
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -596,12 +599,6 @@ pub fn save_settings() {
     with_state(|s| s.save());
 }
 
-fn format_mm_ss(ms: u64) -> String {
-    let total_s = ms / 1000;
-    let m = total_s / 60;
-    let s = total_s % 60;
-    format!("{m}:{s:02}")
-}
 
 pub fn set_mode(mode: VizMode) {
     with_state(|s| {
@@ -621,56 +618,6 @@ pub fn set_mode(mode: VizMode) {
     });
 }
 
-const EDGE_SUBTITLE_STAGE_H: i32 = 96;
-
-fn edge_aura_total_height(base_h: i32, subs_active: bool, dpi: i32) -> i32 {
-    let rib_max = edge_aura_ribbon_max_h(dpi).max(scale(base_h, dpi));
-    if subs_active {
-        rib_max + scale(EDGE_SUBTITLE_STAGE_H, dpi)
-    } else {
-        rib_max
-    }
-}
-
-fn edge_aura_hit_top_y(win_h: i32, hover_anim: f32, edge_h_px: u8, dpi: i32) -> i32 {
-    let active_h = if hover_anim > 0.18 {
-        edge_aura_ribbon_max_h(dpi) + scale(4, dpi)
-    } else {
-        scale(edge_h_px as i32 + 4, dpi)
-    };
-    (win_h - active_h).max(0)
-}
-
-fn is_stretched_card_size(w: i32, h: i32, mon_w: i32, dpi: i32) -> bool {
-    w >= mon_w - scale(60, dpi) && h <= scale(260, dpi)
-}
-
-fn sanitize_card_geom(
-    geom: Option<(i32, i32, i32, i32)>,
-    work: RECT,
-    mon_w: i32,
-    dpi: i32,
-    default_size: (i32, i32),
-) -> (i32, i32, i32, i32) {
-    let min_w = scale(MIN_WIDTH, dpi);
-    let min_h = scale(MIN_HEIGHT, dpi);
-    let work_w = (work.right - work.left).max(min_w);
-    let work_h = (work.bottom - work.top).max(min_h);
-    if let Some((gx, gy, gw, gh)) = geom {
-        if !is_stretched_card_size(gw, gh, mon_w, dpi) && gw >= min_w && gh >= min_h {
-            let dw = gw.clamp(min_w, work_w);
-            let dh = gh.clamp(min_h, work_h);
-            let dx = gx.clamp(work.left, (work.right - dw).max(work.left));
-            let dy = gy.clamp(work.top, (work.bottom - dh).max(work.top));
-            return (dx, dy, dw, dh);
-        }
-    }
-    let dw = default_size.0.clamp(min_w, work_w);
-    let dh = default_size.1.clamp(min_h, work_h);
-    let dx = work.left + ((work_w - dw) / 2).max(0);
-    let dy = (work.bottom - dh - scale(72, dpi)).clamp(work.top, (work.bottom - dh).max(work.top));
-    (dx, dy, dw, dh)
-}
 
 fn monitor_work_and_width(hwnd: HWND) -> (RECT, i32) {
     unsafe {
@@ -814,16 +761,149 @@ pub fn set_show_lyrics(show: bool) {
     });
 }
 
+unsafe extern "system" fn enum_monitors_cb(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam as *mut Vec<(RECT, RECT)>);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+        list.push((mi.rcWork, mi.rcMonitor));
+    }
+    1
+}
+
+fn enumerate_monitors() -> Vec<(RECT, RECT)> {
+    let mut list: Vec<(RECT, RECT)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            Some(enum_monitors_cb),
+            (&mut list as *mut Vec<(RECT, RECT)>) as LPARAM,
+        );
+    }
+    list.sort_by_key(|(_, mon)| (mon.left, mon.top));
+    list
+}
+
+
+pub fn active_media_app_name() -> String {
+    with_state(|s| s.media_info.app_name.clone()).unwrap_or_default()
+}
+
+pub fn bridge_status_label() -> String {
+    with_state(|s| {
+        let (cnt, site, playing) = s.bridge.status_summary();
+        format_bridge_status(cnt, site.as_deref(), playing)
+    })
+    .unwrap_or_else(|| format_bridge_status(0, None, false))
+}
+
+pub fn edge_monitor_label() -> String {
+    let idx = with_state(|s| s.settings.edge_monitor_index).unwrap_or(None);
+    let mons = enumerate_monitors();
+    match idx {
+        None => format!("Монитор: Авто ({} шт.)", mons.len().max(1)),
+        Some(i) => {
+            if let Some((_, m)) = mons.get(i) {
+                format!("Монитор {}: {}×{}", i + 1, m.right - m.left, m.bottom - m.top)
+            } else {
+                format!("Монитор: Авто ({} шт.)", mons.len().max(1))
+            }
+        }
+    }
+}
+
+pub fn cycle_edge_monitor(delta: isize) {
+    let count = enumerate_monitors().len();
+    if count == 0 {
+        return;
+    }
+    // Slots: 0 = None (Auto), 1..=count = Some(0..count)
+    let slots = (count + 1) as isize;
+    with_state(|s| {
+        let cur = match s.settings.edge_monitor_index {
+            None => 0isize,
+            Some(i) if i < count => (i + 1) as isize,
+            Some(_) => 0isize,
+        };
+        let next = (cur + delta).rem_euclid(slots);
+        s.settings.edge_monitor_index = if next == 0 {
+            None
+        } else {
+            Some((next - 1) as usize)
+        };
+        s.cached_edge_monitor = None;
+        s.force_redraw = true;
+        s.idle_settled = false;
+        s.save();
+    });
+}
+
+pub fn export_settings_to_path(path: &std::path::Path) -> Result<(), String> {
+    let json = with_state(|s| s.settings.to_export_json())
+        .ok_or_else(|| "приложение не готово".to_string())?
+        .map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
+pub fn import_settings_from_path(path: &std::path::Path) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let hwnd = main_hwnd();
+    let eff_topmost = with_state(|s| {
+        let next = s.settings.import_from_json(&raw)?;
+        s.settings = next;
+        s.cached_edge_monitor = None;
+        s.stt.configure(
+            s.settings.show_stt,
+            s.settings.stt_provider,
+            &s.settings.gemini_api_key,
+            &s.settings.groq_api_key,
+            s.settings.music_ai.silero_vad,
+        );
+        let suspend = (!s.settings.show_in_fullscreen() && s.fs_active)
+            || settings_ui::is_capturing_hotkey();
+        s.hotkey_mgr.sync(hwnd, &s.settings.hotkeys, suspend);
+        sync_mir_state(s);
+        s.force_redraw = true;
+        s.idle_settled = false;
+        s.save();
+        Ok::<bool, String>(effective_topmost(
+            s.settings.topmost,
+            s.settings.show_in_fullscreen(),
+            s.fs_active,
+        ))
+    })
+    .ok_or_else(|| "приложение не готово".to_string())??;
+    apply_topmost(hwnd, eff_topmost);
+    Ok(())
+}
+
 pub fn adjust_lyrics_offset(delta_ms: i32) {
     with_state(|s| {
-        s.settings.lyrics_offset_ms = (s.settings.lyrics_offset_ms + delta_ms).clamp(-3000, 3000);
+        let app = s.media_info.app_name.clone();
+        if app.trim().is_empty() {
+            s.settings.lyrics_offset_ms = (s.settings.lyrics_offset_ms + delta_ms).clamp(-3000, 3000);
+        } else {
+            let cur = s.settings.effective_lyrics_offset_ms(&app);
+            s.settings.set_lyrics_offset_for_app(&app, cur + delta_ms);
+        }
         s.save();
     });
 }
 
 pub fn reset_lyrics_offset() {
     with_state(|s| {
-        s.settings.lyrics_offset_ms = 0;
+        let app = s.media_info.app_name.clone();
+        if app.trim().is_empty() {
+            s.settings.lyrics_offset_ms = 0;
+        } else {
+            s.settings.reset_lyrics_offset_for_app(&app);
+        }
         s.save();
     });
 }
@@ -1391,13 +1471,6 @@ fn create_font_face(face_name: &str, px_height: i32, weight: i32, dpi: i32, qual
     }
 }
 
-fn effective_topmost(desktop_topmost: bool, show_in_fullscreen: bool, fs_active: bool) -> bool {
-    if fs_active {
-        show_in_fullscreen
-    } else {
-        desktop_topmost
-    }
-}
 
 unsafe fn is_hwnd_above_fg(hwnd: HWND, fg: HWND) -> bool {
     if hwnd.is_null() || fg.is_null() || hwnd == fg {
@@ -1496,17 +1569,6 @@ fn hit_test_resize_edge(cx: i32, cy: i32, w: i32, h: i32, dpi: i32, mini: bool) 
     ResizeEdge::None
 }
 
-fn rect_covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> bool {
-    let (wl, wt, wr, wb) = win;
-    let (ml, mt, mr, mb) = mon;
-    wl <= ml + 4 && wt <= mt + 4 && wr >= mr - 4 && wb >= mb - 4
-}
-
-fn clamp_card_to_bounds(x: i32, y: i32, w: i32, h: i32, bounds: RECT) -> (i32, i32) {
-    let max_x = (bounds.right - w).max(bounds.left);
-    let max_y = (bounds.bottom - h).max(bounds.top);
-    (x.clamp(bounds.left, max_x), y.clamp(bounds.top, max_y))
-}
 
 fn sync_fullscreen_and_zorder(hwnd: HWND, schedule_followup: bool) {
     let (want_fs, show_in_fs, desktop_topmost, visible) = with_state(|s| {
@@ -3973,6 +4035,15 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             if !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut mi) != 0 } {
                 state.cached_monitor = Some((mi.rcWork, mi.rcMonitor));
             }
+            if let Some(fb) = state.cached_monitor {
+                if state.settings.edge_monitor_index.is_some() {
+                    let mons = enumerate_monitors();
+                    state.cached_edge_monitor =
+                        Some(resolve_edge_monitor(&mons, state.settings.edge_monitor_index, fb));
+                } else {
+                    state.cached_edge_monitor = Some(fb);
+                }
+            }
         }
         let work_rect = state.cached_monitor.map(|m| m.0).unwrap_or_else(|| RECT {
             left: 0,
@@ -4229,7 +4300,9 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             let next_win = state.lyrics.current_window(
                 state.media_info.estimated_position_ms(),
                 state.media_info.duration_ms,
-                state.settings.lyrics_offset_ms,
+                state
+                    .settings
+                    .effective_lyrics_offset_ms(&state.media_info.app_name),
             );
             if next_win.line_id != state.lyric_window.line_id {
                 state.lyric_out_prev = std::mem::take(&mut state.lyric_window.prev);
@@ -4520,7 +4593,8 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             if let Some((work, mon_rc)) = state.cached_monitor {
                 match state.settings.window_form {
                     WindowForm::EdgeAura => {
-                        let edge_bounds = if state.fs_active { mon_rc } else { work };
+                        let (ework, emon_rc) = state.cached_edge_monitor.unwrap_or((work, mon_rc));
+                        let edge_bounds = if state.fs_active { emon_rc } else { ework };
                         let base_h = state.settings.edge_height_px as i32;
                         let rib_max_h = edge_aura_ribbon_max_h(dpi).max(scale(base_h, dpi));
                         let subs_active = state.settings.edge_show_subtitles
@@ -4860,24 +4934,6 @@ fn run_hotkey_action(hwnd: HWND, action: HotkeyAction) {
     }
 }
 
-fn edge_aura_wants_click_through(
-    is_edge: bool,
-    dragging: bool,
-    hover_btn: HoverButton,
-    on_edge_seek: bool,
-) -> bool {
-    is_edge && !dragging && hover_btn == HoverButton::None && !on_edge_seek
-}
-
-fn edge_aura_wants_raw_wheel(
-    is_edge: bool,
-    fs_active: bool,
-    hovered: bool,
-    visible: bool,
-    fs_hidden: bool,
-) -> bool {
-    is_edge && fs_active && hovered && visible && !fs_hidden
-}
 
 /// Registers/unregisters passive Raw Input mouse listening (read-only, no hook) strictly while
 /// hovering EdgeAura in fullscreen so wheel volume works over click-through empty ribbon areas
@@ -4980,10 +5036,82 @@ unsafe extern "system" fn wnd_proc(
         WM_DISPLAYCHANGE => {
             with_state(|s| {
                 s.cached_monitor = None;
+                s.cached_edge_monitor = None;
                 s.force_redraw = true;
                 s.idle_settled = false;
             });
             sync_fullscreen_and_zorder(hwnd, true);
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam & 0xFFFF) as i32).clamp(72, 384);
+            let old_dpi = DPI_CELL.with(|c| {
+                let prev = c.get();
+                c.set(new_dpi);
+                prev
+            });
+            let suggested = if lparam != 0 {
+                Some(*(lparam as *const RECT))
+            } else {
+                None
+            };
+            let new_fonts = (
+                create_font(13, FW_SEMIBOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
+                create_font(22, FW_BOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
+                create_font(15, FW_SEMIBOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
+                create_font(13, FW_SEMIBOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
+                create_font_face("Cascadia Mono", 11, FW_SEMIBOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
+            );
+            with_state(|s| {
+                let old_fonts = [
+                    s.font_title,
+                    s.font_lyric_active,
+                    s.font_lyric_side,
+                    s.font_stt,
+                    s.font_mono,
+                ];
+                for f in old_fonts {
+                    if !f.is_null() {
+                        DeleteObject(f);
+                    }
+                }
+                s.font_title = new_fonts.0;
+                s.font_lyric_active = new_fonts.1;
+                s.font_lyric_side = new_fonts.2;
+                s.font_stt = new_fonts.3;
+                s.font_mono = new_fonts.4;
+                if let Some(surf) = s.surface.take() {
+                    surf.destroy();
+                }
+                if let Some(sc) = s.text_scratch.take() {
+                    sc.destroy();
+                }
+                if let Some(surf) = s.vol_popup_surface.take() {
+                    surf.destroy();
+                }
+                if let Some(sc) = s.vol_popup_scratch.take() {
+                    sc.destroy();
+                }
+                s.normal_size = (
+                    rescale_dpi_size(s.normal_size.0, old_dpi, new_dpi, scale(MIN_WIDTH, new_dpi)),
+                    rescale_dpi_size(s.normal_size.1, old_dpi, new_dpi, scale(MIN_HEIGHT, new_dpi)),
+                );
+                if s.settings.window_form == WindowForm::Card {
+                    if let Some(rc) = suggested {
+                        s.win_x = rc.left;
+                        s.win_y = rc.top;
+                        s.win_w = (rc.right - rc.left).max(scale(MIN_WIDTH, new_dpi));
+                        s.win_h = (rc.bottom - rc.top).max(scale(MIN_HEIGHT, new_dpi));
+                    } else {
+                        s.win_w = rescale_dpi_size(s.win_w, old_dpi, new_dpi, scale(MIN_WIDTH, new_dpi));
+                        s.win_h = rescale_dpi_size(s.win_h, old_dpi, new_dpi, scale(MIN_HEIGHT, new_dpi));
+                    }
+                }
+                s.cached_monitor = None;
+                s.cached_edge_monitor = None;
+                s.force_redraw = true;
+                s.idle_settled = false;
+            });
             0
         }
         WM_FS_RECHECK => {
@@ -6097,5 +6225,38 @@ mod tests {
         assert!(!edge_aura_wants_raw_wheel(true, true, true, false, false));
         assert!(!edge_aura_wants_raw_wheel(true, true, true, true, true));
         assert!(!edge_aura_wants_raw_wheel(false, true, true, true, false));
+    }
+
+    #[test]
+    fn monitor_selection_dpi_rescale_and_bridge_status() {
+        let m0 = (
+            RECT { left: 0, top: 0, right: 1920, bottom: 1032 },
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        );
+        let m1 = (
+            RECT { left: 1920, top: 0, right: 4480, bottom: 1392 },
+            RECT { left: 1920, top: 0, right: 4480, bottom: 1440 },
+        );
+        let mons = [m0, m1];
+        assert_eq!(resolve_edge_monitor(&mons, None, m0).1.right, 1920);
+        assert_eq!(resolve_edge_monitor(&mons, Some(1), m0).1.right, 4480);
+        assert_eq!(resolve_edge_monitor(&mons, Some(9), m0).1.right, 1920);
+
+        assert_eq!(rescale_dpi_size(660, 96, 144, 280), 990);
+        assert_eq!(rescale_dpi_size(990, 144, 96, 280), 660);
+        assert_eq!(rescale_dpi_size(100, 96, 96, 280), 280);
+
+        assert_eq!(
+            format_bridge_status(0, None, false),
+            "Мост браузера: ожидание (порт 47321)"
+        );
+        assert_eq!(
+            format_bridge_status(2, Some("Twitch"), true),
+            "Мост браузера: Twitch (играет, 2 вкл.)"
+        );
+        assert_eq!(
+            format_bridge_status(1, Some("YouTube"), false),
+            "Мост браузера: YouTube (1 вкл.)"
+        );
     }
 }

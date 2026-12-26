@@ -380,6 +380,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub edge_show_subtitles: bool,
     #[serde(default)]
+    pub edge_monitor_index: Option<usize>,
+    #[serde(default)]
     pub dock_to_player: bool,
     #[serde(default = "default_true")]
     pub living_lyrics: bool,
@@ -446,6 +448,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub lyrics_offset_ms: i32,
     #[serde(default)]
+    pub lyrics_offsets_by_app: std::collections::BTreeMap<String, i32>,
+    #[serde(default)]
     pub music_ai: MusicAiConfig,
     #[serde(default)]
     pub joker_switch: JokerSwitchConfig,
@@ -488,6 +492,7 @@ impl Default for AppSettings {
             edge_intensity_pct: default_edge_intensity(),
             edge_height_px: default_edge_height(),
             edge_show_subtitles: true,
+            edge_monitor_index: None,
             dock_to_player: false,
             living_lyrics: true,
             atmosphere_fx: true,
@@ -521,6 +526,7 @@ impl Default for AppSettings {
             dancer_positions: std::collections::BTreeMap::new(),
             dancer_pos_x: 1.0,
             lyrics_offset_ms: 0,
+            lyrics_offsets_by_app: std::collections::BTreeMap::new(),
             music_ai: MusicAiConfig::default(),
             joker_switch: JokerSwitchConfig::default(),
         }
@@ -540,37 +546,101 @@ impl AppSettings {
         }
     }
 
+    pub fn effective_lyrics_offset_ms(&self, app_name: &str) -> i32 {
+        let key = app_name.trim().to_lowercase();
+        if !key.is_empty() {
+            if let Some(&v) = self.lyrics_offsets_by_app.get(&key) {
+                return v.clamp(-3000, 3000);
+            }
+        }
+        self.lyrics_offset_ms.clamp(-3000, 3000)
+    }
+
+    pub fn set_lyrics_offset_for_app(&mut self, app_name: &str, ms: i32) {
+        let clamped = ms.clamp(-3000, 3000);
+        let key = app_name.trim().to_lowercase();
+        if key.is_empty() {
+            self.lyrics_offset_ms = clamped;
+        } else {
+            self.lyrics_offsets_by_app.insert(key, clamped);
+        }
+    }
+
+    pub fn reset_lyrics_offset_for_app(&mut self, app_name: &str) {
+        let key = app_name.trim().to_lowercase();
+        if key.is_empty() {
+            self.lyrics_offset_ms = 0;
+        } else {
+            self.lyrics_offsets_by_app.remove(&key);
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.opacity_pct = self.opacity_pct.clamp(35, 100);
+        self.edge_intensity_pct = self.edge_intensity_pct.clamp(20, 160);
+        self.edge_height_px = self.edge_height_px.clamp(12, 56);
+        if self.active_dancers.is_none() {
+            let initial = if let Some(cid) = self.active_custom_hero_id.clone() {
+                cid
+            } else {
+                self.dancer_kind.hero_id().to_string()
+            };
+            self.active_dancers = Some(vec![initial]);
+        }
+        if self.show_in_fullscreen.is_none() {
+            // Migrate legacy fullscreen_autohide (inverted semantics) + respect old hotkey opt-in.
+            self.show_in_fullscreen = Some(!self.fullscreen_autohide);
+        }
+        self.fullscreen_autohide = !self.show_in_fullscreen();
+        self.dancer_pos_x = self.dancer_pos_x.clamp(0.0, 1.0);
+        self.lyrics_offset_ms = self.lyrics_offset_ms.clamp(-3000, 3000);
+        let mut norm_offsets = std::collections::BTreeMap::new();
+        for (k, v) in std::mem::take(&mut self.lyrics_offsets_by_app) {
+            let nk = k.trim().to_lowercase();
+            if !nk.is_empty() {
+                norm_offsets.insert(nk, v.clamp(-3000, 3000));
+            }
+        }
+        self.lyrics_offsets_by_app = norm_offsets;
+        self.music_ai.latency_comp_ms = self.music_ai.latency_comp_ms.clamp(0.0, 120.0);
+        self.music_ai.music_speech_gate = self.music_ai.music_speech_gate.clamp(0.05, 0.90);
+        self.joker_switch.crossfade_sec = self.joker_switch.crossfade_sec.clamp(0.03, 1.0);
+        self.joker_switch.idle_enter_sec = self.joker_switch.idle_enter_sec.clamp(0.2, 10.0);
+        self.joker_switch.switch_cooldown_sec = self.joker_switch.switch_cooldown_sec.clamp(0.2, 15.0);
+        self.joker_switch.min_hold_sec = self.joker_switch.min_hold_sec.clamp(0.2, 15.0);
+        self.joker_switch.cam_zoom_strength = self.joker_switch.cam_zoom_strength.clamp(0.0, 1.5);
+    }
+
+    /// Exports settings JSON with API keys stripped so files can be shared safely.
+    pub fn to_export_json(&self) -> io::Result<String> {
+        let mut safe = self.clone();
+        safe.gemini_api_key.clear();
+        safe.groq_api_key.clear();
+        serde_json::to_string_pretty(&safe)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Imports settings JSON, clamping values and keeping existing local API keys when omitted.
+    pub fn import_from_json(&self, raw: &str) -> Result<Self, String> {
+        let mut imported: Self =
+            serde_json::from_str(raw).map_err(|e| format!("неверный JSON: {e}"))?;
+        if imported.gemini_api_key.trim().is_empty() {
+            imported.gemini_api_key.clone_from(&self.gemini_api_key);
+        }
+        if imported.groq_api_key.trim().is_empty() {
+            imported.groq_api_key.clone_from(&self.groq_api_key);
+        }
+        imported.sanitize();
+        Ok(imported)
+    }
+
     pub fn load_from_path(path: &Path) -> Self {
         let data = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(_) => return Self::default(),
         };
         let mut s: Self = serde_json::from_str(&data).unwrap_or_default();
-        s.opacity_pct = s.opacity_pct.clamp(35, 100);
-        s.edge_intensity_pct = s.edge_intensity_pct.clamp(20, 160);
-        s.edge_height_px = s.edge_height_px.clamp(12, 56);
-        if s.active_dancers.is_none() {
-            let initial = if let Some(cid) = s.active_custom_hero_id.clone() {
-                cid
-            } else {
-                s.dancer_kind.hero_id().to_string()
-            };
-            s.active_dancers = Some(vec![initial]);
-        }
-        if s.show_in_fullscreen.is_none() {
-            // Migrate legacy fullscreen_autohide (inverted semantics) + respect old hotkey opt-in.
-            s.show_in_fullscreen = Some(!s.fullscreen_autohide);
-        }
-        s.fullscreen_autohide = !s.show_in_fullscreen();
-        s.dancer_pos_x = s.dancer_pos_x.clamp(0.0, 1.0);
-        s.lyrics_offset_ms = s.lyrics_offset_ms.clamp(-3000, 3000);
-        s.music_ai.latency_comp_ms = s.music_ai.latency_comp_ms.clamp(0.0, 120.0);
-        s.music_ai.music_speech_gate = s.music_ai.music_speech_gate.clamp(0.05, 0.90);
-        s.joker_switch.crossfade_sec = s.joker_switch.crossfade_sec.clamp(0.03, 1.0);
-        s.joker_switch.idle_enter_sec = s.joker_switch.idle_enter_sec.clamp(0.2, 10.0);
-        s.joker_switch.switch_cooldown_sec = s.joker_switch.switch_cooldown_sec.clamp(0.2, 15.0);
-        s.joker_switch.min_hold_sec = s.joker_switch.min_hold_sec.clamp(0.2, 15.0);
-        s.joker_switch.cam_zoom_strength = s.joker_switch.cam_zoom_strength.clamp(0.0, 1.5);
+        s.sanitize();
         s
     }
 
@@ -818,6 +888,7 @@ mod tests {
             edge_intensity_pct: 120,
             edge_height_px: 30,
             edge_show_subtitles: false,
+            edge_monitor_index: Some(1),
             dock_to_player: true,
             living_lyrics: true,
             atmosphere_fx: false,
@@ -858,6 +929,11 @@ mod tests {
             },
             dancer_pos_x: 0.25,
             lyrics_offset_ms: -200,
+            lyrics_offsets_by_app: {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert("liner".to_string(), 300);
+                m
+            },
             music_ai: MusicAiConfig::default(),
             joker_switch: JokerSwitchConfig::default(),
         };
@@ -890,5 +966,50 @@ mod tests {
         assert!((orig.0 as i32 - back.0 as i32).abs() <= 2);
         assert!((orig.1 as i32 - back.1 as i32).abs() <= 2);
         assert!((orig.2 as i32 - back.2 as i32).abs() <= 2);
+    }
+
+    #[test]
+    fn per_app_lyrics_offsets_fallback_and_clamp() {
+        let mut s = AppSettings {
+            lyrics_offset_ms: -200,
+            ..Default::default()
+        };
+        assert_eq!(s.effective_lyrics_offset_ms("Spotify"), -200);
+        s.set_lyrics_offset_for_app("Liner", 450);
+        assert_eq!(s.effective_lyrics_offset_ms("liner"), 450);
+        assert_eq!(s.effective_lyrics_offset_ms("  LINER "), 450);
+        assert_eq!(s.effective_lyrics_offset_ms("Spotify"), -200);
+        s.set_lyrics_offset_for_app("Yandex", 9999);
+        assert_eq!(s.effective_lyrics_offset_ms("yandex"), 3000);
+        s.reset_lyrics_offset_for_app("Liner");
+        assert_eq!(s.effective_lyrics_offset_ms("Liner"), -200);
+    }
+
+    #[test]
+    fn export_strips_api_keys_and_import_preserves_local_keys_and_sanitizes() {
+        let local = AppSettings {
+            gemini_api_key: "AIza-local".to_string(),
+            groq_api_key: "gsk_local".to_string(),
+            palette: PaletteKind::Ocean,
+            opacity_pct: 82,
+            ..Default::default()
+        };
+        let exported = local.to_export_json().unwrap();
+        assert!(!exported.contains("AIza-local"));
+        assert!(!exported.contains("gsk_local"));
+
+        let imported = local.import_from_json(&exported).unwrap();
+        assert_eq!(imported.gemini_api_key, "AIza-local");
+        assert_eq!(imported.groq_api_key, "gsk_local");
+        assert_eq!(imported.palette, PaletteKind::Ocean);
+        assert_eq!(imported.opacity_pct, 82);
+
+        let bad_vals = r#"{"opacity_pct":5,"edge_height_px":200,"lyrics_offsets_by_app":{" Liner ":9000,"":100}}"#;
+        let clamped = local.import_from_json(bad_vals).unwrap();
+        assert_eq!(clamped.opacity_pct, 35);
+        assert_eq!(clamped.edge_height_px, 56);
+        assert_eq!(clamped.effective_lyrics_offset_ms("liner"), 3000);
+        assert!(!clamped.lyrics_offsets_by_app.contains_key(""));
+        assert!(local.import_from_json("{broken").is_err());
     }
 }

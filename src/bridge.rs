@@ -307,6 +307,22 @@ impl MediaBridge {
         Self { inner }
     }
 
+    pub fn status_summary(&self) -> (usize, Option<String>, bool) {
+        let Ok(mut g) = self.inner.lock() else {
+            return (0, None, false);
+        };
+        g.prune_stale();
+        let count = g.tabs.len();
+        if count == 0 {
+            return (0, None, false);
+        }
+        let active = g.select_tab("", "", SourceFilter::Auto);
+        match active {
+            Some(t) => (count, Some(t.site), t.is_playing),
+            None => (count, None, false),
+        }
+    }
+
     pub fn active_tab(
         &self,
         media_app: &str,
@@ -679,5 +695,44 @@ mod tests {
             ack_seq: cmd.seq,
         });
         assert!(cleared.is_none());
+    }
+
+    #[test]
+    fn status_summary_tracks_live_tab_count_and_active_site() {
+        let bridge = MediaBridge {
+            inner: Arc::new(Mutex::new(BridgeInner::new())),
+        };
+        assert_eq!(bridge.status_summary(), (0, None, false));
+        {
+            let mut g = bridge.inner.lock().unwrap();
+            g.apply_sync(SyncRequest {
+                tab_id: "yt".to_string(),
+                site: "YouTube".to_string(),
+                host: "www.youtube.com".to_string(),
+                title: "Video".to_string(),
+                volume: 0.5,
+                muted: false,
+                is_playing: false,
+                can_repeat: false,
+                repeat_mode: "off".to_string(),
+                ack_seq: 0,
+            });
+            g.apply_sync(SyncRequest {
+                tab_id: "tw".to_string(),
+                site: "Twitch".to_string(),
+                host: "www.twitch.tv".to_string(),
+                title: "Stream".to_string(),
+                volume: 0.7,
+                muted: false,
+                is_playing: true,
+                can_repeat: false,
+                repeat_mode: "off".to_string(),
+                ack_seq: 0,
+            });
+        }
+        let (cnt, site, playing) = bridge.status_summary();
+        assert_eq!(cnt, 2);
+        assert_eq!(site.as_deref(), Some("Twitch"));
+        assert!(playing);
     }
 }

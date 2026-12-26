@@ -1,8 +1,15 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const LYRICS_CACHE_VERSION: u32 = 1;
+const LYRICS_CACHE_MAX_FILES: usize = 250;
+const LYRICS_FOUND_TTL_SECS: u64 = 30 * 86_400;
+const LYRICS_MISS_TTL_SECS: u64 = 2 * 86_400;
 
 #[derive(Debug, Clone, Deserialize)]
 struct LrcLibResponse {
@@ -18,7 +25,7 @@ struct LrcLibResponse {
     instrumental: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedLine {
     pub start_ms: u64,
     pub end_ms: Option<u64>,
@@ -39,7 +46,7 @@ pub struct LyricsWindow {
     pub has_word_timing: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 enum TrackLyrics {
     #[default]
     Empty,
@@ -417,8 +424,128 @@ enum FetchOutcome {
     TransientError,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskLyricsEntry {
+    version: u32,
+    key: String,
+    cached_at_unix: u64,
+    has_synced: bool,
+    had_duration: bool,
+    lyrics: TrackLyrics,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn lyrics_cache_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("pulsescope").join("lyrics_cache")
+    } else {
+        PathBuf::from("pulsescope_lyrics_cache")
+    }
+}
+
+fn lyrics_cache_filename(cache_key: &str) -> String {
+    // Deterministic FNV-1a 64-bit hex hash avoids invalid Windows path chars.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in cache_key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}.json")
+}
+
+fn is_disk_entry_fresh(entry: &DiskLyricsEntry, expected_key: &str, now_unix: u64) -> bool {
+    if entry.version != LYRICS_CACHE_VERSION || entry.key != expected_key {
+        return false;
+    }
+    let ttl = match entry.lyrics {
+        TrackLyrics::Empty => LYRICS_MISS_TTL_SECS,
+        _ => LYRICS_FOUND_TTL_SECS,
+    };
+    now_unix.saturating_sub(entry.cached_at_unix) < ttl
+}
+
+fn load_disk_cache_in(dir: &Path, cache_key: &str, now_unix: u64) -> Option<(TrackLyrics, bool, bool)> {
+    let path = dir.join(lyrics_cache_filename(cache_key));
+    let raw = fs::read_to_string(&path).ok()?;
+    let entry: DiskLyricsEntry = serde_json::from_str(&raw).ok()?;
+    if !is_disk_entry_fresh(&entry, cache_key, now_unix) {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    Some((entry.lyrics, entry.has_synced, entry.had_duration))
+}
+
+fn prune_disk_cache_dir(dir: &Path, max_files: usize) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                return None;
+            }
+            let modified = e.metadata().ok()?.modified().ok().unwrap_or(UNIX_EPOCH);
+            Some((modified, p))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(m, _)| *m);
+    let drop_n = files.len() - max_files;
+    for (_, p) in files.into_iter().take(drop_n) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn save_disk_cache_in(
+    dir: &Path,
+    cache_key: &str,
+    lyrics: &TrackLyrics,
+    has_synced: bool,
+    had_duration: bool,
+    now_unix: u64,
+) {
+    if cache_key.is_empty() {
+        return;
+    }
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let entry = DiskLyricsEntry {
+        version: LYRICS_CACHE_VERSION,
+        key: cache_key.to_string(),
+        cached_at_unix: now_unix,
+        has_synced,
+        had_duration,
+        lyrics: lyrics.clone(),
+    };
+    let Ok(json) = serde_json::to_string(&entry) else {
+        return;
+    };
+    let fname = lyrics_cache_filename(cache_key);
+    let target = dir.join(&fname);
+    let tmp = dir.join(format!(".{fname}.tmp"));
+    if fs::write(&tmp, json).is_ok() {
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+        let _ = fs::rename(&tmp, &target);
+        prune_disk_cache_dir(dir, LYRICS_CACHE_MAX_FILES);
+    }
+}
+
 fn worker_loop(state: Arc<Mutex<SharedState>>) {
     let mut cache: HashMap<String, (TrackLyrics, bool, bool)> = HashMap::new();
+    let disk_dir = lyrics_cache_dir();
     let mut last_fetched_cache_key = String::new();
     let mut last_fetched_had_dur = false;
     let mut last_fetched_synced = false;
@@ -455,9 +582,20 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
         let cached_opt = if retry_for_dur {
             None
         } else {
-            cache.get(&cache_key).cloned().filter(|(_, synced, had_dur)| {
-                *synced || *had_dur || !has_dur
-            })
+            cache
+                .get(&cache_key)
+                .cloned()
+                .filter(|(_, synced, had_dur)| *synced || *had_dur || !has_dur)
+                .or_else(|| {
+                    load_disk_cache_in(&disk_dir, &cache_key, unix_now_secs())
+                        .filter(|(_, synced, had_dur)| *synced || *had_dur || !has_dur)
+                        .inspect(|val| {
+                            if cache.len() > 96 {
+                                cache.clear();
+                            }
+                            cache.insert(cache_key.clone(), val.clone());
+                        })
+                })
         };
 
         let result_opt = if let Some((lyrics, synced, had_dur)) = cached_opt {
@@ -473,6 +611,14 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
                         cache.clear();
                     }
                     cache.insert(cache_key.clone(), (lyrics.clone(), has_synced, had_duration));
+                    save_disk_cache_in(
+                        &disk_dir,
+                        &cache_key,
+                        &lyrics,
+                        has_synced,
+                        had_duration,
+                        unix_now_secs(),
+                    );
                     Some((lyrics, has_synced, had_duration))
                 }
                 FetchOutcome::NotFound { had_duration } => {
@@ -480,6 +626,14 @@ fn worker_loop(state: Arc<Mutex<SharedState>>) {
                         cache.clear();
                     }
                     cache.insert(cache_key.clone(), (TrackLyrics::Empty, false, had_duration));
+                    save_disk_cache_in(
+                        &disk_dir,
+                        &cache_key,
+                        &TrackLyrics::Empty,
+                        false,
+                        had_duration,
+                        unix_now_secs(),
+                    );
                     Some((TrackLyrics::Empty, false, had_duration))
                 }
                 FetchOutcome::TransientError => {
@@ -1714,5 +1868,61 @@ mod tests {
         };
         let sc = score_lrclib_candidate(&yo, "Артист, Другой", "Звезды (Single Version)", 181_000);
         assert!(sc >= 250, "expected strong match, got {sc}");
+    }
+
+    #[test]
+    fn disk_cache_roundtrip_ttl_and_prune_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "pulsescope_lyrics_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let key = "artist||song";
+        let f1 = lyrics_cache_filename(key);
+        let f2 = lyrics_cache_filename(key);
+        assert_eq!(f1, f2);
+        assert!(f1.ends_with(".json"));
+        assert_ne!(f1, lyrics_cache_filename("artist||other"));
+
+        let sample = TrackLyrics::Synced {
+            lines: vec![SyncedLine {
+                start_ms: 1500,
+                end_ms: Some(4000),
+                text: "Привет мир".to_string(),
+                words: vec![(1500, "Привет".to_string()), (2500, "мир".to_string())],
+            }],
+            ms_per_unit: 180.0,
+        };
+        let now = 1_700_000_000;
+        save_disk_cache_in(&dir, key, &sample, true, true, now);
+        let (loaded, synced, had_dur) = load_disk_cache_in(&dir, key, now + 3600).expect("hit");
+        assert!(synced && had_dur);
+        match loaded {
+            TrackLyrics::Synced { lines, ms_per_unit } => {
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].text, "Привет мир");
+                assert!((ms_per_unit - 180.0).abs() < 1e-4);
+            }
+            _ => panic!("expected synced"),
+        }
+        // Expired Found entry is removed cleanly.
+        assert!(load_disk_cache_in(&dir, key, now + LYRICS_FOUND_TTL_SECS + 1).is_none());
+
+        // NotFound expires faster than Found.
+        let miss_key = "nobody||missing";
+        save_disk_cache_in(&dir, miss_key, &TrackLyrics::Empty, false, true, now);
+        assert!(load_disk_cache_in(&dir, miss_key, now + 3600).is_some());
+        assert!(load_disk_cache_in(&dir, miss_key, now + LYRICS_MISS_TTL_SECS + 1).is_none());
+
+        // Pruning caps file count.
+        for i in 0..5 {
+            save_disk_cache_in(&dir, &format!("a||{i}"), &TrackLyrics::Empty, false, true, now + i);
+        }
+        prune_disk_cache_dir(&dir, 3);
+        let remain = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(remain, 3);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
