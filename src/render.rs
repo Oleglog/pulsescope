@@ -599,13 +599,15 @@ pub fn draw_vertical_volume_popup(
     let radius = hw;
 
     let border_w = 0.5 + 0.5 * scale_f.max(1.0);
+    let pop_fill = lerp_rgb(lerp_rgb((12, 13, 18), pal.bg, 0.72), pal.stop_a, 0.14);
+    let pop_border = lerp_rgb(pal.accent, (255, 255, 255), 0.26);
     for y in 0..h {
         let fy = y as f32 + 0.5;
         for x in 0..w {
             let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, radius);
             if d < 0.8 {
                 let cov = (0.8 - d).clamp(0.0, 1.0) * a;
-                blend_premul_px(buf, w, h, x as i32, y as i32, (13, 14, 18), cov * 0.94);
+                blend_premul_px(buf, w, h, x as i32, y as i32, pop_fill, cov * 0.94);
             }
             if d.abs() < border_w {
                 blend_premul_px(
@@ -614,8 +616,8 @@ pub fn draw_vertical_volume_popup(
                     h,
                     x as i32,
                     y as i32,
-                    (255, 255, 255),
-                    (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * a * 0.16,
+                    pop_border,
+                    (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * a * 0.34,
                 );
             }
         }
@@ -911,10 +913,21 @@ fn draw_repeat_icon(
     }
 }
 
+#[inline]
+fn sample_palette_span(pal: Palette, u: f32) -> (u8, u8, u8) {
+    let t = u.clamp(0.0, 1.0);
+    if t < 0.5 {
+        lerp_rgb(pal.stop_a, pal.stop_b, t * 2.0)
+    } else {
+        lerp_rgb(pal.stop_b, pal.stop_c, (t - 0.5) * 2.0)
+    }
+}
+
 fn draw_glass_capsule(
     buf: &mut [u32],
     dims: (usize, usize),
     rc: BtnRect,
+    pal: Palette,
     anim: f32,
     scale_f: f32,
     is_premul: bool,
@@ -924,6 +937,8 @@ fn draw_glass_capsule(
     let cy = (rc.1 + rc.3) as f32 * 0.5;
     let hw = (rc.2 - rc.0) as f32 * 0.5;
     let hh = (rc.3 - rc.1) as f32 * 0.5;
+    let inv_w = 1.0 / (rc.2 - rc.0).max(1) as f32;
+    let base_dark = lerp_rgb((12, 13, 18), pal.bg, 0.72);
     let radius = hw.min(hh);
     let sh_pad = (6.0 * scale_f).ceil() as i32;
     let sh_off_y = 2.5 * scale_f;
@@ -950,19 +965,25 @@ fn draw_glass_capsule(
                 );
             }
             let d = sd_round_rect(fx, fy, cx, cy, hw, hh, radius);
-            if d < 0.8 {
-                let cov = (0.8 - d).clamp(0.0, 1.0) * anim;
-                put_ui_px(buf, (w, h), (x, y), (14, 15, 20), cov * 0.86, is_premul);
-            }
-            if d.abs() < border_w {
-                put_ui_px(
-                    buf,
-                    (w, h),
-                    (x, y),
-                    (255, 255, 255),
-                    (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * anim * 0.14,
-                    is_premul,
-                );
+            if d < 0.8 || d.abs() < border_w {
+                let u = (fx - rc.0 as f32) * inv_w;
+                let grad = sample_palette_span(pal, u);
+                if d < 0.8 {
+                    let cov = (0.8 - d).clamp(0.0, 1.0) * anim;
+                    let fill = lerp_rgb(base_dark, grad, 0.16);
+                    put_ui_px(buf, (w, h), (x, y), fill, cov * 0.86, is_premul);
+                }
+                if d.abs() < border_w {
+                    let rim = lerp_rgb(grad, (255, 255, 255), 0.25);
+                    put_ui_px(
+                        buf,
+                        (w, h),
+                        (x, y),
+                        rim,
+                        (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * anim * 0.34,
+                        is_premul,
+                    );
+                }
             }
         }
     }
@@ -973,6 +994,7 @@ fn draw_capsule_button_bg(
     buf: &mut [u32],
     dims: (usize, usize),
     rc: BtnRect,
+    pal: Palette,
     hovered: bool,
     primary: bool,
     active: bool,
@@ -985,24 +1007,36 @@ fn draw_capsule_button_bg(
     let cy = (rc.1 + rc.3) as f32 * 0.5;
     let r = ((rc.2 - rc.0).min(rc.3 - rc.1) as f32 * 0.5).max(1.0);
     let border_w = 0.5 + 0.4 * scale_f.max(1.0);
+    let tint_fill = lerp_rgb(pal.accent, (255, 255, 255), 0.22);
+    let tint_rim = lerp_rgb(pal.accent, (255, 255, 255), 0.38);
     let (fill, fill_a, rim_a, icon_col) = if primary {
         (
-            (242, 243, 246),
-            if hovered { 0.30 } else { 0.20 },
-            if hovered { 0.24 } else { 0.12 },
-            (248, 249, 252),
+            tint_fill,
+            if hovered { 0.40 } else { 0.28 },
+            if hovered { 0.54 } else { 0.36 },
+            (255, 255, 255),
         )
     } else if active {
         (
-            (242, 243, 246),
-            if hovered { 0.28 } else { 0.21 },
-            if hovered { 0.28 } else { 0.18 },
-            (252, 252, 254),
+            lerp_rgb(pal.accent, (255, 255, 255), 0.18),
+            if hovered { 0.42 } else { 0.30 },
+            if hovered { 0.62 } else { 0.48 },
+            (255, 255, 255),
         )
     } else if hovered {
-        ((255, 255, 255), 0.14, 0.14, (255, 255, 255))
+        (
+            lerp_rgb(pal.accent, (255, 255, 255), 0.28),
+            0.20,
+            0.34,
+            (255, 255, 255),
+        )
     } else {
-        ((255, 255, 255), 0.045, 0.0, (238, 240, 244))
+        (
+            tint_fill,
+            0.075,
+            0.0,
+            lerp_rgb(pal.text, pal.accent, 0.16),
+        )
     };
 
     let y0 = (rc.1 - 2).max(0);
@@ -1024,7 +1058,7 @@ fn draw_capsule_button_bg(
                     buf,
                     (w, h),
                     (x, y),
-                    (255, 255, 255),
+                    tint_rim,
                     (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * anim * rim_a,
                     is_premul,
                 );
@@ -1040,6 +1074,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         return;
     }
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
+    let pal = view.palette.colors_with_custom(view.custom_colors);
     let wi = w as i32;
     let hi = h as i32;
     let has_media = view.show_media_controls && w >= (280.0 * scale_f).round() as usize;
@@ -1054,7 +1089,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             view.show_repeat,
             view.edge_layout,
         );
-        draw_glass_capsule(buf, (w, h), cap, anim, scale_f, true);
+        draw_glass_capsule(buf, (w, h), cap, pal, anim, scale_f, true);
     }
 
     if has_media {
@@ -1064,6 +1099,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             buf,
             (w, h),
             m.prev,
+            pal,
             view.hover_btn == HoverButton::MediaPrev,
             false,
             false,
@@ -1077,6 +1113,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             buf,
             (w, h),
             m.play,
+            pal,
             view.hover_btn == HoverButton::MediaPlay,
             true,
             false,
@@ -1090,6 +1127,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             buf,
             (w, h),
             m.next,
+            pal,
             view.hover_btn == HoverButton::MediaNext,
             false,
             false,
@@ -1104,8 +1142,9 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         let div_x = (m.next.2 + after_next_l) / 2;
         let div_hh = (8.0 * scale_f).round() as i32;
         let div_cy = (m.next.1 + m.next.3) / 2;
+        let div_col = lerp_rgb(pal.accent, (255, 255, 255), 0.38);
         for yy in (div_cy - div_hh).max(0)..=(div_cy + div_hh).min(hi - 1) {
-            put_ui_px(buf, (w, h), (div_x, yy), (255, 255, 255), anim * 0.14, true);
+            put_ui_px(buf, (w, h), (div_x, yy), div_col, anim * 0.24, true);
         }
 
         if let Some(rep_r) = m.repeat {
@@ -1114,6 +1153,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
                 buf,
                 (w, h),
                 rep_r,
+                pal,
                 view.hover_btn == HoverButton::MediaRepeat,
                 false,
                 rep_on,
@@ -1138,6 +1178,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             buf,
             (w, h),
             vr,
+            pal,
             view.hover_btn == HoverButton::VolumeMute,
             false,
             view.vol_popup_open,
@@ -1162,11 +1203,18 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         let gr = edge_aura_gear_rect(wi, hi, view.dpi);
         let gpad = (4.0 * scale_f).round() as i32;
         let gcap = (gr.0 - gpad, gr.1 - gpad, gr.2 + gpad, gr.3 + gpad);
-        draw_glass_capsule(buf, (w, h), gcap, anim, scale_f, true);
+        let gpal = Palette {
+            stop_a: pal.stop_c,
+            stop_b: pal.stop_c,
+            stop_c: pal.stop_c,
+            ..pal
+        };
+        draw_glass_capsule(buf, (w, h), gcap, gpal, anim, scale_f, true);
         let (gcx, gcy, gcol) = draw_capsule_button_bg(
             buf,
             (w, h),
             gr,
+            gpal,
             view.hover_btn == HoverButton::EdgeGear,
             false,
             false,

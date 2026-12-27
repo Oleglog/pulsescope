@@ -725,15 +725,21 @@ fn draw_edge_preview(
             1.5,
         );
     }
+    let p_col = pal.colors_with_custom(custom);
+    let cap_fill = lerp_rgb(lerp_rgb((12, 13, 18), p_col.bg, 0.72), p_col.stop_b, 0.16);
+    let cap_bord = lerp_rgb(p_col.border, p_col.accent, 0.45);
     fill_round(
         buf,
         w,
         h,
         cap_rc,
-        (14, 15, 20),
-        (58, 60, 68),
+        cap_fill,
+        cap_bord,
         (cap_h / 2) as f32,
     );
+    let play_fill = lerp_rgb(cap_fill, p_col.accent, 0.36);
+    let play_bord = lerp_rgb(p_col.accent, (255, 255, 255), 0.30);
+    let btn_fill = lerp_rgb(cap_fill, p_col.accent, 0.12);
     let specs: [(i32, i32, (u8, u8, u8)); 5] = [
         (7, 10, TEXT_MUTED),
         (21, 13, ACCENT),
@@ -749,13 +755,14 @@ fn draw_edge_preview(
             r: cx0 + scale(ox + sw, dpi),
             b: cy + sh / 2,
         };
-        let fill = if col == ACCENT { (68, 70, 78) } else { (32, 34, 42) };
-        let bord = if col == ACCENT { (120, 124, 136) } else { fill };
+        let fill = if col == ACCENT { play_fill } else { btn_fill };
+        let bord = if col == ACCENT { play_bord } else { fill };
         fill_round(buf, w, h, pill, fill, bord, (sh / 2) as f32);
     }
     let div_x = cx0 + scale(51, dpi);
+    let div_col = lerp_rgb(p_col.accent, (255, 255, 255), 0.38);
     for dy in -scale(4, dpi)..=scale(4, dpi) {
-        blend_px(buf, w, h, div_x, cy + dy, (255, 255, 255), 0.16);
+        blend_px(buf, w, h, div_x, cy + dy, div_col, 0.28);
     }
 }
 
