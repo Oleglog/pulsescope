@@ -192,6 +192,7 @@ impl MediaInfo {
         }
     }
 
+    #[allow(dead_code)]
     pub fn format_display(&self) -> String {
         let track = match (self.artist.trim(), self.title.trim()) {
             ("", "") => String::new(),

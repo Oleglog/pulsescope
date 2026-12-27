@@ -2475,9 +2475,11 @@ pub fn composite_karaoke_mask_premul_scaled_u8(
                 let dx = off_x + (mx0 + rx) as i32;
                 let sdy = dy + 1;
                 if sdy >= c0 && sdy < c1 {
-                    blend_premul_px_q8(buf, w, h, dx + 1, sdy, shadow_col, (cov * shadow_q8) >> 8);
-                    blend_premul_px_q8(buf, w, h, dx - 1, sdy, shadow_col, (cov * (shadow_q8 * 3 / 4)) >> 8);
-                    blend_premul_px_q8(buf, w, h, dx, sdy, shadow_col, (cov * shadow_q8) >> 8);
+                    let s_side = (cov * (shadow_q8 / 3)) >> 8;
+                    let s_mid = (cov * (shadow_q8 / 2)) >> 8;
+                    blend_premul_px_q8(buf, w, h, dx - 1, sdy, shadow_col, s_side);
+                    blend_premul_px_q8(buf, w, h, dx, sdy, shadow_col, s_mid);
+                    blend_premul_px_q8(buf, w, h, dx + 1, sdy, shadow_col, s_side);
                 }
                 if p > 0.001 {
                     let lit_t = ((clear_x - (dx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
@@ -2546,9 +2548,11 @@ pub fn composite_karaoke_mask_premul_scaled_u8(
             if cov > 2 {
                 let sdy = dy + 1;
                 if sdy >= c0 && sdy < c1 {
-                    blend_premul_px_q8(buf, w, h, dx + 1, sdy, shadow_col, (cov * shadow_q8) >> 8);
-                    blend_premul_px_q8(buf, w, h, dx - 1, sdy, shadow_col, (cov * (shadow_q8 * 3 / 4)) >> 8);
-                    blend_premul_px_q8(buf, w, h, dx, sdy, shadow_col, (cov * shadow_q8) >> 8);
+                    let s_side = (cov * (shadow_q8 / 3)) >> 8;
+                    let s_mid = (cov * (shadow_q8 / 2)) >> 8;
+                    blend_premul_px_q8(buf, w, h, dx - 1, sdy, shadow_col, s_side);
+                    blend_premul_px_q8(buf, w, h, dx, sdy, shadow_col, s_mid);
+                    blend_premul_px_q8(buf, w, h, dx + 1, sdy, shadow_col, s_side);
                 }
                 if p > 0.001 {
                     let lit_t = ((clear_x - (dx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
