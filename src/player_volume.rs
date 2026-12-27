@@ -16,15 +16,20 @@ use windows::Win32::UI::Accessibility::{
     UIA_InvokePatternId, UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TogglePatternId,
 };
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowPlacement, GetWindowRect,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
+    GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, SendMessageTimeoutW, SetWindowPlacement, SetWindowPos, ShowWindow, HWND_BOTTOM,
+    PostMessageW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, LWA_ALPHA,
     SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_USER,
+    WM_USER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
+
+const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 
 const OBJID_CLIENT: isize = -4;
 const MK_LBUTTON: usize = 0x0001;
@@ -941,9 +946,59 @@ pub fn click_matches_target(want: f32, after: f32) -> bool {
     }
 }
 
-/// Briefly restores a taskbar-minimized player behind all windows (no focus steal),
-/// clicks its OWN internal volume slider at `frac`, verifies the move, and immediately
-/// re-minimizes preserving `WINDOWPLACEMENT` (including `WPF_RESTORETOMAXIMIZED`).
+/// RAII guard that unconditionally re-minimizes a temporarily un-minimized window
+/// and restores its original extended style, layered alpha, and DWM transition setting.
+struct TempHiddenRestore {
+    hwnd: HWND,
+    orig_wp: WINDOWPLACEMENT,
+    orig_ex: isize,
+    had_layered: bool,
+    orig_lwa: Option<(u32, u8, u32)>,
+    ex_modified: bool,
+    dwm_disabled: bool,
+    did_restore: bool,
+}
+
+impl Drop for TempHiddenRestore {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(self.hwnd) == 0 {
+                return;
+            }
+            if self.did_restore
+                && IsIconic(self.hwnd) == 0
+                && GetForegroundWindow() != self.hwnd
+            {
+                let mut restore_wp = self.orig_wp;
+                restore_wp.showCmd = SW_SHOWMINNOACTIVE as u32;
+                let _ = SetWindowPlacement(self.hwnd, &restore_wp);
+                thread::sleep(Duration::from_millis(16));
+            }
+            if self.ex_modified {
+                if let Some((key, alpha, flags)) = self.orig_lwa {
+                    let _ = SetLayeredWindowAttributes(self.hwnd, key, alpha, flags);
+                } else if !self.had_layered {
+                    let _ = SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA);
+                }
+                let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.orig_ex);
+            }
+            if self.dwm_disabled {
+                let zero: i32 = 0;
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&zero as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+/// Briefly un-minimizes a taskbar-minimized player **completely invisibly** (0% alpha,
+/// click-through, no DWM zoom animation, `HWND_BOTTOM`, no focus steal), clicks its OWN
+/// internal volume slider at `frac`, verifies the move, and immediately re-minimizes
+/// preserving `WINDOWPLACEMENT` (including `WPF_RESTORETOMAXIMIZED`).
 /// Never touches Windows Volume Mixer (`ISimpleAudioVolume`).
 fn set_minimized_direct_click(
     hwnd: HWND,
@@ -962,7 +1017,53 @@ fn set_minimized_direct_click(
         if GetWindowPlacement(hwnd, &mut orig_wp) == 0 {
             return None;
         }
+        let orig_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let had_layered = (orig_ex & (WS_EX_LAYERED as isize)) != 0;
+        let orig_lwa = if had_layered {
+            let mut key: u32 = 0;
+            let mut alpha: u8 = 255;
+            let mut flags: u32 = 0;
+            if GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags) != 0 {
+                Some((key, alpha, flags))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let one: i32 = 1;
+        let dwm_disabled = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&one as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        ) == 0;
+
+        let mut guard = TempHiddenRestore {
+            hwnd,
+            orig_wp,
+            orig_ex,
+            had_layered,
+            orig_lwa,
+            ex_modified: false,
+            dwm_disabled,
+            did_restore: false,
+        };
+
+        let hidden_ex = orig_ex
+            | (WS_EX_LAYERED as isize)
+            | (WS_EX_TRANSPARENT as isize)
+            | (WS_EX_NOACTIVATE as isize);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, hidden_ex);
+        guard.ex_modified = true;
+        // Abort cleanly instead of ever showing the window if alpha=0 could not be applied
+        if SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) == 0 {
+            return None;
+        }
+
         let target_frac = minimized_click_target_frac(frac);
+        guard.did_restore = true;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetWindowPos(
             hwnd,
@@ -973,15 +1074,15 @@ fn set_minimized_direct_click(
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(60));
         let mut landed: Option<f32> = None;
         for attempt in 0..2 {
             if attempt > 0 {
-                thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(30));
             }
             if click_slider_background(hwnd, slider, target_frac) {
                 for _ in 0..8 {
-                    thread::sleep(Duration::from_millis(30));
+                    thread::sleep(Duration::from_millis(25));
                     if let Some(after) = read_range_norm(range, min_v, max_v) {
                         if click_matches_target(frac, after) {
                             landed = Some(after);
@@ -994,9 +1095,6 @@ fn set_minimized_direct_click(
                 break;
             }
         }
-        let mut restore_wp = orig_wp;
-        restore_wp.showCmd = SW_SHOWMINNOACTIVE as u32;
-        let _ = SetWindowPlacement(hwnd, &restore_wp);
         landed
     }
 }
