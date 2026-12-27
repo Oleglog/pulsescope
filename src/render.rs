@@ -199,9 +199,19 @@ pub fn gear_button_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i3
     let size = (26.0 * scale_f).round() as i32;
     let top = (9.0 * scale_f).round() as i32;
     let margin = (13.0 * scale_f).round() as i32;
-    let slide = ((1.0 - hover_anim.clamp(0.0, 1.0)) * (size as f32 * 8.6 + margin as f32)).round() as i32;
+    // Short subtle slide with fade-in instead of 237px sweep (stable hitboxes & text layout)
+    let slide = ((1.0 - hover_anim.clamp(0.0, 1.0)) * (10.0 * scale_f)).round() as i32;
     let left = w - margin - size + slide;
     (left, top, left + size, top + size)
+}
+
+pub fn shift_btn_rect_x(rc: BtnRect, dx: i32) -> BtnRect {
+    (rc.0 + dx, rc.1, rc.2 + dx, rc.3)
+}
+
+pub fn island_controls_shift_x(dpi: i32) -> i32 {
+    let scale_f = (dpi.max(72) as f32) / 96.0;
+    (26.0 * scale_f).round() as i32 + (10.0 * scale_f).round() as i32
 }
 
 pub fn mini_button_rect(w: i32, dpi: i32, hover_anim: f32) -> (i32, i32, i32, i32) {
@@ -374,10 +384,10 @@ pub fn edge_aura_volume_rect(
     show_repeat: bool,
     layout: EdgeLayoutPreset,
 ) -> BtnRect {
-    if show_media_controls && w >= 280 {
+    let scale_f = (dpi.max(72) as f32) / 96.0;
+    if show_media_controls && w >= (280.0 * scale_f).round() as i32 {
         edge_aura_media_rects(w, h, dpi, show_repeat, layout).volume
     } else {
-        let scale_f = (dpi.max(72) as f32) / 96.0;
         let size = (28.0 * scale_f).round() as i32;
         let (top, bottom) = edge_aura_top_row_y(h, dpi);
         let left = match layout {
@@ -404,7 +414,7 @@ pub fn vol_popup_size(dpi: i32) -> (i32, i32) {
 pub fn vol_popup_track_y(h: i32, dpi: i32) -> (i32, i32) {
     let scale_f = (dpi.max(72) as f32) / 96.0;
     let top = (32.0 * scale_f).round() as i32;
-    let bot = (h - (22.0 * scale_f).round() as i32).max(top + 20);
+    let bot = (h - (26.0 * scale_f).round() as i32).max(top + 20);
     (top, bot)
 }
 
@@ -459,7 +469,8 @@ fn draw_speaker_icon(
             let d_cone = if (-2.6..=1.1).contains(&dx) {
                 let t = ((dx + 2.4) / 3.1).clamp(0.0, 1.0);
                 let lim = 1.9 + t * 2.55;
-                (dy.abs() - lim).max(-2.4 - dx).max(dx - 0.7)
+                let inv_h = 1.0 / (1.0f32 + (2.55f32 / 3.1f32).powi(2)).sqrt();
+                ((dy.abs() - lim) * inv_h).max(-2.4 - dx).max(dx - 0.7)
             } else {
                 10.0
             };
@@ -497,9 +508,9 @@ fn draw_speaker_icon(
                 let dist = ((dx - 0.2).powi(2) + dy * dy).sqrt();
                 let ang_ok = dy.abs() <= (dx - 0.2) * 1.15;
                 if ang_ok {
-                    let d1 = (dist - 2.65).abs() - 0.48;
+                    let d1 = (dist - 2.65).abs() - 0.55;
                     let d2 = if level > 0.45 {
-                        (dist - 4.75).abs() - 0.48
+                        (dist - 4.75).abs() - 0.55
                     } else {
                         10.0
                     };
@@ -543,6 +554,7 @@ pub fn draw_vertical_volume_popup(
     let hh = (h as f32 * 0.5 - 1.5).max(16.0);
     let radius = (12.0 * scale_f).min(hw);
 
+    let border_w = 0.5 + 0.5 * scale_f.max(1.0);
     for y in 0..h {
         let fy = y as f32 + 0.5;
         for x in 0..w {
@@ -551,7 +563,7 @@ pub fn draw_vertical_volume_popup(
                 let cov = (0.8 - d).clamp(0.0, 1.0) * a;
                 blend_premul_px(buf, w, h, x as i32, y as i32, (15, 15, 19), cov * 0.94);
             }
-            if d.abs() < 0.95 {
+            if d.abs() < border_w {
                 blend_premul_px(
                     buf,
                     w,
@@ -559,7 +571,7 @@ pub fn draw_vertical_volume_popup(
                     x as i32,
                     y as i32,
                     (78, 78, 90),
-                    (1.0 - d.abs() / 0.95).clamp(0.0, 1.0) * a * 0.92,
+                    (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * a * 0.92,
                 );
             }
         }
@@ -631,7 +643,7 @@ pub fn draw_vertical_volume_popup(
         }
     }
 
-    ((17.0 * scale_f).round() as i32, (h as f32 - 11.0 * scale_f).round() as i32)
+    ((17.0 * scale_f).round() as i32, (h as f32 - 10.0 * scale_f).round() as i32)
 }
 
 /// Draws the floating Volume HUD pill background, speaker icon, and mini bar.
@@ -673,6 +685,7 @@ pub fn draw_volume_hud_pill(
     let y0 = (cy - p_hh - 1.5).floor().max(0.0) as i32;
     let y1 = (cy + p_hh + 1.5).ceil().min(h as f32 - 1.0) as i32;
     let bg_a = 0.90 * alpha.clamp(0.0, 1.0);
+    let pill_bw = 0.5 + 0.45 * scale_f.max(1.0);
     for yy in y0..=y1 {
         let fy = yy as f32 + 0.5;
         for xx in x0..=x1 {
@@ -680,13 +693,13 @@ pub fn draw_volume_hud_pill(
             if d < 0.8 {
                 put_ui_px(buf, (w, h), (xx, yy), (14, 14, 18), (0.8 - d).clamp(0.0, 1.0) * bg_a, is_premul);
             }
-            if d.abs() < 0.9 {
+            if d.abs() < pill_bw {
                 put_ui_px(
                     buf,
                     (w, h),
                     (xx, yy),
                     (78, 78, 88),
-                    (1.0 - d.abs() / 0.9).clamp(0.0, 1.0) * bg_a,
+                    (1.0 - d.abs() / pill_bw).clamp(0.0, 1.0) * bg_a,
                     is_premul,
                 );
             }
@@ -817,30 +830,33 @@ fn draw_repeat_icon(
         for x in x0..=x1 {
             let dx = (x as f32 + 0.5 - cx) / scale_f;
             // Outer rounded-rectangle loop with tiny opposing breaks near the arrowheads
-            let d_ring = sd_round_rect(dx, dy, 0.0, 0.0, 4.9, 3.3, 1.7).abs() - 0.58;
-            let gap_top = dx > 1.8 && dx < 3.1 && dy < -2.0;
-            let gap_bot = dx < -1.8 && dx > -3.1 && dy > 2.0;
+            let d_ring = sd_round_rect(dx, dy, 0.0, 0.0, 5.2, 3.6, 1.7).abs() - 0.58;
+            let gap_top = dx > 1.8 && dx < 3.2 && dy < -2.2;
+            let gap_bot = dx < -1.8 && dx > -3.2 && dy > 2.2;
             let mut d = if gap_top || gap_bot { 10.0 } else { d_ring };
 
             // Top arrowhead pointing right
-            if (0.2..=3.2).contains(&dx) && (dy + 3.3).abs() <= 2.3 {
+            if (0.2..=3.2).contains(&dx) && (dy + 3.6).abs() <= 2.3 {
                 let t = ((3.0 - dx) / 2.6).clamp(0.0, 1.0);
                 let lim = t * 1.9;
-                let da = ((dy + 3.3).abs() - lim).max(0.4 - dx).max(dx - 3.0);
+                let inv_h = 1.0 / (1.0f32 + (1.9f32 / 2.6f32).powi(2)).sqrt();
+                let da = (((dy + 3.6).abs() - lim) * inv_h).max(0.4 - dx).max(dx - 3.0);
                 d = d.min(da);
             }
             // Bottom arrowhead pointing left
-            if (-3.2..=-0.2).contains(&dx) && (dy - 3.3).abs() <= 2.3 {
+            if (-3.2..=-0.2).contains(&dx) && (dy - 3.6).abs() <= 2.3 {
                 let t = ((dx + 3.0) / 2.6).clamp(0.0, 1.0);
                 let lim = t * 1.9;
-                let da = ((dy - 3.3).abs() - lim).max(-3.0 - dx).max(dx + 0.4);
+                let inv_h = 1.0 / (1.0f32 + (1.9f32 / 2.6f32).powi(2)).sqrt();
+                let da = (((dy - 3.6).abs() - lim) * inv_h).max(-3.0 - dx).max(dx + 0.4);
                 d = d.min(da);
             }
-            // Crisp tiny "1" in the center when RepeatMode::One is active
+            // Legible "1" inside the widened loop when RepeatMode::One is active
             if mode == RepeatMode::One {
-                let d_stem = sd_round_rect(dx, dy, 0.15, 0.0, 0.52, 1.75, 0.25);
-                let d_serif = sd_round_rect(dx, dy, -0.35, -1.15, 0.55, 0.42, 0.20);
-                d = d.min(d_stem).min(d_serif);
+                let d_stem = sd_round_rect(dx, dy, 0.25, 0.0, 0.58, 2.25, 0.22);
+                let d_serif = sd_round_rect(dx, dy, -0.35, -1.5, 0.65, 0.46, 0.20);
+                let d_base = sd_round_rect(dx, dy, 0.15, 2.0, 1.05, 0.36, 0.18);
+                d = d.min(d_stem).min(d_serif).min(d_base);
             }
 
             let ds = d * scale_f;
@@ -858,7 +874,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
     }
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
     let pal = view.palette.colors_with_custom(view.custom_colors);
-    if view.show_media_controls && w >= 280 {
+    if view.show_media_controls && w >= (280.0 * scale_f).round() as usize {
         let m = edge_aura_media_rects(
             w as i32,
             h as i32,
@@ -876,20 +892,22 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             anim,
             pal,
             scale_f,
+            true,
         );
-        draw_skip_icon(buf, (w, h), (vcx, vcy), -1.0, scale_f, vcol, anim);
+        draw_skip_icon(buf, (w, h), (vcx, vcy), -1.0, scale_f, vcol, anim, true);
 
         let (pcx, pcy, pcol) = draw_hover_button_bg(
             buf,
             (w, h),
             m.play,
             view.hover_btn == HoverButton::MediaPlay,
-            view.is_playing,
+            false,
             anim,
             pal,
             scale_f,
+            true,
         );
-        draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim);
+        draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim, true);
 
         let (ncx, ncy, ncol) = draw_hover_button_bg(
             buf,
@@ -900,8 +918,9 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             anim,
             pal,
             scale_f,
+            true,
         );
-        draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim);
+        draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim, true);
 
         if let Some(rep_r) = m.repeat {
             let rep_on = view.repeat_mode != RepeatMode::Off;
@@ -914,12 +933,13 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
                 anim,
                 pal,
                 scale_f,
+                true,
             );
-            draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, false);
+            draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, true);
         }
     }
 
-    if w >= 260 {
+    if w >= (260.0 * scale_f).round() as usize {
         let vr = edge_aura_volume_rect(
             w as i32,
             h as i32,
@@ -937,6 +957,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             anim,
             pal,
             scale_f,
+            true,
         );
         draw_speaker_icon(
             buf,
@@ -947,7 +968,7 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             scale_f,
             icol,
             anim,
-            false,
+            true,
         );
     }
 
@@ -962,8 +983,9 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             anim,
             pal,
             scale_f,
+            true,
         );
-        draw_gear_icon(buf, (w, h), gr, (gcx, gcy), scale_f, gcol, anim, false);
+        draw_gear_icon(buf, (w, h), gr, (gcx, gcy), scale_f, gcol, anim, true);
     }
 }
 
@@ -1263,13 +1285,16 @@ fn draw_ambient_glow(
     let cy = h as f32 * 0.72;
     let max_r = (w as f32 * 0.64).max(100.0);
     let max_r2 = max_r * max_r;
-    let strength = (0.14 + bass * 0.28 + ai.buildup * 0.12 + ai.drop * 0.14 + ai.drop_flash * 0.18)
+    let strength_raw = (0.14 + bass * 0.28 + ai.buildup * 0.12 + ai.drop * 0.14 + ai.drop_flash * 0.18)
         .clamp(0.0, 0.58);
     let shift = ai.chord_shift.sin() * 0.5 + 0.5;
     let shifted_glow = lerp_rgb(pal.glow, lerp_rgb(pal.accent, pal.stop_a, shift), (ai.drop * 0.35 + ai.buildup * 0.25).min(0.55));
     let glow_r = shifted_glow.0 as f32;
     let glow_g = shifted_glow.1 as f32;
     let glow_b = shifted_glow.2 as f32;
+    // Cap glow strength by luminance so Mono/Titanium/bright Cover never wash out text below AA
+    let glow_luma = (0.299 * glow_r + 0.587 * glow_g + 0.114 * glow_b) / 255.0;
+    let strength = strength_raw * (1.0 - 0.58 * glow_luma);
     let inv_r2 = 1.0 / max_r2;
 
     let mut lut = [bg_px; 256];
@@ -1840,6 +1865,7 @@ fn draw_hover_button_bg(
     anim: f32,
     pal: Palette,
     scale_f: f32,
+    is_premul: bool,
 ) -> (f32, f32, (u8, u8, u8)) {
     let (w, h) = dims;
     let (left, top, right, bottom) = rc;
@@ -1848,6 +1874,10 @@ fn draw_hover_button_bg(
     let hw = (right - left) as f32 * 0.5;
     let hh = (bottom - top) as f32 * 0.5;
     let radius = 7.0 * scale_f;
+    let border_w = 0.5 + 0.5 * scale_f.max(1.0);
+    let base_fill = lerp_rgb(pal.bg, (255, 255, 255), 0.06);
+    let hov_fill = lerp_rgb(pal.bg, (255, 255, 255), 0.14);
+    let hov_bord = lerp_rgb(pal.border, (255, 255, 255), 0.26);
     let (fill, border, icon_col, bg_alpha) = if inverted {
         (
             if hovered { (255, 255, 255) } else { (244, 244, 245) },
@@ -1856,9 +1886,9 @@ fn draw_hover_button_bg(
             0.96,
         )
     } else if hovered {
-        ((38, 38, 43), (88, 88, 96), (255, 255, 255), 0.94)
+        (hov_fill, hov_bord, (255, 255, 255), 0.94)
     } else {
-        ((20, 20, 23), (39, 39, 43), pal.text, 0.84)
+        (base_fill, pal.border, pal.text, 0.84)
     };
 
     for y in (top - 2)..=(bottom + 2) {
@@ -1867,9 +1897,16 @@ fn draw_hover_button_bg(
             let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, radius);
             if d < 1.0 {
                 let cov = (0.7 - d).clamp(0.0, 1.0) * anim;
-                blend_px(buf, w, h, x, y, fill, cov * bg_alpha);
-                if d.abs() < 1.0 {
-                    blend_px(buf, w, h, x, y, border, (1.0 - d.abs()).clamp(0.0, 1.0) * anim * 0.9);
+                put_ui_px(buf, (w, h), (x, y), fill, cov * bg_alpha, is_premul);
+                if d.abs() < border_w {
+                    put_ui_px(
+                        buf,
+                        (w, h),
+                        (x, y),
+                        border,
+                        (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * anim * 0.9,
+                        is_premul,
+                    );
                 }
             }
         }
@@ -1883,6 +1920,8 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         return;
     }
     let pal = view.palette.colors_with_custom(view.custom_colors);
+    let is_island = view.window_form == WindowForm::DynamicIsland;
+    let dx = if is_island { island_controls_shift_x(view.dpi) } else { 0 };
 
     // 1. Settings gear button
     let gr = gear_button_rect(w as i32, view.dpi, anim);
@@ -1895,36 +1934,41 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         anim,
         pal,
         scale_f,
+        false,
     );
     draw_gear_icon(buf, (w, h), gr, (gcx, gcy), scale_f, gcol, anim, false);
 
-    // 2. Mini-mode toggle button (clean framed rectangle icon)
-    let mr = mini_button_rect(w as i32, view.dpi, anim);
-    let (mcx, mcy, mcol) = draw_hover_button_bg(
-        buf,
-        (w, h),
-        mr,
-        view.hover_btn == HoverButton::Mini,
-        view.mini_mode,
-        anim,
-        pal,
-        scale_f,
-    );
-    let (outer_hw, outer_hh) = (6.0 * scale_f, 4.5 * scale_f);
-    for y in (mr.1)..=(mr.3) {
-        let fy = y as f32 + 0.5;
-        for x in (mr.0)..=(mr.2) {
-            let fx = x as f32 + 0.5;
-            let d = sd_round_rect(fx, fy, mcx, mcy, outer_hw, outer_hh, 1.8 * scale_f);
-            if d.abs() < 1.05 {
-                blend_px(buf, w, h, x, y, mcol, (1.0 - d.abs() / 1.05).clamp(0.0, 1.0) * anim * 0.92);
-            }
-            // Small filled inner corner pip indicating shrink/expand
-            let pip_x = if view.mini_mode { mcx - 2.0 * scale_f } else { mcx + 2.2 * scale_f };
-            let pip_y = if view.mini_mode { mcy - 1.0 * scale_f } else { mcy + 1.2 * scale_f };
-            let pd = sd_round_rect(fx, fy, pip_x, pip_y, 2.0 * scale_f, 1.6 * scale_f, 0.8 * scale_f);
-            if pd < 0.7 {
-                blend_px(buf, w, h, x, y, mcol, (0.7 - pd).clamp(0.0, 1.0) * anim * 0.95);
+    // 2. Mini-mode toggle button (hidden in DynamicIsland where Mini has no visual effect)
+    if !is_island {
+        let mr = mini_button_rect(w as i32, view.dpi, anim);
+        let (mcx, mcy, mcol) = draw_hover_button_bg(
+            buf,
+            (w, h),
+            mr,
+            view.hover_btn == HoverButton::Mini,
+            view.mini_mode,
+            anim,
+            pal,
+            scale_f,
+            false,
+        );
+        let (outer_hw, outer_hh) = (6.0 * scale_f, 4.5 * scale_f);
+        let stroke_hw = 0.55 + 0.5 * scale_f.max(1.0);
+        for y in (mr.1)..=(mr.3) {
+            let fy = y as f32 + 0.5;
+            for x in (mr.0)..=(mr.2) {
+                let fx = x as f32 + 0.5;
+                let d = sd_round_rect(fx, fy, mcx, mcy, outer_hw, outer_hh, 1.8 * scale_f);
+                if d.abs() < stroke_hw {
+                    blend_px(buf, w, h, x, y, mcol, (1.0 - d.abs() / stroke_hw).clamp(0.0, 1.0) * anim * 0.92);
+                }
+                // Small filled inner corner pip indicating shrink/expand
+                let pip_x = if view.mini_mode { mcx - 2.0 * scale_f } else { mcx + 2.2 * scale_f };
+                let pip_y = if view.mini_mode { mcy - 1.0 * scale_f } else { mcy + 1.2 * scale_f };
+                let pd = sd_round_rect(fx, fy, pip_x, pip_y, 2.0 * scale_f, 1.6 * scale_f, 0.8 * scale_f);
+                if pd < 0.7 {
+                    blend_px(buf, w, h, x, y, mcol, (0.7 - pd).clamp(0.0, 1.0) * anim * 0.95);
+                }
             }
         }
     }
@@ -1932,7 +1976,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
     // 3. Compact SMTC media controls (Prev / Play-Pause / Next / [Repeat for music players])
     if view.show_media_controls && w >= (250.0 * scale_f).round() as usize {
         if view.show_repeat {
-            let rr = media_repeat_rect(w as i32, view.dpi, anim);
+            let rr = shift_btn_rect_x(media_repeat_rect(w as i32, view.dpi, anim), dx);
             let rep_on = view.repeat_mode != RepeatMode::Off;
             let (rcx, rcy, rcol) = draw_hover_button_bg(
                 buf,
@@ -1943,11 +1987,12 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
                 anim,
                 pal,
                 scale_f,
+                false,
             );
             draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, false);
         }
 
-        let nr = media_next_rect(w as i32, view.dpi, anim, view.show_repeat);
+        let nr = shift_btn_rect_x(media_next_rect(w as i32, view.dpi, anim, view.show_repeat), dx);
         let (ncx, ncy, ncol) = draw_hover_button_bg(
             buf,
             (w, h),
@@ -1957,23 +2002,25 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
             anim,
             pal,
             scale_f,
+            false,
         );
-        draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim);
+        draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim, false);
 
-        let pr = media_play_rect(w as i32, view.dpi, anim, view.show_repeat);
+        let pr = shift_btn_rect_x(media_play_rect(w as i32, view.dpi, anim, view.show_repeat), dx);
         let (pcx, pcy, pcol) = draw_hover_button_bg(
             buf,
             (w, h),
             pr,
             view.hover_btn == HoverButton::MediaPlay,
-            view.is_playing,
+            false,
             anim,
             pal,
             scale_f,
+            false,
         );
-        draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim);
+        draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim, false);
 
-        let vr = media_prev_rect(w as i32, view.dpi, anim, view.show_repeat);
+        let vr = shift_btn_rect_x(media_prev_rect(w as i32, view.dpi, anim, view.show_repeat), dx);
         let (vcx, vcy, vcol) = draw_hover_button_bg(
             buf,
             (w, h),
@@ -1983,13 +2030,14 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
             anim,
             pal,
             scale_f,
+            false,
         );
-        draw_skip_icon(buf, (w, h), (vcx, vcy), -1.0, scale_f, vcol, anim);
+        draw_skip_icon(buf, (w, h), (vcx, vcy), -1.0, scale_f, vcol, anim, false);
     }
 
     // 4. Volume icon button right next to playback controls (opens vertical slider on hover)
     if w >= (250.0 * scale_f).round() as usize {
-        let vr = media_volume_rect(w as i32, view.dpi, anim);
+        let vr = shift_btn_rect_x(media_volume_rect(w as i32, view.dpi, anim), dx);
         let (icx, icy, icol) = draw_hover_button_bg(
             buf,
             (w, h),
@@ -1999,6 +2047,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
             anim,
             pal,
             scale_f,
+            false,
         );
         draw_speaker_icon(
             buf,
@@ -2014,6 +2063,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_play_pause_icon(
     buf: &mut [u32],
     dims: (usize, usize),
@@ -2022,6 +2072,7 @@ fn draw_play_pause_icon(
     scale_f: f32,
     col: (u8, u8, u8),
     anim: f32,
+    is_premul: bool,
 ) {
     let (w, h) = dims;
     let (cx, cy) = center;
@@ -2040,7 +2091,7 @@ fn draw_play_pause_icon(
                 let d2 = sd_round_rect(dx, dy, 2.2 * scale_f, 0.0, 1.35 * scale_f, half_h, 0.6 * scale_f);
                 let d = d1.min(d2);
                 if d < 0.7 {
-                    blend_px(buf, w, h, x, y, col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.95);
+                    put_ui_px(buf, (w, h), (x, y), col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.95, is_premul);
                 }
             } else {
                 let tri_left = -3.0 * scale_f;
@@ -2048,9 +2099,10 @@ fn draw_play_pause_icon(
                 if dx >= tri_left - 0.8 && dx <= tri_right + 0.8 {
                     let t = ((dx - tri_left) / (tri_right - tri_left)).clamp(0.0, 1.0);
                     let lim = half_h * (1.0 - t);
-                    let d = (dy.abs() - lim).max(tri_left - dx).max(dx - tri_right);
+                    let inv_h = 1.0 / (1.0f32 + (half_h / (tri_right - tri_left)).powi(2)).sqrt();
+                    let d = ((dy.abs() - lim) * inv_h).max(tri_left - dx).max(dx - tri_right);
                     if d < 0.7 {
-                        blend_px(buf, w, h, x, y, col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.95);
+                        put_ui_px(buf, (w, h), (x, y), col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.95, is_premul);
                     }
                 }
             }
@@ -2058,6 +2110,7 @@ fn draw_play_pause_icon(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_skip_icon(
     buf: &mut [u32],
     dims: (usize, usize),
@@ -2066,6 +2119,7 @@ fn draw_skip_icon(
     scale_f: f32,
     col: (u8, u8, u8),
     anim: f32,
+    is_premul: bool,
 ) {
     let (w, h) = dims;
     let (cx, cy) = center;
@@ -2075,29 +2129,33 @@ fn draw_skip_icon(
     let y1 = (cy as i32 + r).min(h as i32 - 1);
     let x0 = (cx as i32 - r).max(0);
     let x1 = (cx as i32 + r).min(w as i32 - 1);
+    let inv_h = 1.0 / (1.0f32 + (half_h / (5.6 * scale_f)).powi(2)).sqrt();
     for y in y0..=y1 {
         let dy = y as f32 + 0.5 - cy;
         for x in x0..=x1 {
             let dx = (x as f32 + 0.5 - cx) * dir;
-            let tri_left = -4.2 * scale_f;
-            let tri_right = 1.6 * scale_f;
+            let tri_left = -4.5 * scale_f;
+            let tri_right = 1.1 * scale_f;
             let t = ((dx - tri_left) / (tri_right - tri_left)).clamp(0.0, 1.0);
-            let d_tri = (dy.abs() - half_h * (1.0 - t)).max(tri_left - dx).max(dx - tri_right);
-            let d_bar = sd_round_rect(dx, dy, 3.0 * scale_f, 0.0, 0.95 * scale_f, half_h, 0.4 * scale_f);
+            let d_tri = ((dy.abs() - half_h * (1.0 - t)) * inv_h)
+                .max(tri_left - dx)
+                .max(dx - tri_right);
+            let d_bar = sd_round_rect(dx, dy, 3.2 * scale_f, 0.0, 0.95 * scale_f, half_h, 0.4 * scale_f);
             let d = d_tri.min(d_bar);
             if d < 0.7 {
-                blend_px(buf, w, h, x, y, col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.95);
+                put_ui_px(buf, (w, h), (x, y), col, (0.7 - d).clamp(0.0, 1.0) * anim * 0.95, is_premul);
             }
         }
     }
 }
 
-fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, radius: f32, ai: VizAiFx) {
+fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, radius: f32, ai: VizAiFx, scale_f: f32) {
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     let hw = w as f32 * 0.5 - 0.8;
     let hh = h as f32 * 0.5 - 0.8;
-    let border_band = (radius + 3.0).ceil() as usize;
+    let border_w = 0.55 + 0.55 * scale_f.max(1.0);
+    let border_band = (radius + 3.0 + border_w).ceil() as usize;
     let band_y = border_band.min(h);
     let band_x = border_band.min(w);
     let y_bot_start = h.saturating_sub(band_y).max(band_y);
@@ -2108,8 +2166,8 @@ fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, radius
 
     let mut shade_border = |x: usize, y: usize| {
         let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hw, hh, radius);
-        if d.abs() < 1.1 {
-            let cov = (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * base_alpha;
+        if d.abs() < border_w {
+            let cov = (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * base_alpha;
             blend_px(buf, w, h, x as i32, y as i32, border_col, cov);
         }
     };
@@ -2418,6 +2476,8 @@ pub fn composite_karaoke_mask_premul_scaled_u8(
                 let sdy = dy + 1;
                 if sdy >= c0 && sdy < c1 {
                     blend_premul_px_q8(buf, w, h, dx + 1, sdy, shadow_col, (cov * shadow_q8) >> 8);
+                    blend_premul_px_q8(buf, w, h, dx - 1, sdy, shadow_col, (cov * (shadow_q8 * 3 / 4)) >> 8);
+                    blend_premul_px_q8(buf, w, h, dx, sdy, shadow_col, (cov * shadow_q8) >> 8);
                 }
                 if p > 0.001 {
                     let lit_t = ((clear_x - (dx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
@@ -2487,6 +2547,8 @@ pub fn composite_karaoke_mask_premul_scaled_u8(
                 let sdy = dy + 1;
                 if sdy >= c0 && sdy < c1 {
                     blend_premul_px_q8(buf, w, h, dx + 1, sdy, shadow_col, (cov * shadow_q8) >> 8);
+                    blend_premul_px_q8(buf, w, h, dx - 1, sdy, shadow_col, (cov * (shadow_q8 * 3 / 4)) >> 8);
+                    blend_premul_px_q8(buf, w, h, dx, sdy, shadow_col, (cov * shadow_q8) >> 8);
                 }
                 if p > 0.001 {
                     let lit_t = ((clear_x - (dx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
@@ -2870,7 +2932,7 @@ pub fn render_frame_pixels_with_crossfade(
     if island_collapsed {
         draw_island_pill_bars(buf, w, h, &scene_ctx);
         draw_default_frame_highlight(buf, w, h, &scene_ctx);
-        draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
+        draw_rounded_border(buf, w, h, pal, radius, view.ai_fx, scale_f);
         return;
     }
 
@@ -2932,7 +2994,7 @@ pub fn render_frame_pixels_with_crossfade(
 
     draw_default_frame_highlight(buf, w, h, &scene_ctx);
     draw_hover_controls(buf, w, h, view, scale_f);
-    draw_rounded_border(buf, w, h, pal, radius, view.ai_fx);
+    draw_rounded_border(buf, w, h, pal, radius, view.ai_fx, scale_f);
 }
 
 #[cfg(test)]

@@ -208,6 +208,23 @@ impl MediaInfo {
             (a, t) => format!("{a} · {t}"),
         }
     }
+
+    /// Header-friendly display string that leads with the track title so long app names never bury it.
+    pub fn format_header_display(&self) -> String {
+        let track = match (self.title.trim(), self.artist.trim()) {
+            ("", "") => String::new(),
+            (t, "") => t.to_string(),
+            ("", a) => a.to_string(),
+            (t, a) => format!("{t} — {a}"),
+        };
+        let app = self.app_name.trim();
+        match (track.as_str(), app) {
+            ("", "") => String::new(),
+            ("", a) => a.to_string(),
+            (t, "") => t.to_string(),
+            (t, a) => format!("{t} · {a}"),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

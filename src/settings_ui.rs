@@ -27,9 +27,10 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
-    VK_RWIN, VK_SHIFT, VK_TAB, VK_XBUTTON1, VK_XBUTTON2,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LBUTTON,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -41,9 +42,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, ULW_ALPHA,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSW, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_MOUSELEAVE, WM_MOVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSW,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
@@ -162,6 +163,12 @@ struct SettingsState {
     last_bridge_hash: u64,
     last_lyrics_hash: u64,
     meter_accum: f32,
+    confirm_exit: bool,
+    confirm_del_vis: i32,
+    tracking_leave: bool,
+    focused: HoverTarget,
+    kb_focus_visible: bool,
+    drag_restore_start: Option<(i32, i32)>,
 }
 
 impl SettingsState {
@@ -206,8 +213,25 @@ impl SettingsState {
             last_bridge_hash: 0,
             last_lyrics_hash: 0,
             meter_accum: 0.0,
+            confirm_exit: false,
+            confirm_del_vis: -1,
+            tracking_leave: false,
+            focused: HoverTarget::None,
+            kb_focus_visible: false,
+            drag_restore_start: None,
         }
     }
+}
+
+fn layout_for_settings(w: i32, h: i32, dpi: i32, settings: &crate::theme::AppSettings) -> TabLayout {
+    TabLayout::compute_with_flags(
+        w,
+        h,
+        dpi,
+        settings.joker_mode,
+        settings.dancer_mode,
+        settings.show_lyrics,
+    )
 }
 
 type ThumbCache = std::collections::HashMap<String, Option<Vec<(u8, u8, u8, u8)>>>;
@@ -689,6 +713,321 @@ fn draw_edge_preview(
     }
 }
 
+fn draw_card_preview(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    rc: BoxRc,
+    pal: PaletteKind,
+    custom: CustomColors,
+    docked: bool,
+    dpi: i32,
+) {
+    if rc.h() < scale(36, dpi) || rc.w() < scale(80, dpi) {
+        return;
+    }
+    fill_round(buf, w, h, rc, BG_TOP, BORDER, scale(8, dpi) as f32);
+    let pw = (rc.w() as f32 * 0.44).round().clamp(scale(110, dpi) as f32, scale(210, dpi) as f32) as i32;
+    let ph = (rc.h() as f32 * 0.68).round().clamp(scale(42, dpi) as f32, scale(96, dpi) as f32) as i32;
+    let px = rc.l + (rc.w() - pw) / 2;
+    let py = rc.t + (rc.h() - ph) / 2;
+    let card = BoxRc { l: px, t: py, r: px + pw, b: py + ph };
+    if docked {
+        let pbox = BoxRc {
+            l: (px - scale(38, dpi)).max(rc.l + scale(8, dpi)),
+            t: py + scale(6, dpi),
+            r: px - scale(4, dpi),
+            b: py + ph - scale(6, dpi),
+        };
+        if pbox.r > pbox.l + scale(12, dpi) {
+            fill_round(buf, w, h, pbox, PILL_BG, BORDER_STRONG, scale(5, dpi) as f32);
+            for y in (pbox.t + scale(6, dpi))..(pbox.b - scale(6, dpi)) {
+                blend_px(buf, w, h, pbox.r + 2, y, AMBER, 0.85);
+            }
+        }
+    }
+    fill_round(buf, w, h, card, CARD_BG, BORDER_RIM, scale(8, dpi) as f32);
+    // Title stub + hover pips
+    fill_round(
+        buf, w, h,
+        BoxRc { l: card.l + scale(10, dpi), t: card.t + scale(9, dpi), r: card.l + pw / 2, b: card.t + scale(13, dpi) },
+        TEXT_PRI, TEXT_PRI, 2.0,
+    );
+    for i in 0..3 {
+        let cx = (card.r - scale(12 + i * 10, dpi)) as f32;
+        let cy = (card.t + scale(11, dpi)) as f32;
+        fill_circle(buf, w, h, (cx, cy), scale(2, dpi) as f32 + 0.5, PILL_HOVER, BORDER_STRONG);
+    }
+    // Mini spectrum inside card preview
+    let spec = BoxRc {
+        l: card.l + scale(12, dpi),
+        t: card.t + scale(22, dpi),
+        r: card.r - scale(12, dpi),
+        b: card.b - scale(10, dpi),
+    };
+    if spec.b > spec.t + 6 {
+        draw_mini_spectrum(buf, w, h, spec, pal, custom, dpi);
+    }
+    // Progress line at bottom
+    let pb_y = card.b - scale(5, dpi);
+    let pb_l = card.l + scale(12, dpi);
+    let pb_r = card.r - scale(12, dpi);
+    let pb_mid = pb_l + ((pb_r - pb_l) * 3) / 5;
+    for x in pb_l..pb_r {
+        let col = if x < pb_mid { ACCENT } else { BORDER_STRONG };
+        blend_px(buf, w, h, x, pb_y, col, if x < pb_mid { 0.85 } else { 0.55 });
+    }
+}
+
+fn draw_island_preview(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    rc: BoxRc,
+    pal: PaletteKind,
+    custom: CustomColors,
+    dpi: i32,
+) {
+    if rc.h() < scale(36, dpi) || rc.w() < scale(80, dpi) {
+        return;
+    }
+    fill_round(buf, w, h, rc, BG_TOP, BORDER, scale(8, dpi) as f32);
+    // Simulated top edge of monitor
+    for x in (rc.l + scale(14, dpi))..(rc.r - scale(14, dpi)) {
+        blend_px(buf, w, h, x, rc.t + scale(6, dpi), BORDER_STRONG, 0.45);
+    }
+    let pill_w = (rc.w() as f32 * 0.42).round().clamp(scale(116, dpi) as f32, scale(200, dpi) as f32) as i32;
+    let pill_h = scale(26, dpi).min((rc.h() / 2).max(scale(18, dpi)));
+    let px = rc.l + (rc.w() - pill_w) / 2;
+    let py = rc.t + scale(14, dpi);
+    let pill = BoxRc { l: px, t: py, r: px + pill_w, b: py + pill_h };
+    fill_round(buf, w, h, pill, CARD_BG, BORDER_RIM, pill_h as f32 * 0.5);
+    // Status dot
+    fill_circle(
+        buf, w, h,
+        ((pill.l + scale(13, dpi)) as f32, (pill.t + pill.b) as f32 * 0.5),
+        scale(3, dpi) as f32,
+        pal.sample_color_with_custom(custom, 0.65, 0.85, 0.5),
+        ACCENT,
+    );
+    // Title line stub
+    fill_round(
+        buf, w, h,
+        BoxRc { l: pill.l + scale(22, dpi), t: (pill.t + pill.b) / 2 - 2, r: pill.r - scale(48, dpi), b: (pill.t + pill.b) / 2 + 2 },
+        TEXT_PRI, TEXT_PRI, 2.0,
+    );
+    // Mini bars on right inside pill
+    let spec = BoxRc {
+        l: pill.r - scale(42, dpi),
+        t: pill.t + scale(6, dpi),
+        r: pill.r - scale(10, dpi),
+        b: pill.b - scale(6, dpi),
+    };
+    if spec.r > spec.l + 8 && spec.b > spec.t + 4 {
+        draw_mini_spectrum(buf, w, h, spec, pal, custom, dpi);
+    }
+    // Expanded outline hint underneath
+    let exp_w = (pill_w as f32 * 1.45).round().min(rc.w() as f32 - scale(28, dpi) as f32) as i32;
+    let exp_t = pill.b + scale(8, dpi);
+    let exp_b = (rc.b - scale(10, dpi)).min(exp_t + scale(66, dpi));
+    if exp_b - exp_t >= scale(24, dpi) {
+        let ex = rc.l + (rc.w() - exp_w) / 2;
+        let exp_rc = BoxRc { l: ex, t: exp_t, r: ex + exp_w, b: exp_b };
+        fill_round(buf, w, h, exp_rc, (13, 13, 17), BORDER_SOFT_COL, scale(10, dpi) as f32);
+        let spec2 = BoxRc {
+            l: exp_rc.l + scale(18, dpi),
+            t: exp_rc.t + scale(10, dpi),
+            r: exp_rc.r - scale(18, dpi),
+            b: exp_rc.b - scale(10, dpi),
+        };
+        if spec2.b > spec2.t + 6 {
+            draw_mini_spectrum(buf, w, h, spec2, pal, custom, dpi);
+        }
+    }
+}
+
+fn draw_focus_ring(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, dpi: i32) {
+    let pad = scale(2, dpi);
+    let fr = BoxRc { l: rc.l - pad, t: rc.t - pad, r: rc.r + pad, b: rc.b + pad };
+    let cx = (fr.l + fr.r) as f32 * 0.5;
+    let cy = (fr.t + fr.b) as f32 * 0.5;
+    let hw = fr.w() as f32 * 0.5;
+    let hh = fr.h() as f32 * 0.5;
+    let r = (scale(8, dpi) as f32).min(hw).min(hh);
+    for y in (fr.t - 1)..=(fr.b + 1) {
+        let fy = y as f32 + 0.5;
+        for x in (fr.l - 1)..=(fr.r + 1) {
+            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
+            if d.abs() < 1.25 {
+                blend_px(buf, w, h, x, y, AMBER, (1.0 - d.abs() / 1.25).clamp(0.0, 1.0) * 0.9);
+            }
+        }
+    }
+}
+
+fn target_rect(lay: &TabLayout, target: HoverTarget) -> Option<BoxRc> {
+    match target {
+        HoverTarget::None => None,
+        HoverTarget::Minimize => Some(lay.min_btn),
+        HoverTarget::Maximize => Some(lay.max_btn),
+        HoverTarget::Close => Some(lay.close_btn),
+        HoverTarget::Tab(i) => lay.tabs.get(i).copied(),
+        HoverTarget::RailExit => Some(lay.rail_exit_btn),
+        HoverTarget::RailStatus => Some(lay.rail_status_btn),
+        HoverTarget::Toggle(0) => Some(lay.tog_media),
+        HoverTarget::Toggle(1) => Some(lay.tog_mini),
+        HoverTarget::Toggle(2) => Some(lay.tog_topmost),
+        HoverTarget::Toggle(4) => Some(lay.tog_lyrics),
+        HoverTarget::Toggle(6) => Some(lay.tog_joker),
+        HoverTarget::Toggle(9) => Some(lay.tog_dancer),
+        HoverTarget::Toggle(11) => Some(lay.tog_autohide),
+        HoverTarget::Toggle(12) => Some(lay.tog_media_ctrl),
+        HoverTarget::Toggle(13) => Some(lay.tog_atmosphere),
+        HoverTarget::Toggle(14) => Some(lay.tog_adaptive),
+        HoverTarget::Toggle(15) => Some(lay.tog_living_lyrics),
+        HoverTarget::Toggle(18) => Some(lay.tog_dock),
+        HoverTarget::Toggle(19) => Some(lay.tog_hk_global),
+        HoverTarget::Toggle(21) => Some(lay.tog_hk_safe),
+        HoverTarget::Toggle(22) => Some(lay.tog_edge_subtitles),
+        HoverTarget::Toggle(_) => None,
+        HoverTarget::Mode(i) => lay.modes.get(i).copied(),
+        HoverTarget::Palette(i) => lay.pals.get(i).copied(),
+        HoverTarget::Slider => Some(lay.slider_rect),
+        HoverTarget::JokerPackBtn => Some(lay.joker_pack_btn),
+        HoverTarget::JokerReloadBtn => Some(lay.joker_reload_btn),
+        HoverTarget::DancerAddBtn => Some(lay.dancer_add_btn),
+        HoverTarget::DancerSideBtn => Some(lay.dancer_side_btn),
+        HoverTarget::DancerPackBtn => Some(lay.dancer_pack_btn),
+        HoverTarget::DancerPagePrev => Some(lay.dancer_page_prev),
+        HoverTarget::DancerPageNext => Some(lay.dancer_page_next),
+        HoverTarget::DancerHeroRow(i) => lay.dancer_list_rows.get(i).copied(),
+        HoverTarget::DancerHeroDel(i) => lay.dancer_list_rows.get(i).and_then(|&rc| hero_row_parts(rc, lay.dpi, true).2),
+        HoverTarget::OffsetMinus => Some(lay.offset_minus),
+        HoverTarget::OffsetPlus => Some(lay.offset_plus),
+        HoverTarget::OffsetReset => Some(lay.offset_box),
+        HoverTarget::OffsetChip(i) => lay.offset_chips.get(i).copied(),
+        HoverTarget::LyricsClearCacheBtn => Some(lay.lyrics_clear_cache_btn),
+        HoverTarget::EdgeSubToggle => Some(lay.tog_edge_sub_tab3),
+        HoverTarget::EdgeGotoBtn => Some(lay.edge_goto_btn),
+        HoverTarget::Form(i) => lay.forms.get(i).copied(),
+        HoverTarget::ResetIslandBtn => Some(lay.reset_island_btn),
+        HoverTarget::EdgePreset(i) => lay.edge_presets.get(i).copied(),
+        HoverTarget::EdgeIntSlider => Some(lay.edge_int_slider),
+        HoverTarget::EdgeHeightSlider => Some(lay.edge_h_slider),
+        HoverTarget::EdgeMonBox => Some(lay.edge_mon_box),
+        HoverTarget::DeskFps(i) => lay.desk_fps_btns.get(i).copied(),
+        HoverTarget::FsFps(i) => lay.fs_fps_btns.get(i).copied(),
+        HoverTarget::UiAccessBtn => Some(lay.uiaccess_btn),
+        HoverTarget::SourcePreset(i) => lay.source_presets.get(i).copied(),
+        HoverTarget::SourcePrev => Some(lay.source_prev),
+        HoverTarget::SourceNext => Some(lay.source_next),
+        HoverTarget::SourceBox => Some(lay.source_box),
+        HoverTarget::HkFsLink => Some(lay.tog_hk_fs),
+        HoverTarget::HotkeyRow(i) => lay.hk_rows.get(i).copied(),
+        HoverTarget::HotkeyResetBtn => Some(lay.hk_reset_btn),
+        HoverTarget::UpdateCheckBtn => Some(lay.update_check_btn),
+        HoverTarget::UpdateInstallBtn => Some(lay.update_install_btn),
+        HoverTarget::UpdateOpenPageBtn => Some(lay.update_open_btn),
+        HoverTarget::ExportBtn => Some(lay.export_btn),
+        HoverTarget::ImportBtn => Some(lay.import_btn),
+        HoverTarget::OpenDataBtn => Some(lay.open_data_btn),
+    }
+}
+
+fn focus_targets_for_tab(cur: &SettingsState, settings: &crate::theme::AppSettings) -> Vec<HoverTarget> {
+    let mut v = vec![HoverTarget::Tab(cur.active_tab)];
+    match cur.active_tab {
+        0 => {
+            for i in 0..5 { v.push(HoverTarget::Mode(i)); }
+            v.push(HoverTarget::Toggle(14));
+            v.push(HoverTarget::Toggle(13));
+            v.push(HoverTarget::Slider);
+        }
+        1 => {
+            for i in 0..6 { v.push(HoverTarget::Palette(i)); }
+        }
+        2 => {
+            v.push(HoverTarget::Toggle(6));
+            if settings.joker_mode {
+                v.push(HoverTarget::JokerPackBtn);
+                v.push(HoverTarget::JokerReloadBtn);
+            }
+            v.push(HoverTarget::Toggle(9));
+            if settings.dancer_mode {
+                v.push(HoverTarget::DancerAddBtn);
+                v.push(HoverTarget::DancerSideBtn);
+                v.push(HoverTarget::DancerPackBtn);
+                let total = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
+                let (page, pages) = clamped_hero_page(cur.hero_page, total);
+                if pages > 1 {
+                    v.push(HoverTarget::DancerPagePrev);
+                    v.push(HoverTarget::DancerPageNext);
+                }
+                let start = page * HEROES_PER_PAGE;
+                let vis = total.saturating_sub(start).min(HEROES_PER_PAGE);
+                for i in 0..vis {
+                    v.push(HoverTarget::DancerHeroRow(i));
+                }
+            }
+        }
+        3 => {
+            v.push(HoverTarget::Toggle(4));
+            if settings.show_lyrics {
+                v.push(HoverTarget::Toggle(15));
+                v.push(HoverTarget::OffsetMinus);
+                v.push(HoverTarget::OffsetPlus);
+                v.push(HoverTarget::LyricsClearCacheBtn);
+            }
+            v.push(HoverTarget::EdgeSubToggle);
+            v.push(HoverTarget::EdgeGotoBtn);
+        }
+        4 => {
+            for i in 0..3 { v.push(HoverTarget::SourcePreset(i)); }
+            v.push(HoverTarget::SourceBox);
+            v.push(HoverTarget::Toggle(0));
+            v.push(HoverTarget::Toggle(12));
+            v.push(HoverTarget::Toggle(1));
+            v.push(HoverTarget::Toggle(2));
+            v.push(HoverTarget::Toggle(11));
+            if !updater::is_uiaccess_active() { v.push(HoverTarget::UiAccessBtn); }
+            for i in 0..4 { v.push(HoverTarget::DeskFps(i)); }
+            for i in 0..4 { v.push(HoverTarget::FsFps(i)); }
+            for i in 0..3 { v.push(HoverTarget::Form(i)); }
+            match settings.window_form {
+                WindowForm::Card => v.push(HoverTarget::Toggle(18)),
+                WindowForm::DynamicIsland => v.push(HoverTarget::ResetIslandBtn),
+                WindowForm::EdgeAura => {
+                    for i in 0..3 { v.push(HoverTarget::EdgePreset(i)); }
+                    v.push(HoverTarget::EdgeIntSlider);
+                    v.push(HoverTarget::EdgeHeightSlider);
+                    v.push(HoverTarget::Toggle(22));
+                    v.push(HoverTarget::EdgeMonBox);
+                }
+            }
+        }
+        5 => {
+            v.push(HoverTarget::Toggle(19));
+            v.push(HoverTarget::Toggle(21));
+            v.push(HoverTarget::HkFsLink);
+            for i in 0..10 { v.push(HoverTarget::HotkeyRow(i)); }
+            v.push(HoverTarget::HotkeyResetBtn);
+        }
+        _ => {
+            v.push(HoverTarget::UpdateCheckBtn);
+            if matches!(updater::snapshot().status, UpdateStatus::Available { .. }) {
+                v.push(HoverTarget::UpdateInstallBtn);
+            }
+            v.push(HoverTarget::UpdateOpenPageBtn);
+            v.push(HoverTarget::ExportBtn);
+            v.push(HoverTarget::ImportBtn);
+            v.push(HoverTarget::OpenDataBtn);
+        }
+    }
+    v.push(HoverTarget::RailExit);
+    v.push(HoverTarget::RailStatus);
+    v
+}
+
 fn keycap_width(token: &str, dpi: i32) -> i32 {
     let chars = token.chars().count() as i32;
     let raw = chars * 7 + 12;
@@ -872,21 +1211,27 @@ fn update_drag(lay: &TabLayout, x: i32, _y: i32, persist: bool) {
             set_st(cur);
         }
         DragTarget::Opacity => {
-            let t = ((x - lay.slider_rect.l) as f32 / lay.slider_rect.w() as f32).clamp(0.0, 1.0);
+            let ins = scale(8, cur.dpi);
+            let span = (lay.slider_rect.w() - ins * 2).max(1) as f32;
+            let t = ((x - (lay.slider_rect.l + ins)) as f32 / span).clamp(0.0, 1.0);
             let pct = (35.0 + t * 65.0).round() as u8;
             ui::set_opacity_pct(pct, persist);
             cur.dirty = true;
             set_st(cur);
         }
         DragTarget::EdgeIntensity => {
-            let t = ((x - lay.edge_int_slider.l) as f32 / lay.edge_int_slider.w() as f32).clamp(0.0, 1.0);
+            let ins = scale(8, cur.dpi);
+            let span = (lay.edge_int_slider.w() - ins * 2).max(1) as f32;
+            let t = ((x - (lay.edge_int_slider.l + ins)) as f32 / span).clamp(0.0, 1.0);
             let pct = (20.0 + t * 140.0).round() as u8;
             ui::set_edge_intensity_pct(pct, persist);
             cur.dirty = true;
             set_st(cur);
         }
         DragTarget::EdgeHeight => {
-            let t = ((x - lay.edge_h_slider.l) as f32 / lay.edge_h_slider.w() as f32).clamp(0.0, 1.0);
+            let ins = scale(8, cur.dpi);
+            let span = (lay.edge_h_slider.w() - ins * 2).max(1) as f32;
+            let t = ((x - (lay.edge_h_slider.l + ins)) as f32 / span).clamp(0.0, 1.0);
             let px = (12.0 + t * 44.0).round() as u8;
             ui::set_edge_height_px(px, persist);
             cur.dirty = true;
@@ -923,8 +1268,8 @@ unsafe fn present_settings() {
     if w <= 0 || h <= 0 {
         return;
     }
-    let lay = TabLayout::compute(w, h, cur.dpi);
     let (settings, _) = ui::current_settings_and_sources();
+    let lay = layout_for_settings(w, h, cur.dpi, &settings);
 
     let screen_dc = GetDC(ptr::null_mut());
     if screen_dc.is_null() {
@@ -991,13 +1336,13 @@ unsafe fn present_settings() {
         };
         fill_round(buf, uw, uh, ver_pill, PILL_BG, BORDER, sc(6));
 
-        // Window caption buttons: Minimize, Maximize/Restore, Close
-        let min_fill = if cur.hover == HoverTarget::Minimize { PILL_HOVER } else { CARD_BG };
+        // Window caption buttons: Minimize, Maximize/Restore, Close (with pressed states)
+        let min_fill = btn_fill(CARD_BG, PILL_HOVER, HoverTarget::Minimize, &cur);
         fill_round(buf, uw, uh, lay.min_btn, min_fill, BORDER, sc(8));
-        let max_fill = if cur.hover == HoverTarget::Maximize { PILL_HOVER } else { CARD_BG };
+        let max_fill = btn_fill(CARD_BG, PILL_HOVER, HoverTarget::Maximize, &cur);
         fill_round(buf, uw, uh, lay.max_btn, max_fill, BORDER, sc(8));
-        let close_fill = if cur.hover == HoverTarget::Close { EXIT_BG_HOVER } else { CARD_BG };
-        let close_bd = if cur.hover == HoverTarget::Close { EXIT_BORDER } else { BORDER };
+        let close_fill = btn_fill(CARD_BG, EXIT_BG_HOVER, HoverTarget::Close, &cur);
+        let close_bd = if cur.hover == HoverTarget::Close || cur.pressed == HoverTarget::Close { EXIT_BORDER } else { BORDER };
         fill_round(buf, uw, uh, lay.close_btn, close_fill, close_bd, sc(8));
 
         // Vertical rail hover + sliding secondary active pill + crisp 2.5px left white accent bar
@@ -1048,16 +1393,18 @@ unsafe fn present_settings() {
             );
         }
 
-        // Bottom Exit button + clickable status chip in vertical rail
-        let exit_fill = btn_fill(EXIT_BG, EXIT_BG_HOVER, HoverTarget::RailExit, &cur);
-        let exit_bord = if cur.hover == HoverTarget::RailExit { EXIT_BORDER_HOVER } else { EXIT_BORDER };
+        // Bottom Exit button (two-click confirm) + clickable widget visibility toggle chip
+        let exit_base = if cur.confirm_exit { EXIT_BG_HOVER } else { EXIT_BG };
+        let exit_hov = if cur.confirm_exit { (82, 26, 32) } else { EXIT_BG_HOVER };
+        let exit_fill = btn_fill(exit_base, exit_hov, HoverTarget::RailExit, &cur);
+        let exit_bord = if cur.confirm_exit || cur.hover == HoverTarget::RailExit { EXIT_BORDER_HOVER } else { EXIT_BORDER };
         fill_round(buf, uw, uh, lay.rail_exit_btn, exit_fill, exit_bord, sc(7));
 
         let rail_badge = lay.rail_status_btn;
         let rb_fill = btn_fill(CARD_BG, PILL_HOVER, HoverTarget::RailStatus, &cur);
         let rb_bord = if cur.hover == HoverTarget::RailStatus { BORDER_RIM } else { BORDER };
         fill_round(buf, uw, uh, rail_badge, rb_fill, rb_bord, sc(7));
-        let status_dot_col = if ui::main_widget_rect().is_some() { ACCENT } else { TEXT_MUTED };
+        let status_dot_col = if ui::main_widget_rect().is_some() { (52, 211, 153) } else { TEXT_MUTED };
         fill_circle(
             buf,
             uw,
@@ -1134,22 +1481,40 @@ unsafe fn present_settings() {
                 draw_corner_ticks(buf, uw, uh, lay.mode_card, cur.dpi);
                 for (i, &m) in mode_vals.iter().enumerate() {
                     let on = !settings.adaptive_mood && settings.mode == m;
+                    let auto_on = settings.adaptive_mood && settings.mode == m;
                     let hov = cur.hover == HoverTarget::Mode(i);
-                    let fill = if on { ACCENT } else if hov { PILL_HOVER } else { PILL_BG };
-                    let bcol = if on { ACCENT } else if hov { BORDER_STRONG } else { BORDER };
+                    let fill = if on {
+                        ACCENT
+                    } else if auto_on {
+                        SOFT_ACTIVE
+                    } else if hov {
+                        PILL_HOVER
+                    } else {
+                        PILL_BG
+                    };
+                    let bcol = if on {
+                        ACCENT
+                    } else if auto_on {
+                        BORDER_RIM
+                    } else if hov {
+                        BORDER_STRONG
+                    } else {
+                        BORDER
+                    };
                     fill_round(buf, uw, uh, lay.modes[i], fill, bcol, sc(8));
                     let gcol = if on { TEXT_DARK } else { TEXT_PRI };
+                    let mcy = (lay.modes[i].t + lay.modes[i].b) / 2;
                     draw_mode_glyph(
                         buf,
                         uw,
                         uh,
                         i,
-                        ((lay.modes[i].l + lay.modes[i].r) / 2, lay.modes[i].t + scale(18, cur.dpi)),
+                        ((lay.modes[i].l + lay.modes[i].r) / 2, mcy - scale(10, cur.dpi)),
                         gcol,
                         cur.dpi,
                     );
                 }
-                let mdiv_y = lay.mode_card.t + scale(114, cur.dpi);
+                let mdiv_y = lay.mode_desc_rc.b + scale(6, cur.dpi);
                 for x in lay.tog_adaptive.l..=lay.tog_adaptive.r {
                     blend_px(buf, uw, uh, x, mdiv_y, BORDER, 0.72);
                 }
@@ -1162,8 +1527,14 @@ unsafe fn present_settings() {
                 draw_toggle_anim(buf, uw, uh, lay.tog_atmosphere, cur.tog_anim[13], cur.dpi);
                 fill_round(buf, uw, uh, lay.opacity_card, CARD_BG, BORDER, sc(12));
                 let th = scale(6, cur.dpi);
+                let ins = scale(8, cur.dpi);
                 let cy = (lay.slider_rect.t + lay.slider_rect.b) / 2;
-                let track = BoxRc { l: lay.slider_rect.l, t: cy - th / 2, r: lay.slider_rect.r, b: cy + th / 2 };
+                let track = BoxRc {
+                    l: lay.slider_rect.l + ins,
+                    t: cy - th / 2,
+                    r: (lay.slider_rect.r - ins).max(lay.slider_rect.l + ins + 4),
+                    b: cy + th / 2,
+                };
                 let frac = ((settings.opacity_pct as f32 - 35.0) / 65.0).clamp(0.0, 1.0);
                 let kx = track.l as f32 + frac * track.w() as f32;
                 fill_round(buf, uw, uh, track, PILL_BG, BORDER, th as f32 * 0.5);
@@ -1197,9 +1568,9 @@ unsafe fn present_settings() {
                     }
                     let strip = BoxRc {
                         l: card.l + scale(12, cur.dpi),
-                        t: card.t + scale(56, cur.dpi),
+                        t: card.t + scale(54, cur.dpi),
                         r: card.r - scale(12, cur.dpi),
-                        b: card.t + scale(82, cur.dpi),
+                        b: (card.b - scale(12, cur.dpi)).max(card.t + scale(72, cur.dpi)),
                     };
                     draw_mini_spectrum(buf, uw, uh, strip, p, cov_cols, cur.dpi);
                 }
@@ -1282,7 +1653,22 @@ unsafe fn present_settings() {
                         fill_round(buf, uw, uh, badge_rc, CARD_BG, BORDER, sc(5));
                         if let Some(del_rc) = del_opt {
                             let d_hov = cur.hover == HoverTarget::DancerHeroDel(vis_i);
-                            fill_round(buf, uw, uh, del_rc, if d_hov { (64, 24, 28) } else { CARD_BG }, if d_hov { (180, 68, 76) } else { BORDER }, sc(5));
+                            let d_conf = cur.confirm_del_vis == vis_i as i32;
+                            let dfill = if d_conf {
+                                (160, 42, 48)
+                            } else if d_hov {
+                                (64, 24, 28)
+                            } else {
+                                CARD_BG
+                            };
+                            let dbord = if d_conf {
+                                EXIT_BORDER_HOVER
+                            } else if d_hov {
+                                (180, 68, 76)
+                            } else {
+                                BORDER
+                            };
+                            fill_round(buf, uw, uh, del_rc, dfill, dbord, sc(5));
                         }
                     }
                 }
@@ -1297,8 +1683,22 @@ unsafe fn present_settings() {
                 if settings.show_lyrics {
                     draw_toggle_hover(buf, uw, uh, lay.tog_living_lyrics, 15, &cur, cur.dpi);
                     draw_toggle_anim(buf, uw, uh, lay.tog_living_lyrics, cur.tog_anim[15], cur.dpi);
-                    let ofill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::OffsetBox, &cur);
-                    fill_round(buf, uw, uh, lay.offset_box, ofill, if cur.hover == HoverTarget::OffsetBox { ACCENT } else { BORDER }, sc(8));
+                    let obord = if cur.hover == HoverTarget::OffsetReset { BORDER_RIM } else { BORDER };
+                    fill_round(buf, uw, uh, lay.offset_box, PILL_BG, obord, sc(8));
+                    let m_fill = btn_fill(CARD_BG, PILL_HOVER, HoverTarget::OffsetMinus, &cur);
+                    let m_bord = if cur.hover == HoverTarget::OffsetMinus { ACCENT } else { BORDER_STRONG };
+                    fill_round(
+                        buf, uw, uh,
+                        BoxRc { l: lay.offset_minus.l + 2, t: lay.offset_minus.t + 2, r: lay.offset_minus.r - 1, b: lay.offset_minus.b - 2 },
+                        m_fill, m_bord, sc(6),
+                    );
+                    let p_fill = btn_fill(CARD_BG, PILL_HOVER, HoverTarget::OffsetPlus, &cur);
+                    let p_bord = if cur.hover == HoverTarget::OffsetPlus { ACCENT } else { BORDER_STRONG };
+                    fill_round(
+                        buf, uw, uh,
+                        BoxRc { l: lay.offset_plus.l + 1, t: lay.offset_plus.t + 2, r: lay.offset_plus.r - 2, b: lay.offset_plus.b - 2 },
+                        p_fill, p_bord, sc(6),
+                    );
                     let overrides = ui::current_lyrics_offsets_list();
                     for (i, _) in overrides.iter().take(MAX_OFFSET_CHIPS).enumerate() {
                         let cfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::OffsetChip(i), &cur);
@@ -1309,10 +1709,20 @@ unsafe fn present_settings() {
                     fill_round(buf, uw, uh, lay.lyrics_clear_cache_btn, ccf, if cur.hover == HoverTarget::LyricsClearCacheBtn { BORDER_RIM } else { BORDER }, sc(7));
                 }
 
-                // EdgeAura subtitles pointer card (single toggle lives in Tab 4)
+                // EdgeAura subtitles card (direct toggle + link to Tab 4)
                 fill_round(buf, uw, uh, lay.edge_sub_card, CARD_BG, BORDER, sc(12));
+                if cur.hover == HoverTarget::EdgeSubToggle || cur.pressed == HoverTarget::EdgeSubToggle {
+                    let pad_x = scale(5, cur.dpi);
+                    let hrc = BoxRc { l: lay.tog_edge_sub_tab3.l - pad_x, t: lay.tog_edge_sub_tab3.t, r: lay.tog_edge_sub_tab3.r + pad_x, b: lay.tog_edge_sub_tab3.b };
+                    fill_round(buf, uw, uh, hrc, (24, 24, 30), BORDER_SOFT_COL, sc(7));
+                }
+                draw_toggle_anim(buf, uw, uh, lay.tog_edge_sub_tab3, cur.tog_anim[22], cur.dpi);
                 let gfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::EdgeGotoBtn, &cur);
                 fill_round(buf, uw, uh, lay.edge_goto_btn, gfill, if cur.hover == HoverTarget::EdgeGotoBtn { BORDER_RIM } else { BORDER }, sc(7));
+
+                // Live lyrics status & preview card (fills lower area meaningfully)
+                fill_round(buf, uw, uh, lay.lyrics_preview_card, CARD_BG, BORDER, sc(12));
+                draw_corner_ticks(buf, uw, uh, lay.lyrics_preview_card, cur.dpi);
             }
             4 => {
                 // Source card + filter presets (left column)
@@ -1326,6 +1736,20 @@ unsafe fn present_settings() {
                 }
                 let sfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::SourceBox, &cur);
                 fill_round(buf, uw, uh, lay.source_box, sfill, if cur.hover == HoverTarget::SourceBox { BORDER_RIM } else { BORDER }, sc(8));
+                if cur.hover == HoverTarget::SourcePrev || cur.pressed == HoverTarget::SourcePrev {
+                    fill_round(
+                        buf, uw, uh,
+                        BoxRc { l: lay.source_prev.l + 2, t: lay.source_prev.t + 2, r: lay.source_prev.r - 1, b: lay.source_prev.b - 2 },
+                        btn_fill(CARD_BG, PILL_HOVER, HoverTarget::SourcePrev, &cur), BORDER_STRONG, sc(6),
+                    );
+                }
+                if cur.hover == HoverTarget::SourceNext || cur.pressed == HoverTarget::SourceNext {
+                    fill_round(
+                        buf, uw, uh,
+                        BoxRc { l: lay.source_next.l + 1, t: lay.source_next.t + 2, r: lay.source_next.r - 2, b: lay.source_next.b - 2 },
+                        btn_fill(CARD_BG, PILL_HOVER, HoverTarget::SourceNext, &cur), BORDER_STRONG, sc(6),
+                    );
+                }
                 draw_toggle_hover(buf, uw, uh, lay.tog_media, 0, &cur, cur.dpi);
                 draw_toggle_anim(buf, uw, uh, lay.tog_media, cur.tog_anim[0], cur.dpi);
                 draw_toggle_hover(buf, uw, uh, lay.tog_media_ctrl, 12, &cur, cur.dpi);
@@ -1344,10 +1768,24 @@ unsafe fn present_settings() {
                     WindowForm::Card => {
                         draw_toggle_hover(buf, uw, uh, lay.tog_dock, 18, &cur, cur.dpi);
                         draw_toggle_anim(buf, uw, uh, lay.tog_dock, cur.tog_anim[18], cur.dpi);
+                        let pv = BoxRc {
+                            l: lay.tog_dock.l,
+                            t: lay.tog_dock.b + scale(10, cur.dpi),
+                            r: lay.tog_dock.r,
+                            b: lay.spatial_card.b - scale(14, cur.dpi),
+                        };
+                        draw_card_preview(buf, uw, uh, pv, settings.palette, cov_cols, settings.dock_to_player, cur.dpi);
                     }
                     WindowForm::DynamicIsland => {
                         let rfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::ResetIslandBtn, &cur);
                         fill_round(buf, uw, uh, lay.reset_island_btn, rfill, if cur.hover == HoverTarget::ResetIslandBtn { BORDER_RIM } else { BORDER }, sc(8));
+                        let pv = BoxRc {
+                            l: lay.reset_island_btn.l,
+                            t: lay.reset_island_btn.b + scale(10, cur.dpi),
+                            r: lay.reset_island_btn.r,
+                            b: lay.spatial_card.b - scale(14, cur.dpi),
+                        };
+                        draw_island_preview(buf, uw, uh, pv, settings.palette, cov_cols, cur.dpi);
                     }
                     WindowForm::EdgeAura => {
                         let presets = [
@@ -1377,6 +1815,7 @@ unsafe fn present_settings() {
                             },
                         );
                         let th = scale(6, cur.dpi);
+                        let ins = scale(8, cur.dpi);
                         for (rc, frac, active) in [
                             (
                                 lay.edge_int_slider,
@@ -1390,7 +1829,12 @@ unsafe fn present_settings() {
                             ),
                         ] {
                             let cy = (rc.t + rc.b) / 2;
-                            let track = BoxRc { l: rc.l, t: cy - th / 2, r: rc.r, b: cy + th / 2 };
+                            let track = BoxRc {
+                                l: rc.l + ins,
+                                t: cy - th / 2,
+                                r: (rc.r - ins).max(rc.l + ins + 4),
+                                b: cy + th / 2,
+                            };
                             let kx = track.l as f32 + frac * track.w() as f32;
                             fill_round(buf, uw, uh, track, PILL_BG, BORDER, th as f32 * 0.5);
                             let fill_tr = BoxRc { l: track.l, t: track.t, r: kx.round() as i32, b: track.b };
@@ -1398,7 +1842,7 @@ unsafe fn present_settings() {
                                 fill_round(buf, uw, uh, fill_tr, ACCENT, ACCENT, th as f32 * 0.5);
                             }
                             let kr = if active { sc(9) } else { sc(7) };
-                            fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
+                            fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, BORDER_RIM);
                         }
                         draw_toggle_hover(buf, uw, uh, lay.tog_edge_subtitles, 22, &cur, cur.dpi);
                         draw_toggle_anim(buf, uw, uh, lay.tog_edge_subtitles, cur.tog_anim[22], cur.dpi);
@@ -1479,7 +1923,7 @@ unsafe fn present_settings() {
                             buf,
                             uw,
                             uh,
-                            BoxRc { l: rc.l - scale(4, cur.dpi), t: rc.t, r: rc.r + scale(4, cur.dpi), b: rc.b },
+                            rc,
                             if cap { SOFT_ACTIVE } else { PILL_BG },
                             if cap { BORDER_RIM } else { BORDER },
                             sc(6),
@@ -1487,7 +1931,7 @@ unsafe fn present_settings() {
                     }
                     if cap {
                         let pill = BoxRc {
-                            l: rc.r - scale(140, cur.dpi),
+                            l: rc.r - scale(164, cur.dpi),
                             t: rc.t + scale(2, cur.dpi),
                             r: rc.r,
                             b: rc.b - scale(2, cur.dpi),
@@ -1502,15 +1946,18 @@ unsafe fn present_settings() {
                         let caps = layout_keycaps(&lbl, rc.r, cur.dpi);
                         let left_edge = caps.first().map(|c| c.1.l).unwrap_or(rc.r);
                         if is_err {
-                            fill_circle(
-                                buf,
-                                uw,
-                                uh,
-                                ((left_edge - scale(9, cur.dpi)) as f32, (rc.t + rc.b) as f32 * 0.5),
-                                sc(3),
-                                EXIT_BORDER_HOVER,
-                                EXIT_BORDER_HOVER,
-                            );
+                            let badge_w = if matches!(st_reg, RegStatus::UnsafeBlocked) {
+                                scale(74, cur.dpi)
+                            } else {
+                                scale(52, cur.dpi)
+                            };
+                            let badge_rc = BoxRc {
+                                l: left_edge - scale(6, cur.dpi) - badge_w,
+                                t: rc.t + scale(3, cur.dpi),
+                                r: left_edge - scale(6, cur.dpi),
+                                b: rc.b - scale(3, cur.dpi),
+                            };
+                            fill_round(buf, uw, uh, badge_rc, EXIT_BG, EXIT_BORDER, sc(4));
                         }
                         for (_, mut kr) in caps {
                             kr.t = rc.t + scale(2, cur.dpi);
@@ -1604,6 +2051,12 @@ unsafe fn present_settings() {
             }
         }
 
+        if cur.kb_focus_visible && cur.focused != HoverTarget::None {
+            if let Some(frc) = target_rect(&lay, cur.focused) {
+                draw_focus_ring(buf, uw, uh, frc, cur.dpi);
+            }
+        }
+
         // Amber magnetic dock seam highlight when docked flush beside the main widget
         if cur.dock_glow > 0.02 && cur.dock_side != DockSide::None {
             let seam_x = match cur.dock_side {
@@ -1688,9 +2141,10 @@ unsafe fn present_settings() {
             );
         }
 
-        draw_text(surf.dc, cur.font_small, "Выход", lay.rail_exit_btn.to_rect(), EXIT_TEXT, DT_CENTER);
+        let exit_txt = if cur.confirm_exit { "Точно выйти?" } else { "Выход" };
+        draw_text(surf.dc, cur.font_small, exit_txt, lay.rail_exit_btn.to_rect(), EXIT_TEXT, DT_CENTER);
 
-        let rail_lbl = if ui::main_widget_rect().is_some() { "Активен" } else { "Скрыт" };
+        let rail_lbl = if ui::main_widget_rect().is_some() { "Виджет: вкл" } else { "Виджет: скрыт" };
         draw_text(
             surf.dc,
             cur.font_small,
@@ -1763,11 +2217,12 @@ unsafe fn present_settings() {
                 for (i, &m) in mode_vals.iter().enumerate() {
                     let on = !settings.adaptive_mood && settings.mode == m;
                     let mr = lay.modes[i];
+                    let mcy = (mr.t + mr.b) / 2;
                     draw_text(
                         surf.dc,
                         if on { cur.font_semi } else { cur.font_small },
                         m.label(),
-                        RECT { left: mr.l + 2, top: mr.t + scale(28, cur.dpi), right: mr.r - 2, bottom: mr.b - scale(4, cur.dpi) },
+                        RECT { left: mr.l + 2, top: mcy + scale(4, cur.dpi), right: mr.r - 2, bottom: mcy + scale(20, cur.dpi) },
                         if on { TEXT_DARK } else { TEXT_PRI },
                         DT_CENTER | DT_END_ELLIPSIS,
                     );
@@ -1828,10 +2283,10 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "Палитра «Обложка» плавно меняется с треком (без обложки — Монохром)", lay.pal_hint_rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             2 => {
-                draw_text(surf.dc, cur.font_small, "Джокер", RECT { left: lay.joker_card.l + scale(12, cur.dpi), top: lay.joker_card.t + scale(7, cur.dpi), right: lay.joker_card.r - scale(12, cur.dpi), bottom: lay.joker_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Джокер", RECT { left: lay.joker_card.l + scale(12, cur.dpi), top: lay.joker_card.t + scale(7, cur.dpi), right: lay.joker_card.r - scale(12, cur.dpi), bottom: lay.joker_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Показать Джокера", RECT { left: lay.tog_joker.l, top: lay.tog_joker.t, right: lay.tog_joker.r - scale(48, cur.dpi), bottom: lay.tog_joker.b }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_small, "Танцует в такт, ловит дроп, можно таскать и кидать", lay.joker_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.joker_mode {
+                    draw_text(surf.dc, cur.font_small, "Танцует в такт, ловит дроп, можно таскать и кидать", lay.joker_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                     draw_text(surf.dc, cur.font_small, "Папка мем-пака", lay.joker_pack_btn.to_rect(), TEXT_PRI, DT_CENTER);
                     let pack_cnt = ui::joker_pack_count();
                     let reload_lbl = if pack_cnt == 0 {
@@ -1841,10 +2296,10 @@ unsafe fn present_settings() {
                     };
                     draw_text(surf.dc, cur.font_small, &reload_lbl, lay.joker_reload_btn.to_rect(), TEXT_PRI, DT_CENTER);
                 } else {
-                    draw_text(surf.dc, cur.font_small, "Включите, чтобы настроить свой мем-пак", RECT { left: lay.joker_pack_btn.l, top: lay.joker_pack_btn.t, right: lay.joker_reload_btn.r, bottom: lay.joker_pack_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, "Включите, чтобы настроить мем-пак", lay.joker_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
-                draw_text(surf.dc, cur.font_small, "Танцор в углу", RECT { left: lay.dancer_card.l + scale(12, cur.dpi), top: lay.dancer_card.t + scale(6, cur.dpi), right: lay.dancer_card.r - scale(12, cur.dpi), bottom: lay.dancer_card.t + scale(24, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Танцор в углу", RECT { left: lay.dancer_card.l + scale(12, cur.dpi), top: lay.dancer_card.t + scale(6, cur.dpi), right: lay.dancer_card.r - scale(12, cur.dpi), bottom: lay.dancer_card.t + scale(24, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_reg, "Показать Танцора", RECT { left: lay.tog_dancer.l, top: lay.tog_dancer.t, right: lay.tog_dancer.r - scale(48, cur.dpi), bottom: lay.tog_dancer.b }, TEXT_PRI, DT_LEFT);
                 if settings.dancer_mode {
                     draw_text(surf.dc, cur.font_semi, "+ Добавить GIF", lay.dancer_add_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
@@ -1904,7 +2359,15 @@ unsafe fn present_settings() {
                             DT_CENTER | DT_END_ELLIPSIS,
                         );
                         if let Some(del_rc) = del_opt {
-                            draw_text(surf.dc, cur.font_small, "×", del_rc.to_rect(), TEXT_MUTED, DT_CENTER);
+                            let conf = cur.confirm_del_vis == vis_i as i32;
+                            draw_text(
+                                surf.dc,
+                                if conf { cur.font_semi } else { cur.font_small },
+                                if conf { "?" } else { "×" },
+                                del_rc.to_rect(),
+                                if conf { TEXT_PRI } else { TEXT_MUTED },
+                                DT_CENTER,
+                            );
                         }
                     }
 
@@ -1916,35 +2379,35 @@ unsafe fn present_settings() {
                     };
                     draw_text(surf.dc, cur.font_small, status_line, lay.dancer_status_rc.to_rect(), if st_msg.is_empty() { TEXT_MUTED } else { TEXT_PRI }, DT_LEFT | DT_END_ELLIPSIS);
                 } else {
-                    draw_text(surf.dc, cur.font_small, "Включите, чтобы отметить одного или сразу нескольких танцоров", RECT { left: lay.dancer_add_btn.l, top: lay.dancer_add_btn.t, right: lay.dancer_pack_btn.r, bottom: lay.dancer_add_btn.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, "Включите, чтобы отметить одного или нескольких танцоров", RECT { left: lay.tog_dancer.l, top: lay.tog_dancer.b + scale(4, cur.dpi), right: lay.tog_dancer.r, bottom: lay.dancer_card.b - scale(8, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
-                draw_text(surf.dc, cur.font_small, "Подсказка", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(6, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(22, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Подсказка", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(6, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(22, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Перетащите GIF прямо в окно настроек или нажмите «+ Добавить GIF».", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(23, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(39, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Можно включить сразу сколько угодно GIF — все идут под BPM.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(39, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(54, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
             }
             3 => {
-                draw_text(surf.dc, cur.font_small, "Тексты песен (LRCLIB · без ключа)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
-                draw_text(surf.dc, cur.font_reg, "Текст треков (синхронно)", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.t, right: lay.tog_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_lyrics.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Тексты песен (LRCLIB · без ключа)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Текст треков (синхронно)", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.t, right: lay.tog_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_lyrics.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Автопоиск текста песни без API-ключа", lay.lyrics_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 if settings.show_lyrics {
-                    draw_text(surf.dc, cur.font_small, "Живая типографика и цветок в проигрыше", RECT { left: lay.tog_living_lyrics.l, top: lay.tog_living_lyrics.t, right: lay.tog_living_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_living_lyrics.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                    draw_text(surf.dc, cur.font_semi, "‹", lay.offset_minus.to_rect(), TEXT_MUTED, DT_CENTER);
-                    draw_text(surf.dc, cur.font_semi, "›", lay.offset_plus.to_rect(), TEXT_MUTED, DT_CENTER);
+                    draw_text(surf.dc, cur.font_reg, "Живая типографика и цветок в проигрыше", RECT { left: lay.tog_living_lyrics.l, top: lay.tog_living_lyrics.t, right: lay.tog_living_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_living_lyrics.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_semi, "‹", lay.offset_minus.to_rect(), if cur.hover == HoverTarget::OffsetMinus { TEXT_PRI } else { TEXT_MUTED }, DT_CENTER);
+                    draw_text(surf.dc, cur.font_semi, "›", lay.offset_plus.to_rect(), if cur.hover == HoverTarget::OffsetPlus { TEXT_PRI } else { TEXT_MUTED }, DT_CENTER);
                     let active_app = ui::active_media_app_name();
                     let eff_off = settings.effective_lyrics_offset_ms(&active_app);
                     let off_label = if active_app.trim().is_empty() {
                         if eff_off == 0 {
                             "Сдвиг (общий): 0.0 с".to_string()
                         } else {
-                            format!("Сдвиг (общий): {:+.1} с (сброс)", eff_off as f32 / 1000.0)
+                            format!("Сдвиг (общий): {:+.1} с · 2×клик сброс", eff_off as f32 / 1000.0)
                         }
                     } else if eff_off == 0 {
                         format!("Сдвиг · {active_app}: 0.0 с")
                     } else {
-                        format!("Сдвиг · {active_app}: {:+.1} с (сброс)", eff_off as f32 / 1000.0)
+                        format!("Сдвиг · {active_app}: {:+.1} с · 2×клик сброс", eff_off as f32 / 1000.0)
                     };
-                    draw_text(surf.dc, cur.font_mono, &off_label, RECT { left: lay.offset_minus.r, top: lay.offset_box.t, right: lay.offset_plus.l, bottom: lay.offset_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_mono, &off_label, RECT { left: lay.offset_minus.r + scale(4, cur.dpi), top: lay.offset_box.t, right: lay.offset_plus.l - scale(4, cur.dpi), bottom: lay.offset_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                     let overrides = ui::current_lyrics_offsets_list();
                     if overrides.is_empty() {
                         draw_text(
@@ -1955,6 +2418,14 @@ unsafe fn present_settings() {
                             TEXT_MUTED,
                             DT_LEFT | DT_END_ELLIPSIS,
                         );
+                    } else if overrides.len() > MAX_OFFSET_CHIPS {
+                        for (i, (app, ms)) in overrides.iter().take(MAX_OFFSET_CHIPS - 1).enumerate() {
+                            let chip_txt = format!("{app} {:+.1}с ×", *ms as f32 / 1000.0);
+                            draw_text(surf.dc, cur.font_small, &chip_txt, lay.offset_chips[i].to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                        }
+                        let extra = overrides.len() - (MAX_OFFSET_CHIPS - 1);
+                        let more_txt = format!("+{extra} сбросить");
+                        draw_text(surf.dc, cur.font_small, &more_txt, lay.offset_chips[MAX_OFFSET_CHIPS - 1].to_rect(), EXIT_TEXT, DT_CENTER | DT_END_ELLIPSIS);
                     } else {
                         for (i, (app, ms)) in overrides.iter().take(MAX_OFFSET_CHIPS).enumerate() {
                             let chip_txt = format!("{app} {:+.1}с ×", *ms as f32 / 1000.0);
@@ -1964,13 +2435,26 @@ unsafe fn present_settings() {
                     let lstat = ui::current_lyrics_status().label();
                     draw_text(surf.dc, cur.font_small, lstat, lay.lyrics_status_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                     draw_text(surf.dc, cur.font_small, "Очистить кэш", lay.lyrics_clear_cache_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
-                } else {
-                    draw_text(surf.dc, cur.font_small, "Включите для настроек живых слов, сдвига и кэша", RECT { left: lay.tog_living_lyrics.l, top: lay.tog_living_lyrics.t, right: lay.tog_living_lyrics.r, bottom: lay.tog_living_lyrics.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 }
 
-                let edge_sub_state = if settings.edge_show_subtitles { "вкл." } else { "выкл." };
-                let goto_lbl = format!("Субтитры Кромки ({edge_sub_state}) — настраиваются во вкладке «Окно» →");
-                draw_text(surf.dc, cur.font_small, &goto_lbl, lay.edge_goto_btn.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_reg, "Субтитры в Кромке", RECT { left: lay.tog_edge_sub_tab3.l, top: lay.tog_edge_sub_tab3.t, right: lay.tog_edge_sub_tab3.r - scale(44, cur.dpi), bottom: lay.tog_edge_sub_tab3.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_small, "В «Окно» →", lay.edge_goto_btn.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+
+                // Preview card content
+                let lp = lay.lyrics_preview_card;
+                draw_text(surf.dc, cur.font_small, "Предпросмотр и статус LRCLIB", RECT { left: lp.l + scale(12, cur.dpi), top: lp.t + scale(8, cur.dpi), right: lp.r - scale(12, cur.dpi), bottom: lp.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
+                let lstat = ui::current_lyrics_status().label();
+                let preview_lines = ui::current_lyric_preview_lines();
+                let mid_y = lp.t + lp.h() / 2;
+                if let Some((prev_l, cur_l, next_l)) = preview_lines {
+                    draw_text(surf.dc, cur.font_small, &prev_l, RECT { left: lp.l + scale(14, cur.dpi), top: mid_y - scale(28, cur.dpi), right: lp.r - scale(14, cur.dpi), bottom: mid_y - scale(10, cur.dpi) }, TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_title, &cur_l, RECT { left: lp.l + scale(14, cur.dpi), top: mid_y - scale(10, cur.dpi), right: lp.r - scale(14, cur.dpi), bottom: mid_y + scale(14, cur.dpi) }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, &next_l, RECT { left: lp.l + scale(14, cur.dpi), top: mid_y + scale(14, cur.dpi), right: lp.r - scale(14, cur.dpi), bottom: mid_y + scale(32, cur.dpi) }, TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+                } else {
+                    draw_text(surf.dc, cur.font_semi, &media_title, RECT { left: lp.l + scale(14, cur.dpi), top: mid_y - scale(14, cur.dpi), right: lp.r - scale(14, cur.dpi), bottom: mid_y + scale(8, cur.dpi) }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, lstat, RECT { left: lp.l + scale(14, cur.dpi), top: mid_y + scale(10, cur.dpi), right: lp.r - scale(14, cur.dpi), bottom: mid_y + scale(28, cur.dpi) }, TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+                }
+                draw_text(surf.dc, cur.font_small, "Колёсико над полем сдвига меняет задержку на ±0.1 с · двойной клик сбрасывает", RECT { left: lp.l + scale(12, cur.dpi), top: lp.b - scale(22, cur.dpi), right: lp.r - scale(12, cur.dpi), bottom: lp.b - scale(6, cur.dpi) }, TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
             }
             4 => {
                 draw_text(surf.dc, cur.font_small, "Источник трека", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
@@ -1995,10 +2479,10 @@ unsafe fn present_settings() {
                 } else {
                     settings.preferred_source.as_str()
                 };
-                draw_text(surf.dc, cur.font_semi, "‹", lay.source_prev.to_rect(), TEXT_MUTED, DT_CENTER);
-                draw_text(surf.dc, cur.font_semi, "›", lay.source_next.to_rect(), TEXT_MUTED, DT_CENTER);
+                draw_text(surf.dc, cur.font_semi, "‹", lay.source_prev.to_rect(), if cur.hover == HoverTarget::SourcePrev { TEXT_PRI } else { TEXT_MUTED }, DT_CENTER);
+                draw_text(surf.dc, cur.font_semi, "›", lay.source_next.to_rect(), if cur.hover == HoverTarget::SourceNext { TEXT_PRI } else { TEXT_MUTED }, DT_CENTER);
                 draw_text(surf.dc, cur.font_reg, src_text, RECT { left: lay.source_prev.r, top: lay.source_box.t, right: lay.source_next.l, bottom: lay.source_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_reg, "Показывать название трека", RECT { left: lay.tog_media.l, top: lay.tog_media.t, right: lay.tog_media.r - scale(48, cur.dpi), bottom: lay.tog_media.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Показывать название трека", RECT { left: lay.tog_media.l, top: lay.tog_media.t, right: lay.tog_media.r - scale(48, cur.dpi), bottom: lay.tog_media.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Кнопки плеера при наведении", RECT { left: lay.tog_media_ctrl.l, top: lay.tog_media_ctrl.t, right: lay.tog_media_ctrl.r - scale(48, cur.dpi), bottom: lay.tog_media_ctrl.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 let bridge_lbl = ui::bridge_status_label();
                 draw_text_wrap(surf.dc, cur.font_small, &bridge_lbl, lay.bridge_status_rc.to_rect(), TEXT_MUTED, DT_LEFT);
@@ -2071,43 +2555,51 @@ unsafe fn present_settings() {
                     let on_d = settings.desktop_fps_cap == cap;
                     draw_text(
                         surf.dc,
-                        if on_d { cur.font_semi } else { cur.font_reg },
+                        if on_d { cur.font_semi } else { cur.font_small },
                         cap.label(),
                         lay.desk_fps_btns[i].to_rect(),
                         TEXT_PRI,
-                        DT_CENTER,
+                        DT_CENTER | DT_END_ELLIPSIS,
                     );
                     let on_f = settings.fs_fps_cap == cap;
                     draw_text(
                         surf.dc,
-                        if on_f { cur.font_semi } else { cur.font_reg },
+                        if on_f { cur.font_semi } else { cur.font_small },
                         cap.label(),
                         lay.fs_fps_btns[i].to_rect(),
                         TEXT_PRI,
-                        DT_CENTER,
+                        DT_CENTER | DT_END_ELLIPSIS,
                     );
                 }
             }
             5 => {
                 draw_text(surf.dc, cur.font_small, "Умные глобальные клавиши", RECT { left: lay.hk_top_card.l + scale(12, cur.dpi), top: lay.hk_top_card.t + scale(8, cur.dpi), right: lay.hk_top_card.r - scale(12, cur.dpi), bottom: lay.hk_top_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Включить глобальные горячие клавиши", RECT { left: lay.tog_hk_global.l, top: lay.tog_hk_global.t, right: lay.tog_hk_global.r - scale(48, cur.dpi), bottom: lay.tog_hk_global.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "В полноэкранном режиме задаётся во вкладке «Окно»", lay.tog_hk_fs.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "Только с Ctrl / Alt / Win (не мешать вводу)", RECT { left: lay.tog_hk_safe.l, top: lay.tog_hk_safe.t, right: lay.tog_hk_safe.r - scale(48, cur.dpi), bottom: lay.tog_hk_safe.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                draw_text(
+                    surf.dc,
+                    cur.font_small,
+                    "В полноэкранном режиме — во вкладке «Окно» →",
+                    lay.tog_hk_fs.to_rect(),
+                    if cur.hover == HoverTarget::HkFsLink { TEXT_PRI } else { TEXT_MUTED },
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
 
                 draw_text(surf.dc, cur.font_small, "Воспроизведение", lay.hk_hdr0_rc.to_rect(), TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Визуал и окно", lay.hk_hdr1_rc.to_rect(), TEXT_MUTED, DT_LEFT);
+                let hk_enabled = settings.hotkeys.global_enabled;
                 for (i, &rc) in lay.hk_rows.iter().enumerate() {
                     let action = HotkeyAction::ALL[i];
                     let cap = cur.capturing_hk == i as i32;
                     let bind = settings.hotkeys.bind(action);
                     let st_reg = ui::hotkey_status(action);
                     if cap {
-                        draw_text(surf.dc, cur.font_small, action.label(), RECT { left: rc.l, top: rc.t, right: rc.r - scale(148, cur.dpi), bottom: rc.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                        draw_text(surf.dc, cur.font_small, action.label(), RECT { left: rc.l, top: rc.t, right: rc.r - scale(172, cur.dpi), bottom: rc.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                         draw_text(
                             surf.dc,
                             cur.font_mono,
-                            "Клавиша / мышь…",
-                            RECT { left: rc.r - scale(140, cur.dpi), top: rc.t + scale(2, cur.dpi), right: rc.r, bottom: rc.b - scale(2, cur.dpi) },
+                            "Клавиша… (Esc / Del)",
+                            RECT { left: rc.r - scale(164, cur.dpi), top: rc.t + scale(2, cur.dpi), right: rc.r, bottom: rc.b - scale(2, cur.dpi) },
                             TEXT_DARK,
                             DT_CENTER | DT_END_ELLIPSIS,
                         );
@@ -2119,12 +2611,30 @@ unsafe fn present_settings() {
                         };
                         let caps = layout_keycaps(&lbl, rc.r, cur.dpi);
                         let left_edge = caps.first().map(|c| c.1.l).unwrap_or(rc.r);
-                        let label_r = if matches!(st_reg, RegStatus::Conflict | RegStatus::UnsafeBlocked) {
-                            left_edge - scale(18, cur.dpi)
+                        let is_err = matches!(st_reg, RegStatus::Conflict | RegStatus::UnsafeBlocked);
+                        let label_r = if is_err {
+                            let badge_w = if matches!(st_reg, RegStatus::UnsafeBlocked) {
+                                scale(74, cur.dpi)
+                            } else {
+                                scale(52, cur.dpi)
+                            };
+                            let badge_rc = RECT {
+                                left: left_edge - scale(6, cur.dpi) - badge_w,
+                                top: rc.t + scale(3, cur.dpi),
+                                right: left_edge - scale(6, cur.dpi),
+                                bottom: rc.b - scale(3, cur.dpi),
+                            };
+                            let btxt = if matches!(st_reg, RegStatus::UnsafeBlocked) {
+                                "Нужен мод."
+                            } else {
+                                "Занята"
+                            };
+                            draw_text(surf.dc, cur.font_small, btxt, badge_rc, EXIT_TEXT, DT_CENTER | DT_END_ELLIPSIS);
+                            badge_rc.left - scale(6, cur.dpi)
                         } else {
                             left_edge - scale(8, cur.dpi)
                         };
-                        draw_text(surf.dc, cur.font_small, action.label(), RECT { left: rc.l, top: rc.t, right: label_r.max(rc.l + 40), bottom: rc.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                        draw_text(surf.dc, cur.font_small, action.label(), RECT { left: rc.l, top: rc.t, right: label_r.max(rc.l + 40), bottom: rc.b }, if hk_enabled { TEXT_PRI } else { TEXT_MUTED }, DT_LEFT | DT_END_ELLIPSIS);
                         let col = if matches!(st_reg, RegStatus::Disabled | RegStatus::Unbound) {
                             TEXT_MUTED
                         } else {
@@ -2255,7 +2765,14 @@ unsafe fn present_settings() {
                 } else {
                     bstat.as_str()
                 };
-                draw_text_wrap(surf.dc, cur.font_small, btxt, lay.backup_status_rc.to_rect(), if bstat.is_empty() { TEXT_MUTED } else { TEXT_PRI }, DT_CENTER);
+                let bcol = if bstat.is_empty() {
+                    TEXT_MUTED
+                } else if bstat.starts_with("Ошибка") {
+                    EXIT_TEXT
+                } else {
+                    TEXT_PRI
+                };
+                draw_text_wrap(surf.dc, cur.font_small, btxt, lay.backup_status_rc.to_rect(), bcol, DT_CENTER);
             }
         }
 
@@ -2419,39 +2936,7 @@ pub fn tick_and_draw() {
         }
     }
 
-    // Track hover only when not dragging, and repaint only if the hovered control changed.
-    if cur.drag == DragTarget::None {
-        let mut pt = POINT { x: 0, y: 0 };
-        unsafe {
-            if GetCursorPos(&mut pt) != 0 && ScreenToClient(cur.hwnd, &mut pt) != 0 {
-                let lay = TabLayout::compute(cur.win_w, cur.win_h, cur.dpi);
-                let entries = ui::dancer_library_entries();
-                let total_items = BUILTIN_HEROES.len() + entries.len();
-                let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
-                let start_idx = page * HEROES_PER_PAGE;
-                let rows_vis = total_items.saturating_sub(start_idx).min(HEROES_PER_PAGE);
-                let custom_start = BUILTIN_HEROES.len().saturating_sub(start_idx);
-                let vis = VisibleFlags {
-                    joker_on: settings.joker_mode,
-                    dancer_on: settings.dancer_mode,
-                    dancer_rows_vis: rows_vis,
-                    dancer_custom_start: custom_start,
-                    dancer_has_pages: pages > 1,
-                    lyrics_on: settings.show_lyrics,
-                    offset_chips_vis: ui::current_lyrics_offsets_list().len().min(MAX_OFFSET_CHIPS),
-                    form: settings.window_form,
-                    update_ready: matches!(updater::snapshot().status, UpdateStatus::Available { .. }),
-                    uiaccess_active: updater::is_uiaccess_active(),
-                };
-                let next_hover = hit_hover(&lay, cur.active_tab, vis, cur.win_w, cur.win_h, pt.x, pt.y);
-                if next_hover != cur.hover {
-                    cur.hover = next_hover;
-                    needs_paint = true;
-                }
-            }
-        }
-    }
-
+    // Hover is now event-driven via WM_MOUSEMOVE + WM_MOUSELEAVE (no polling lag or occluded leak).
     // Always persist updated timers/hashes (e.g. meter_accum) even when skipping repaint.
     if needs_paint {
         cur.dirty = false;
@@ -2513,6 +2998,387 @@ fn finish_hotkey_capture(new_bind: HotkeyBind) {
     sync_settings_ui();
 }
 
+unsafe fn activate_target(hwnd: HWND, target: HoverTarget) {
+    let cur = st();
+    let (settings, _) = ui::current_settings_and_sources();
+
+    if target != HoverTarget::RailExit && cur.confirm_exit {
+        let mut c = st();
+        c.confirm_exit = false;
+        c.dirty = true;
+        set_st(c);
+    }
+    if !matches!(target, HoverTarget::DancerHeroDel(_)) && cur.confirm_del_vis >= 0 {
+        let mut c = st();
+        c.confirm_del_vis = -1;
+        c.dirty = true;
+        set_st(c);
+    }
+
+    match target {
+        HoverTarget::None | HoverTarget::Slider | HoverTarget::EdgeIntSlider | HoverTarget::EdgeHeightSlider => {}
+        HoverTarget::Minimize => {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        HoverTarget::Maximize => {
+            ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
+        }
+        HoverTarget::Close => {
+            let mut c = st();
+            c.visible = false;
+            c.confirm_exit = false;
+            c.confirm_del_vis = -1;
+            c.capturing_hk = -1;
+            set_st(c);
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        HoverTarget::RailExit => {
+            let mut c = st();
+            if c.confirm_exit {
+                c.confirm_exit = false;
+                set_st(c);
+                ui::request_exit();
+            } else {
+                c.confirm_exit = true;
+                c.dirty = true;
+                set_st(c);
+            }
+        }
+        HoverTarget::RailStatus => {
+            ui::toggle_main_visibility();
+            sync_settings_ui();
+        }
+        HoverTarget::Tab(i) => {
+            let mut c = st();
+            if c.active_tab != i {
+                if c.active_tab == 6 {
+                    set_backup_status(String::new());
+                }
+                c.active_tab = i;
+                c.focused = HoverTarget::Tab(i);
+            }
+            c.capturing_hk = -1;
+            c.confirm_exit = false;
+            c.confirm_del_vis = -1;
+            c.dirty = true;
+            set_st(c);
+        }
+        HoverTarget::Mode(i) => {
+            let mode_vals = [
+                VizMode::Bars,
+                VizMode::Mirror,
+                VizMode::Radial,
+                VizMode::Particles,
+                VizMode::Ferrofluid,
+            ];
+            if let Some(&m) = mode_vals.get(i) {
+                ui::set_mode(m);
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::Palette(i) => {
+            let pal_vals = [
+                PaletteKind::Cover,
+                PaletteKind::Mono,
+                PaletteKind::Titanium,
+                PaletteKind::Solar,
+                PaletteKind::Ocean,
+                PaletteKind::Aurora,
+            ];
+            if let Some(&p) = pal_vals.get(i) {
+                ui::set_palette(p);
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::Toggle(idx) => {
+            match idx {
+                0 => ui::set_show_media(!settings.show_media),
+                1 => ui::set_mini_mode(!settings.mini_mode),
+                2 => ui::set_topmost(!settings.topmost),
+                4 => ui::set_show_lyrics(!settings.show_lyrics),
+                6 => ui::set_joker_mode(!settings.joker_mode),
+                9 => ui::set_dancer_mode(!settings.dancer_mode),
+                11 => ui::set_show_in_fullscreen(!settings.show_in_fullscreen()),
+                12 => ui::set_show_media_controls(!settings.show_media_controls),
+                13 => ui::set_atmosphere_fx(!settings.atmosphere_fx),
+                14 => ui::set_adaptive_mood(!settings.adaptive_mood),
+                15 => ui::set_living_lyrics(!settings.living_lyrics),
+                18 => ui::set_dock_to_player(!settings.dock_to_player),
+                19 => {
+                    let mut hk = settings.hotkeys;
+                    hk.global_enabled = !hk.global_enabled;
+                    ui::set_hotkeys_config(hk);
+                }
+                21 => {
+                    let mut hk = settings.hotkeys;
+                    hk.require_safe_mods = !hk.require_safe_mods;
+                    ui::set_hotkeys_config(hk);
+                }
+                22 => ui::set_edge_show_subtitles(!settings.edge_show_subtitles),
+                _ => return,
+            }
+            sync_settings_ui();
+        }
+        HoverTarget::JokerPackBtn => ui::open_joker_pack_folder(),
+        HoverTarget::JokerReloadBtn => {
+            let _ = ui::reload_joker_pack();
+            sync_settings_ui();
+        }
+        HoverTarget::DancerAddBtn => {
+            if let Some(path) = pick_media_file(hwnd, "Добавить GIF") {
+                match ui::add_custom_gif(&path) {
+                    Ok(msg) => {
+                        let total = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
+                        let mut c = st();
+                        c.hero_page = total.saturating_sub(1) / HEROES_PER_PAGE;
+                        c.dirty = true;
+                        set_st(c);
+                        dancer::set_status(msg);
+                    }
+                    Err(err) => dancer::set_status(err),
+                }
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::DancerSideBtn => {
+            ui::toggle_dancer_side();
+            sync_settings_ui();
+        }
+        HoverTarget::DancerPackBtn => ui::open_dancer_library_folder(),
+        HoverTarget::DancerPagePrev => {
+            let total_items = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
+            let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
+            if pages > 1 {
+                let mut c = st();
+                c.hero_page = page.saturating_sub(1);
+                c.confirm_del_vis = -1;
+                c.dirty = true;
+                set_st(c);
+            }
+        }
+        HoverTarget::DancerPageNext => {
+            let total_items = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
+            let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
+            if pages > 1 {
+                let mut c = st();
+                c.hero_page = (page + 1).min(pages - 1);
+                c.confirm_del_vis = -1;
+                c.dirty = true;
+                set_st(c);
+            }
+        }
+        HoverTarget::DancerHeroRow(vis_i) => {
+            let entries = ui::dancer_library_entries();
+            let total_items = BUILTIN_HEROES.len() + entries.len();
+            let (page, _) = clamped_hero_page(cur.hero_page, total_items);
+            let g_idx = page * HEROES_PER_PAGE + vis_i;
+            if g_idx < BUILTIN_HEROES.len() {
+                ui::toggle_dancer_id(BUILTIN_HEROES[g_idx].0.hero_id());
+                dancer::set_status(String::new());
+                sync_settings_ui();
+            } else if let Some(entry) = entries.get(g_idx - BUILTIN_HEROES.len()) {
+                ui::toggle_dancer_id(&entry.id);
+                dancer::set_status(String::new());
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::DancerHeroDel(vis_i) => {
+            let mut c = st();
+            if c.confirm_del_vis != vis_i as i32 {
+                c.confirm_del_vis = vis_i as i32;
+                c.dirty = true;
+                set_st(c);
+                return;
+            }
+            c.confirm_del_vis = -1;
+            set_st(c);
+            let entries = ui::dancer_library_entries();
+            let total_items = BUILTIN_HEROES.len() + entries.len();
+            let (page, _) = clamped_hero_page(cur.hero_page, total_items);
+            let g_idx = page * HEROES_PER_PAGE + vis_i;
+            if g_idx >= BUILTIN_HEROES.len() {
+                if let Some(entry) = entries.get(g_idx - BUILTIN_HEROES.len()) {
+                    match ui::delete_custom_hero(&entry.id) {
+                        Ok(msg) => {
+                            let rem = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
+                            let (np, _) = clamped_hero_page(cur.hero_page, rem);
+                            let mut c2 = st();
+                            c2.hero_page = np;
+                            c2.dirty = true;
+                            set_st(c2);
+                            invalidate_thumb(&entry.id);
+                            dancer::set_status(msg);
+                        }
+                        Err(err) => dancer::set_status(err),
+                    }
+                    sync_settings_ui();
+                }
+            }
+        }
+        HoverTarget::OffsetMinus => {
+            ui::adjust_lyrics_offset(-100);
+            sync_settings_ui();
+        }
+        HoverTarget::OffsetPlus => {
+            ui::adjust_lyrics_offset(100);
+            sync_settings_ui();
+        }
+        // Single click on center does nothing (reset is double-click only to prevent accidental wipes)
+        HoverTarget::OffsetReset => {}
+        HoverTarget::OffsetChip(i) => {
+            let overrides = ui::current_lyrics_offsets_list();
+            if overrides.len() > MAX_OFFSET_CHIPS && i == MAX_OFFSET_CHIPS - 1 {
+                for (app_key, _) in overrides.iter().skip(MAX_OFFSET_CHIPS - 1) {
+                    ui::remove_lyrics_offset_for_app(app_key);
+                }
+                sync_settings_ui();
+            } else if let Some((app_key, _)) = overrides.get(i) {
+                ui::remove_lyrics_offset_for_app(app_key);
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::LyricsClearCacheBtn => {
+            let _ = ui::clear_lyrics_cache();
+            sync_settings_ui();
+        }
+        HoverTarget::EdgeSubToggle => {
+            ui::set_edge_show_subtitles(!settings.edge_show_subtitles);
+            sync_settings_ui();
+        }
+        HoverTarget::EdgeGotoBtn | HoverTarget::HkFsLink => {
+            let mut c = st();
+            if c.active_tab == 6 {
+                set_backup_status(String::new());
+            }
+            c.active_tab = 4;
+            c.capturing_hk = -1;
+            c.dirty = true;
+            set_st(c);
+        }
+        HoverTarget::SourcePreset(i) => {
+            let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
+            if let Some(&sf) = filters.get(i) {
+                ui::set_source_filter(sf);
+                ui::set_preferred_source(String::new());
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::SourcePrev => {
+            cycle_source(-1);
+            sync_settings_ui();
+        }
+        HoverTarget::SourceNext | HoverTarget::SourceBox => {
+            cycle_source(1);
+            sync_settings_ui();
+        }
+        HoverTarget::Form(i) => {
+            let form_vals = [WindowForm::Card, WindowForm::DynamicIsland, WindowForm::EdgeAura];
+            if let Some(&fm) = form_vals.get(i) {
+                ui::set_window_form(fm);
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::ResetIslandBtn => {
+            ui::reset_island_position();
+            sync_settings_ui();
+        }
+        HoverTarget::EdgePreset(i) => {
+            let presets = [EdgeLayoutPreset::Center, EdgeLayoutPreset::Left, EdgeLayoutPreset::Right];
+            if let Some(&ep) = presets.get(i) {
+                ui::set_edge_layout(ep);
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::EdgeMonBox => {
+            ui::cycle_edge_monitor(1);
+            sync_settings_ui();
+        }
+        HoverTarget::UiAccessBtn => {
+            if !updater::is_uiaccess_active() {
+                updater::install_uiaccess_self();
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::DeskFps(i) => {
+            if let Some(&cap) = FpsCap::ALL.get(i) {
+                ui::set_desktop_fps_cap(cap);
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::FsFps(i) => {
+            if let Some(&cap) = FpsCap::ALL.get(i) {
+                ui::set_fs_fps_cap(cap);
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::HotkeyRow(i) => {
+            let mut c = st();
+            c.capturing_hk = if c.capturing_hk == i as i32 { -1 } else { i as i32 };
+            c.dirty = true;
+            set_st(c);
+        }
+        HoverTarget::HotkeyResetBtn => {
+            let mut c = st();
+            c.capturing_hk = -1;
+            c.dirty = true;
+            set_st(c);
+            ui::reset_hotkeys_default();
+            sync_settings_ui();
+        }
+        HoverTarget::UpdateCheckBtn => {
+            updater::check_for_updates();
+            sync_settings_ui();
+        }
+        HoverTarget::UpdateInstallBtn => {
+            if matches!(updater::snapshot().status, UpdateStatus::Available { .. }) {
+                updater::download_and_install();
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::UpdateOpenPageBtn => updater::open_releases_page(),
+        HoverTarget::ExportBtn => {
+            if let Some(p) = pick_settings_json(hwnd, true) {
+                match ui::export_settings_to_path(&p) {
+                    Ok(()) => set_backup_status("Настройки экспортированы"),
+                    Err(e) => set_backup_status(format!("Ошибка экспорта: {e}")),
+                }
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::ImportBtn => {
+            if let Some(p) = pick_settings_json(hwnd, false) {
+                match ui::import_settings_from_path(&p) {
+                    Ok(()) => set_backup_status("Настройки импортированы"),
+                    Err(e) => set_backup_status(format!("Ошибка импорта: {e}")),
+                }
+                sync_settings_ui();
+            }
+        }
+        HoverTarget::OpenDataBtn => ui::open_data_folder(),
+    }
+}
+
+fn current_vis_flags(cur: &SettingsState, settings: &crate::theme::AppSettings) -> VisibleFlags {
+    let entries = ui::dancer_library_entries();
+    let total_items = BUILTIN_HEROES.len() + entries.len();
+    let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
+    let start_idx = page * HEROES_PER_PAGE;
+    let rows_vis = total_items.saturating_sub(start_idx).min(HEROES_PER_PAGE);
+    let custom_start = BUILTIN_HEROES.len().saturating_sub(start_idx);
+    VisibleFlags {
+        joker_on: settings.joker_mode,
+        dancer_on: settings.dancer_mode,
+        dancer_rows_vis: rows_vis,
+        dancer_custom_start: custom_start,
+        dancer_has_pages: pages > 1,
+        lyrics_on: settings.show_lyrics,
+        offset_chips_vis: ui::current_lyrics_offsets_list().len().min(MAX_OFFSET_CHIPS),
+        form: settings.window_form,
+        update_ready: matches!(updater::snapshot().status, UpdateStatus::Available { .. }),
+        uiaccess_active: updater::is_uiaccess_active(),
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2529,7 +3395,8 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_GETMINMAXINFO => {
             if lparam != 0 {
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
-                let dpi = st().dpi.max(72);
+                let live_dpi = GetDpiForWindow(hwnd) as i32;
+                let dpi = if live_dpi > 0 { live_dpi } else { st().dpi }.max(72);
                 mmi.ptMinTrackSize.x = scale(MIN_W, dpi);
                 mmi.ptMinTrackSize.y = scale(MIN_H, dpi);
                 let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -2698,7 +3565,8 @@ unsafe extern "system" fn settings_wnd_proc(
             let x = (lparam as i32) as i16 as i32;
             let y = ((lparam >> 16) as i32) as i16 as i32;
             let cur = st();
-            let lay = TabLayout::compute(cur.win_w, cur.win_h, cur.dpi);
+            let (settings, _) = ui::current_settings_and_sources();
+            let lay = layout_for_settings(cur.win_w, cur.win_h, cur.dpi, &settings);
             if y < lay.header_h
                 && !lay.min_btn.contains(x, y)
                 && !lay.max_btn.contains(x, y)
@@ -2707,7 +3575,6 @@ unsafe extern "system" fn settings_wnd_proc(
                 ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
                 return 0;
             }
-            let (settings, _) = ui::current_settings_and_sources();
             match cur.active_tab {
                 0 if lay.slider_rect.contains(x, y) => {
                     ui::set_opacity_pct(94, true);
@@ -2788,530 +3655,176 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            if st().capturing_hk >= 0 {
+            let x = (lparam as i32) as i16 as i32;
+            let y = ((lparam >> 16) as i32) as i16 as i32;
+            let cur = st();
+            let (settings, _) = ui::current_settings_and_sources();
+            let lay = layout_for_settings(cur.win_w, cur.win_h, cur.dpi, &settings);
+            let vis = current_vis_flags(&cur, &settings);
+            let hit = hit_hover(&lay, cur.active_tab, vis, cur.win_w, cur.win_h, x, y);
+
+            if cur.capturing_hk >= 0 {
                 let mods = read_mods();
                 if mods != 0 {
                     finish_hotkey_capture(HotkeyBind::new(mods, VK_LBUTTON as u32));
                     return 0;
                 }
-            }
-            let x = (lparam as i32) as i16 as i32;
-            let y = ((lparam >> 16) as i32) as i16 as i32;
-            let cur = st();
-            let lay = TabLayout::compute(cur.win_w, cur.win_h, cur.dpi);
-
-            if lay.min_btn.contains(x, y) {
-                let mut c = st();
-                c.pressed = HoverTarget::None;
-                set_st(c);
-                ShowWindow(hwnd, SW_MINIMIZE);
-                return 0;
-            }
-            if lay.max_btn.contains(x, y) {
-                let mut c = st();
-                c.pressed = HoverTarget::None;
-                set_st(c);
-                ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
-                return 0;
-            }
-            if lay.close_btn.contains(x, y) {
-                let mut c = st();
-                c.visible = false;
-                c.pressed = HoverTarget::None;
-                set_st(c);
-                ShowWindow(hwnd, SW_HIDE);
-                return 0;
-            }
-            if lay.rail_exit_btn.contains(x, y) {
-                ui::request_exit();
-                return 0;
-            }
-            if lay.rail_status_btn.contains(x, y) {
-                ui::toggle_main_visibility();
-                sync_settings_ui();
-                return 0;
-            }
-            {
-                let mut c = st();
-                c.pressed = c.hover;
-                c.dirty = true;
-                set_st(c);
-            }
-
-            if y < lay.header_h {
-                if IsZoomed(hwnd) == 0 {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    GetCursorPos(&mut pt);
+                if !matches!(hit, HoverTarget::HotkeyRow(_)) {
                     let mut c = st();
+                    c.capturing_hk = -1;
+                    c.dirty = true;
+                    set_st(c);
+                    if hit == HoverTarget::None {
+                        return 0;
+                    }
+                }
+            }
+
+            // Immediate drag capture for header move (or maximized drag-to-restore) and sliders.
+            if hit == HoverTarget::None && y < lay.header_h {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let mut c = st();
+                c.kb_focus_visible = false;
+                if IsZoomed(hwnd) != 0 {
+                    c.drag_restore_start = Some((pt.x, pt.y));
+                    c.drag = DragTarget::None;
+                } else {
+                    c.drag_restore_start = None;
                     c.drag = DragTarget::Header {
                         grab_dx: pt.x - c.win_x,
                         grab_dy: pt.y - c.win_y,
                     };
-                    set_st(c);
-                    SetCapture(hwnd);
                 }
+                set_st(c);
+                SetCapture(hwnd);
+                return 0;
+            }
+            if matches!(hit, HoverTarget::Slider | HoverTarget::EdgeIntSlider | HoverTarget::EdgeHeightSlider) {
+                let mut c = st();
+                c.kb_focus_visible = false;
+                c.pressed = hit;
+                c.drag = match hit {
+                    HoverTarget::Slider => DragTarget::Opacity,
+                    HoverTarget::EdgeIntSlider => DragTarget::EdgeIntensity,
+                    _ => DragTarget::EdgeHeight,
+                };
+                set_st(c);
+                SetCapture(hwnd);
+                update_drag(&lay, x, y, false);
                 return 0;
             }
 
-            for (i, tab) in lay.tabs.iter().enumerate() {
-                if tab.contains(x, y) {
-                    let mut c = st();
-                    if c.active_tab != i {
-                        c.active_tab = i;
-                    }
-                    c.capturing_hk = -1;
-                    c.dirty = true;
-                    set_st(c);
-                    return 0;
-                }
+            // All buttons/tabs/toggles/destructive actions execute on WM_LBUTTONUP inside target.
+            let mut c = st();
+            c.kb_focus_visible = false;
+            c.hover = hit;
+            c.pressed = hit;
+            if hit == HoverTarget::None {
+                c.confirm_exit = false;
+                c.confirm_del_vis = -1;
             }
-
-            match cur.active_tab {
-                0 => {
-                    let mode_vals = [
-                        VizMode::Bars,
-                        VizMode::Mirror,
-                        VizMode::Radial,
-                        VizMode::Particles,
-                        VizMode::Ferrofluid,
-                    ];
-                    for (i, &m) in mode_vals.iter().enumerate() {
-                        if lay.modes[i].contains(x, y) {
-                            ui::set_mode(m);
-                            sync_settings_ui();
-                            return 0;
-                        }
-                    }
-                    let (settings, _) = ui::current_settings_and_sources();
-                    if lay.tog_adaptive.contains(x, y) {
-                        ui::set_adaptive_mood(!settings.adaptive_mood);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.tog_atmosphere.contains(x, y) {
-                        ui::set_atmosphere_fx(!settings.atmosphere_fx);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.slider_rect.contains(x, y) {
-                        let mut c = st();
-                        c.drag = DragTarget::Opacity;
-                        set_st(c);
-                        SetCapture(hwnd);
-                        update_drag(&lay, x, y, false);
-                        return 0;
-                    }
-                }
-                1 => {
-                    let pal_vals = [
-                        PaletteKind::Cover,
-                        PaletteKind::Mono,
-                        PaletteKind::Titanium,
-                        PaletteKind::Solar,
-                        PaletteKind::Ocean,
-                        PaletteKind::Aurora,
-                    ];
-                    for (i, &p) in pal_vals.iter().enumerate() {
-                        if lay.pals[i].contains(x, y) {
-                            ui::set_palette(p);
-                            sync_settings_ui();
-                            return 0;
-                        }
-                    }
-                }
-                2 => {
-                    let (settings, _) = ui::current_settings_and_sources();
-                    if lay.tog_joker.contains(x, y) {
-                        ui::set_joker_mode(!settings.joker_mode);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if settings.joker_mode {
-                        if lay.joker_pack_btn.contains(x, y) {
-                            ui::open_joker_pack_folder();
-                            return 0;
-                        }
-                        if lay.joker_reload_btn.contains(x, y) {
-                            let _ = ui::reload_joker_pack();
-                            sync_settings_ui();
-                            return 0;
-                        }
-                    }
-                    if lay.tog_dancer.contains(x, y) {
-                        ui::set_dancer_mode(!settings.dancer_mode);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if settings.dancer_mode {
-                        if lay.dancer_add_btn.contains(x, y) {
-                            if let Some(path) = pick_media_file(hwnd, "Добавить GIF") {
-                                match ui::add_custom_gif(&path) {
-                                    Ok(msg) => {
-                                        let total = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
-                                        let mut c = st();
-                                        c.hero_page = total.saturating_sub(1) / HEROES_PER_PAGE;
-                                        c.dirty = true;
-                                        set_st(c);
-                                        dancer::set_status(msg);
-                                    }
-                                    Err(err) => dancer::set_status(err),
-                                }
-                                sync_settings_ui();
-                            }
-                            return 0;
-                        }
-                        if lay.dancer_side_btn.contains(x, y) {
-                            ui::toggle_dancer_side();
-                            sync_settings_ui();
-                            return 0;
-                        }
-                        if lay.dancer_pack_btn.contains(x, y) {
-                            ui::open_dancer_library_folder();
-                            return 0;
-                        }
-
-                        let entries = ui::dancer_library_entries();
-                        let total_items = BUILTIN_HEROES.len() + entries.len();
-                        let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
-                        if pages > 1 {
-                            if lay.dancer_page_prev.contains(x, y) {
-                                let mut c = st();
-                                c.hero_page = page.saturating_sub(1);
-                                c.dirty = true;
-                                set_st(c);
-                                return 0;
-                            }
-                            if lay.dancer_page_next.contains(x, y) {
-                                let mut c = st();
-                                c.hero_page = (page + 1).min(pages - 1);
-                                c.dirty = true;
-                                set_st(c);
-                                return 0;
-                            }
-                        }
-
-                        let start_idx = page * HEROES_PER_PAGE;
-                        let vis_count = total_items.saturating_sub(start_idx).min(HEROES_PER_PAGE);
-                        for (vis_i, &rc) in lay.dancer_list_rows.iter().enumerate().take(vis_count) {
-                            if rc.contains(x, y) {
-                                let g_idx = start_idx + vis_i;
-                                if g_idx < BUILTIN_HEROES.len() {
-                                    ui::toggle_dancer_id(BUILTIN_HEROES[g_idx].0.hero_id());
-                                    dancer::set_status(String::new());
-                                } else {
-                                    let entry = &entries[g_idx - BUILTIN_HEROES.len()];
-                                    let (_, _, del_opt) = hero_row_parts(rc, cur.dpi, true);
-                                    if del_opt.is_some_and(|drc| drc.contains(x, y)) {
-                                        match ui::delete_custom_hero(&entry.id) {
-                                            Ok(msg) => {
-                                                let rem = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
-                                                let (np, _) = clamped_hero_page(cur.hero_page, rem);
-                                                let mut c = st();
-                                                c.hero_page = np;
-                                                c.dirty = true;
-                                                set_st(c);
-                                                invalidate_thumb(&entry.id);
-                                                dancer::set_status(msg);
-                                            }
-                                            Err(err) => dancer::set_status(err),
-                                        }
-                                    } else {
-                                        ui::toggle_dancer_id(&entry.id);
-                                        dancer::set_status(String::new());
-                                    }
-                                }
-                                sync_settings_ui();
-                                return 0;
-                            }
-                        }
-                    }
-                }
-                3 => {
-                    let (settings, _) = ui::current_settings_and_sources();
-                    if lay.tog_lyrics.contains(x, y) {
-                        ui::set_show_lyrics(!settings.show_lyrics);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if settings.show_lyrics {
-                        if lay.tog_living_lyrics.contains(x, y) {
-                            ui::set_living_lyrics(!settings.living_lyrics);
-                            sync_settings_ui();
-                            return 0;
-                        }
-                        if lay.offset_minus.contains(x, y) {
-                            ui::adjust_lyrics_offset(-100);
-                            sync_settings_ui();
-                            return 0;
-                        }
-                        if lay.offset_plus.contains(x, y) {
-                            ui::adjust_lyrics_offset(100);
-                            sync_settings_ui();
-                            return 0;
-                        }
-                        if lay.offset_box.contains(x, y) {
-                            ui::reset_lyrics_offset();
-                            sync_settings_ui();
-                            return 0;
-                        }
-                        let overrides = ui::current_lyrics_offsets_list();
-                        for (i, (app_key, _)) in overrides.iter().take(MAX_OFFSET_CHIPS).enumerate() {
-                            if lay.offset_chips[i].contains(x, y) {
-                                ui::remove_lyrics_offset_for_app(app_key);
-                                sync_settings_ui();
-                                return 0;
-                            }
-                        }
-                        if lay.lyrics_clear_cache_btn.contains(x, y) {
-                            let _ = ui::clear_lyrics_cache();
-                            sync_settings_ui();
-                            return 0;
-                        }
-                    }
-                    if lay.edge_goto_btn.contains(x, y) {
-                        let mut c = st();
-                        c.active_tab = 4;
-                        c.dirty = true;
-                        set_st(c);
-                        return 0;
-                    }
-                }
-                4 => {
-                    let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
-                    for (i, &sf) in filters.iter().enumerate() {
-                        if lay.source_presets[i].contains(x, y) {
-                            ui::set_source_filter(sf);
-                            ui::set_preferred_source(String::new());
-                            sync_settings_ui();
-                            return 0;
-                        }
-                    }
-                    if lay.source_prev.contains(x, y) {
-                        cycle_source(-1);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.source_next.contains(x, y) || lay.source_box.contains(x, y) {
-                        cycle_source(1);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    let (settings, _) = ui::current_settings_and_sources();
-                    if lay.tog_media.contains(x, y) {
-                        ui::set_show_media(!settings.show_media);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.tog_media_ctrl.contains(x, y) {
-                        ui::set_show_media_controls(!settings.show_media_controls);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    let form_vals = [
-                        WindowForm::Card,
-                        WindowForm::DynamicIsland,
-                        WindowForm::EdgeAura,
-                    ];
-                    for (i, &fm) in form_vals.iter().enumerate() {
-                        if lay.forms[i].contains(x, y) {
-                            ui::set_window_form(fm);
-                            sync_settings_ui();
-                            return 0;
-                        }
-                    }
-                    match settings.window_form {
-                        WindowForm::Card => {
-                            if lay.tog_dock.contains(x, y) {
-                                ui::set_dock_to_player(!settings.dock_to_player);
-                                sync_settings_ui();
-                                return 0;
-                            }
-                        }
-                        WindowForm::DynamicIsland => {
-                            if lay.reset_island_btn.contains(x, y) {
-                                ui::reset_island_position();
-                                sync_settings_ui();
-                                return 0;
-                            }
-                        }
-                        WindowForm::EdgeAura => {
-                            let presets = [
-                                EdgeLayoutPreset::Center,
-                                EdgeLayoutPreset::Left,
-                                EdgeLayoutPreset::Right,
-                            ];
-                            for (i, &ep) in presets.iter().enumerate() {
-                                if lay.edge_presets[i].contains(x, y) {
-                                    ui::set_edge_layout(ep);
-                                    sync_settings_ui();
-                                    return 0;
-                                }
-                            }
-                            if lay.edge_int_slider.contains(x, y) {
-                                let mut c = st();
-                                c.drag = DragTarget::EdgeIntensity;
-                                set_st(c);
-                                SetCapture(hwnd);
-                                update_drag(&lay, x, y, false);
-                                return 0;
-                            }
-                            if lay.edge_h_slider.contains(x, y) {
-                                let mut c = st();
-                                c.drag = DragTarget::EdgeHeight;
-                                set_st(c);
-                                SetCapture(hwnd);
-                                update_drag(&lay, x, y, false);
-                                return 0;
-                            }
-                            if lay.tog_edge_subtitles.contains(x, y) {
-                                ui::set_edge_show_subtitles(!settings.edge_show_subtitles);
-                                sync_settings_ui();
-                                return 0;
-                            }
-                            if lay.edge_mon_box.contains(x, y) {
-                                ui::cycle_edge_monitor(1);
-                                sync_settings_ui();
-                                return 0;
-                            }
-                        }
-                    }
-                    if lay.tog_mini.contains(x, y) {
-                        ui::set_mini_mode(!settings.mini_mode);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.tog_topmost.contains(x, y) {
-                        ui::set_topmost(!settings.topmost);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.tog_autohide.contains(x, y) {
-                        ui::set_show_in_fullscreen(!settings.show_in_fullscreen());
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if !updater::is_uiaccess_active() && lay.uiaccess_btn.contains(x, y) {
-                        updater::install_uiaccess_self();
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    for (i, &rc) in lay.desk_fps_btns.iter().enumerate() {
-                        if rc.contains(x, y) {
-                            ui::set_desktop_fps_cap(FpsCap::ALL[i]);
-                            sync_settings_ui();
-                            return 0;
-                        }
-                    }
-                    for (i, &rc) in lay.fs_fps_btns.iter().enumerate() {
-                        if rc.contains(x, y) {
-                            ui::set_fs_fps_cap(FpsCap::ALL[i]);
-                            sync_settings_ui();
-                            return 0;
-                        }
-                    }
-                }
-                5 => {
-                    let (settings, _) = ui::current_settings_and_sources();
-                    if lay.tog_hk_global.contains(x, y) {
-                        let mut hk = settings.hotkeys;
-                        hk.global_enabled = !hk.global_enabled;
-                        ui::set_hotkeys_config(hk);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.tog_hk_safe.contains(x, y) {
-                        let mut hk = settings.hotkeys;
-                        hk.require_safe_mods = !hk.require_safe_mods;
-                        ui::set_hotkeys_config(hk);
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    for (i, &rc) in lay.hk_rows.iter().enumerate() {
-                        if rc.contains(x, y) {
-                            let mut c = st();
-                            c.capturing_hk = if c.capturing_hk == i as i32 { -1 } else { i as i32 };
-                            c.dirty = true;
-                            set_st(c);
-                            return 0;
-                        }
-                    }
-                    if lay.hk_reset_btn.contains(x, y) {
-                        let mut c = st();
-                        c.capturing_hk = -1;
-                        c.dirty = true;
-                        set_st(c);
-                        ui::reset_hotkeys_default();
-                        sync_settings_ui();
-                        return 0;
-                    }
-                }
-                _ => {
-                    if lay.update_check_btn.contains(x, y) {
-                        updater::check_for_updates();
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.update_install_btn.contains(x, y) {
-                        updater::download_and_install();
-                        sync_settings_ui();
-                        return 0;
-                    }
-                    if lay.update_open_btn.contains(x, y) {
-                        updater::open_releases_page();
-                        return 0;
-                    }
-                    if lay.export_btn.contains(x, y) {
-                        if let Some(p) = pick_settings_json(hwnd, true) {
-                            match ui::export_settings_to_path(&p) {
-                                Ok(()) => set_backup_status("Настройки экспортированы"),
-                                Err(e) => set_backup_status(format!("Ошибка экспорта: {e}")),
-                            }
-                            sync_settings_ui();
-                        }
-                        return 0;
-                    }
-                    if lay.import_btn.contains(x, y) {
-                        if let Some(p) = pick_settings_json(hwnd, false) {
-                            match ui::import_settings_from_path(&p) {
-                                Ok(()) => set_backup_status("Настройки импортированы"),
-                                Err(e) => set_backup_status(format!("Ошибка импорта: {e}")),
-                            }
-                            sync_settings_ui();
-                        }
-                        return 0;
-                    }
-                    if lay.open_data_btn.contains(x, y) {
-                        ui::open_data_folder();
-                        return 0;
-                    }
-                }
+            c.dirty = true;
+            set_st(c);
+            if hit != HoverTarget::None {
+                SetCapture(hwnd);
             }
             0
         }
         WM_MOUSEMOVE => {
-            if st().drag != DragTarget::None {
-                let x = (lparam as i32) as i16 as i32;
-                let y = ((lparam >> 16) as i32) as i16 as i32;
-                let cur = st();
-                let lay = TabLayout::compute(cur.win_w, cur.win_h, cur.dpi);
+            let x = (lparam as i32) as i16 as i32;
+            let y = ((lparam >> 16) as i32) as i16 as i32;
+            let mut cur = st();
+            if !cur.tracking_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme) != 0 {
+                    cur.tracking_leave = true;
+                    set_st(cur);
+                }
+            }
+            if let Some((sx0, sy0)) = cur.drag_restore_start {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                if (pt.x - sx0).abs() > 4 || (pt.y - sy0).abs() > 4 {
+                    let frac = (x as f32 / cur.win_w.max(1) as f32).clamp(0.15, 0.85);
+                    let cur_y_off = y.clamp(6, scale(38, cur.dpi));
+                    cur.drag_restore_start = None;
+                    set_st(cur);
+                    ShowWindow(hwnd, SW_RESTORE);
+                    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    GetWindowRect(hwnd, &mut rc);
+                    let rw = (rc.right - rc.left).max(scale(MIN_W, cur.dpi));
+                    let new_grab_dx = (rw as f32 * frac).round() as i32;
+                    let nx = pt.x - new_grab_dx;
+                    let ny = pt.y - cur_y_off;
+                    SetWindowPos(hwnd, ptr::null_mut(), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    let mut c2 = st();
+                    c2.win_x = nx;
+                    c2.win_y = ny;
+                    c2.drag = DragTarget::Header { grab_dx: new_grab_dx, grab_dy: cur_y_off };
+                    set_st(c2);
+                }
+                return 0;
+            }
+            let (settings, _) = ui::current_settings_and_sources();
+            let lay = layout_for_settings(cur.win_w, cur.win_h, cur.dpi, &settings);
+            if cur.drag != DragTarget::None {
                 update_drag(&lay, x, y, false);
+                return 0;
+            }
+            let vis = current_vis_flags(&cur, &settings);
+            let next_hover = hit_hover(&lay, cur.active_tab, vis, cur.win_w, cur.win_h, x, y);
+            if next_hover != cur.hover {
+                cur.hover = next_hover;
+                cur.dirty = true;
+                set_st(cur);
             }
             0
         }
+        WM_MOUSELEAVE => {
+            let mut c = st();
+            c.tracking_leave = false;
+            if c.drag == DragTarget::None && c.hover != HoverTarget::None {
+                c.hover = HoverTarget::None;
+                c.dirty = true;
+            }
+            set_st(c);
+            0
+        }
         WM_LBUTTONUP => {
+            let x = (lparam as i32) as i16 as i32;
+            let y = ((lparam >> 16) as i32) as i16 as i32;
             let mut cur = st();
             let drag = cur.drag;
-            let had_press = cur.pressed != HoverTarget::None;
+            let pressed = cur.pressed;
+            let had_restore = cur.drag_restore_start.take().is_some();
             cur.drag = DragTarget::None;
             cur.pressed = HoverTarget::None;
-            if had_press || (drag != DragTarget::None && !matches!(drag, DragTarget::Header { .. })) {
+            if pressed != HoverTarget::None || (drag != DragTarget::None && !matches!(drag, DragTarget::Header { .. })) {
                 cur.dirty = true;
             }
             set_st(cur);
-            if drag != DragTarget::None {
+            if drag != DragTarget::None || had_restore || pressed != HoverTarget::None {
                 ReleaseCapture();
+            }
+            if drag != DragTarget::None {
                 if matches!(drag, DragTarget::Opacity | DragTarget::EdgeIntensity | DragTarget::EdgeHeight) {
                     ui::save_settings();
+                }
+                return 0;
+            }
+            if pressed != HoverTarget::None {
+                let (settings, _) = ui::current_settings_and_sources();
+                let lay = layout_for_settings(cur.win_w, cur.win_h, cur.dpi, &settings);
+                let vis = current_vis_flags(&cur, &settings);
+                let release_hit = hit_hover(&lay, cur.active_tab, vis, cur.win_w, cur.win_h, x, y);
+                if release_hit == pressed {
+                    activate_target(hwnd, pressed);
                 }
             }
             0
@@ -3319,6 +3832,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_CAPTURECHANGED => {
             let mut c = st();
             c.drag = DragTarget::None;
+            c.drag_restore_start = None;
             if c.pressed != HoverTarget::None {
                 c.pressed = HoverTarget::None;
                 c.dirty = true;
@@ -3351,29 +3865,38 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
-                    HoverTarget::OffsetBox if settings.show_lyrics => {
+                    HoverTarget::OffsetMinus | HoverTarget::OffsetPlus | HoverTarget::OffsetReset
+                        if settings.show_lyrics =>
+                    {
                         ui::adjust_lyrics_offset(dir * 100);
                         sync_settings_ui();
                         return 0;
                     }
                     _ => {}
                 }
-                if cur.active_tab == 2 {
-                    let total_items = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
-                    let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
-                    if pages > 1 {
-                        let next = if dir > 0 {
-                            page.saturating_sub(1)
-                        } else {
-                            (page + 1).min(pages - 1)
-                        };
-                        if next != page {
-                            let mut c = st();
-                            c.hero_page = next;
-                            c.dirty = true;
-                            set_st(c);
+                if cur.active_tab == 2 && settings.dancer_mode {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    let lay = layout_for_settings(cur.win_w, cur.win_h, cur.dpi, &settings);
+                    if lay.dancer_card.contains(pt.x, pt.y) {
+                        let total_items = BUILTIN_HEROES.len() + ui::dancer_library_entries().len();
+                        let (page, pages) = clamped_hero_page(cur.hero_page, total_items);
+                        if pages > 1 {
+                            let next = if dir > 0 {
+                                page.saturating_sub(1)
+                            } else {
+                                (page + 1).min(pages - 1)
+                            };
+                            if next != page {
+                                let mut c = st();
+                                c.hero_page = next;
+                                c.confirm_del_vis = -1;
+                                c.dirty = true;
+                                set_st(c);
+                            }
+                            return 0;
                         }
-                        return 0;
                     }
                 }
             }
@@ -3381,7 +3904,15 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_RBUTTONDOWN => {
             if st().capturing_hk >= 0 {
-                finish_hotkey_capture(HotkeyBind::new(read_mods(), VK_RBUTTON as u32));
+                let mods = read_mods();
+                if mods == 0 {
+                    let mut c = st();
+                    c.capturing_hk = -1;
+                    c.dirty = true;
+                    set_st(c);
+                } else {
+                    finish_hotkey_capture(HotkeyBind::new(mods, VK_RBUTTON as u32));
+                }
                 return 0;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3436,21 +3967,64 @@ unsafe extern "system" fn settings_wnd_proc(
                 if vk == VK_TAB as u32 {
                     let step: isize = if (mods & MOD_SHIFT) != 0 { -1 } else { 1 };
                     let mut c = st();
+                    if c.active_tab == 6 {
+                        set_backup_status(String::new());
+                    }
                     c.active_tab = (c.active_tab as isize + step).rem_euclid(TAB_COUNT as isize) as usize;
+                    c.confirm_exit = false;
+                    c.confirm_del_vis = -1;
                     c.dirty = true;
                     set_st(c);
                     return 0;
                 }
                 if (0x31..=0x37).contains(&vk) {
                     let mut c = st();
-                    c.active_tab = (vk - 0x31) as usize;
+                    let nt = (vk - 0x31) as usize;
+                    if c.active_tab == 6 && nt != 6 {
+                        set_backup_status(String::new());
+                    }
+                    c.active_tab = nt;
+                    c.confirm_exit = false;
+                    c.confirm_del_vis = -1;
                     c.dirty = true;
                     set_st(c);
                     return 0;
                 }
+            } else if vk == VK_TAB as u32 {
+                let mut c = st();
+                let (settings, _) = ui::current_settings_and_sources();
+                let list = focus_targets_for_tab(&c, &settings);
+                if !list.is_empty() {
+                    let cur_pos = list.iter().position(|&t| t == c.focused);
+                    let next_pos = match cur_pos {
+                        Some(p) => {
+                            let step: isize = if (mods & MOD_SHIFT) != 0 { -1 } else { 1 };
+                            (p as isize + step).rem_euclid(list.len() as isize) as usize
+                        }
+                        None => 0,
+                    };
+                    c.focused = list[next_pos];
+                    c.kb_focus_visible = true;
+                    c.dirty = true;
+                    set_st(c);
+                }
+                return 0;
+            } else if (vk == VK_SPACE as u32 || vk == VK_RETURN as u32) && st().kb_focus_visible {
+                let target = st().focused;
+                if target != HoverTarget::None {
+                    activate_target(hwnd, target);
+                }
+                return 0;
             }
             if vk == 0x1B {
                 let mut c = st();
+                if c.confirm_exit || c.confirm_del_vis >= 0 {
+                    c.confirm_exit = false;
+                    c.confirm_del_vis = -1;
+                    c.dirty = true;
+                    set_st(c);
+                    return 0;
+                }
                 c.visible = false;
                 c.capturing_hk = -1;
                 set_st(c);
@@ -3551,6 +4125,11 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
         let d = GetDpiForWindow(hwnd) as i32;
         if d > 0 { d } else { 96 }
     };
+    {
+        let mut init_dpi = st();
+        init_dpi.dpi = dpi;
+        set_st(init_dpi);
+    }
     let win_w = scale(BASE_W, dpi);
     let win_h = scale(base_h_for_tab(0), dpi);
 
@@ -3645,6 +4224,12 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
         last_bridge_hash: 0,
         last_lyrics_hash: 0,
         meter_accum: 0.0,
+        confirm_exit: false,
+        confirm_del_vis: -1,
+        tracking_leave: false,
+        focused: HoverTarget::None,
+        kb_focus_visible: false,
+        drag_restore_start: None,
     });
     hwnd
 }
@@ -3809,13 +4394,19 @@ mod tests {
 
         let (h3, lay3) = lay_for(3);
         let (ox, oy) = center(lay3.offset_box);
-        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ox, oy), HoverTarget::OffsetBox);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ox, oy), HoverTarget::OffsetReset);
         assert_eq!(hit_hover(&lay3, 3, all_off, w, h3, ox, oy), HoverTarget::None);
+        let (omx, omy) = center(lay3.offset_minus);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, omx, omy), HoverTarget::OffsetMinus);
+        let (opx, opy) = center(lay3.offset_plus);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, opx, opy), HoverTarget::OffsetPlus);
         let (ocx, ocy) = center(lay3.offset_chips[1]);
         assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ocx, ocy), HoverTarget::OffsetChip(1));
         assert_eq!(hit_hover(&lay3, 3, all_off, w, h3, ocx, ocy), HoverTarget::None);
         let (ccx, ccy) = center(lay3.lyrics_clear_cache_btn);
         assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ccx, ccy), HoverTarget::LyricsClearCacheBtn);
+        let (esx, esy) = center(lay3.tog_edge_sub_tab3);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, esx, esy), HoverTarget::EdgeSubToggle);
         let (egx, egy) = center(lay3.edge_goto_btn);
         assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, egx, egy), HoverTarget::EdgeGotoBtn);
 

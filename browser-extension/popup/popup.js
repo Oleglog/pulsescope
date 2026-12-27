@@ -14,18 +14,26 @@ function modeLabel(mode) {
   return "Подключено";
 }
 
+function setDotState(state) {
+  dot.classList.remove("ok", "idle", "err");
+  if (state) {
+    dot.classList.add(state);
+  }
+}
+
 async function loadStatus() {
+  refreshBtn.disabled = true;
   statusText.textContent = "Проверка подключения...";
   try {
     const res = await chrome.runtime.sendMessage({ type: "status" });
     if (!res || !res.ok) {
-      dot.classList.remove("ok");
+      setDotState("err");
       statusText.textContent = "PulseScope не запущен (порт 47321)";
       metaBox.hidden = true;
       return;
     }
-    dot.classList.add("ok");
     if (res.active) {
+      setDotState("ok");
       statusText.textContent = "Подключено к PulseScope";
       metaSite.textContent = res.active.site || "Вкладка";
       metaMode.textContent = modeLabel(res.active.volume_mode);
@@ -33,13 +41,16 @@ async function loadStatus() {
       metaVol.textContent = res.active.muted ? "Без звука" : `${pct}%`;
       metaBox.hidden = false;
     } else {
+      setDotState("idle");
       statusText.textContent = "PulseScope запущен, активной вкладки нет";
       metaBox.hidden = true;
     }
   } catch {
-    dot.classList.remove("ok");
+    setDotState("err");
     statusText.textContent = "Нет связи с расширением";
     metaBox.hidden = true;
+  } finally {
+    refreshBtn.disabled = false;
   }
 }
 

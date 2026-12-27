@@ -299,7 +299,7 @@ impl SourceFilter {
         match self {
             Self::Auto => "Авто",
             Self::MusicOnly => "Музыка",
-            Self::VideoOnly => "Видео / Веб",
+            Self::VideoOnly => "Видео",
         }
     }
 }

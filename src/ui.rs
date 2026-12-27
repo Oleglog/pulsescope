@@ -14,10 +14,11 @@ use crate::render::{
     composite_text_mask_premul_scaled_u8, composite_text_mask_u8, draw_edge_aura_controls,
     draw_edge_subtitle_scrim, draw_status_dot, draw_vertical_volume_popup,
     draw_volume_hud_pill, edge_aura_gear_rect, edge_aura_media_rects, edge_aura_ribbon_max_h,
-    edge_aura_top_row_y, edge_aura_volume_rect, gear_button_rect, media_next_rect, media_play_rect,
-    media_prev_rect, media_repeat_rect, media_volume_rect, mini_button_rect,
-    render_frame_pixels_with_crossfade, sd_round_rect, show_edge_aura_time, vol_frac_from_y,
-    vol_popup_size, vol_popup_track_y, BtnRect, FrameView, FxState, HoverButton, VizAiFx,
+    edge_aura_top_row_y, edge_aura_volume_rect, gear_button_rect, island_controls_shift_x,
+    media_next_rect, media_play_rect, media_prev_rect, media_repeat_rect, media_volume_rect,
+    mini_button_rect, render_frame_pixels_with_crossfade, sd_round_rect, shift_btn_rect_x,
+    show_edge_aura_time, vol_frac_from_y, vol_popup_size, vol_popup_track_y, BtnRect, FrameView,
+    FxState, HoverButton, VizAiFx,
 };
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
@@ -47,7 +48,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FF_MODERN, FIXED_PITCH, FW_BOLD,
+    FW_SEMIBOLD, HBITMAP, HDC, HFONT,
     HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -69,7 +71,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjects,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, UpdateLayeredWindowIndirect, WaitMessage, EVENT_SYSTEM_FOREGROUND,
+    UpdateLayeredWindow, UpdateLayeredWindowIndirect, WaitMessage, CS_DBLCLKS,
+    EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, GWL_EXSTYLE, GW_HWNDPREV, HICON, HMENU, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
     MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
@@ -122,6 +125,7 @@ enum DragAction {
     GrabJoker,
     GrabDancer(usize),
     VolumePopup,
+    Seek { is_edge: bool },
     Move { grab_x: i32, grab_y: i32, start_x: i32, start_y: i32 },
     Resize {
         edge: ResizeEdge,
@@ -255,7 +259,11 @@ struct AppState {
     cover_f32: [[f32; 3]; 3],
     viz_ai_fx: VizAiFx,
     island_expand: f32,
+    island_hover_delay: f32,
+    tooltip_hover_btn: HoverButton,
+    tooltip_timer: f32,
     edge_aura_h: f32,
+    last_seek_send: Instant,
     timeline_hover: f32,
     timeline_hover_x: Option<i32>,
     instrumental_fade: f32,
@@ -460,7 +468,11 @@ impl AppState {
             cover_f32,
             viz_ai_fx: VizAiFx::default(),
             island_expand: 0.0,
+            island_hover_delay: 0.0,
+            tooltip_hover_btn: HoverButton::None,
+            tooltip_timer: 0.0,
             edge_aura_h: 18.0,
+            last_seek_send: now,
             timeline_hover: 0.0,
             timeline_hover_x: None,
             instrumental_fade: 0.0,
@@ -805,6 +817,20 @@ pub fn current_lyrics_status() -> crate::lyrics::LyricsSourceStatus {
     with_state(|s| s.lyrics.status()).unwrap_or(crate::lyrics::LyricsSourceStatus::Idle)
 }
 
+pub fn current_lyric_preview_lines() -> Option<(String, String, String)> {
+    with_state(|s| {
+        if !s.settings.show_lyrics || s.lyric_window.current.trim().is_empty() {
+            return None;
+        }
+        Some((
+            s.lyric_window.prev.trim().to_string(),
+            s.lyric_window.current.trim().to_string(),
+            s.lyric_window.next.trim().to_string(),
+        ))
+    })
+    .flatten()
+}
+
 pub fn clear_lyrics_cache() -> usize {
     with_state(|s| s.lyrics.clear_disk_cache()).unwrap_or(0)
 }
@@ -1049,18 +1075,20 @@ pub fn set_topmost(topmost: bool) {
 pub fn set_mini_mode(enabled: bool) {
     let dpi = DPI_CELL.with(Cell::get);
     with_state(|s| {
-        if enabled && !s.settings.mini_mode {
+        if s.settings.window_form == WindowForm::Card && enabled && !s.settings.mini_mode {
             s.normal_size = (s.win_w, s.win_h);
         }
         s.settings.mini_mode = enabled;
         s.save();
-        let (nw, nh) = if enabled {
-            (scale(MINI_WIDTH, dpi), scale(MINI_HEIGHT, dpi))
-        } else {
-            s.normal_size
-        };
-        s.win_w = nw;
-        s.win_h = nh;
+        if s.settings.window_form == WindowForm::Card {
+            let (nw, nh) = if enabled {
+                (scale(MINI_WIDTH, dpi), scale(MINI_HEIGHT, dpi))
+            } else {
+                s.normal_size
+            };
+            s.win_w = nw;
+            s.win_h = nh;
+        }
     });
 }
 
@@ -1387,6 +1415,13 @@ fn create_font(px_height: i32, weight: i32, dpi: i32, quality: u32) -> HFONT {
 }
 
 fn create_font_face(face_name: &str, px_height: i32, weight: i32, dpi: i32, quality: u32) -> HFONT {
+    let is_mono = face_name.eq_ignore_ascii_case("Cascadia Mono")
+        || face_name.eq_ignore_ascii_case("Consolas");
+    let pitch_family = if is_mono {
+        (FIXED_PITCH | FF_MODERN) as u32
+    } else {
+        (DEFAULT_PITCH | FF_DONTCARE) as u32
+    };
     let face = to_wide(face_name);
     unsafe {
         CreateFontW(
@@ -1402,7 +1437,7 @@ fn create_font_face(face_name: &str, px_height: i32, weight: i32, dpi: i32, qual
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
             quality,
-            (DEFAULT_PITCH | FF_DONTCARE) as u32,
+            pitch_family,
             face.as_ptr(),
         )
     }
@@ -1472,7 +1507,7 @@ fn hit_test_resize_edge(cx: i32, cy: i32, w: i32, h: i32, dpi: i32, mini: bool) 
         return ResizeEdge::None;
     }
     let edge = scale(8, dpi);
-    let corner = scale(20, dpi);
+    let corner = scale(14, dpi);
 
     let left_c = cx < corner;
     let right_c = cx >= w - corner;
@@ -1658,18 +1693,19 @@ fn rect_hit(rc: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
 
 fn compute_vol_popup_pos_and_bridge(
     work: RECT,
-    flags: (bool, bool, bool),
+    flags: (bool, bool, bool, bool),
     edge_layout: EdgeLayoutPreset,
     win_pos: (i32, i32, i32, i32),
     hover_anim: f32,
     dpi: i32,
 ) -> (BtnRect, BtnRect) {
-    let (is_edge, show_mc, show_repeat) = flags;
+    let (is_edge, show_mc, show_repeat, is_island) = flags;
     let (wx, wy, ww, wh) = win_pos;
     let btn = if is_edge {
         edge_aura_volume_rect(ww, wh, dpi, show_mc, show_repeat, edge_layout)
     } else {
-        media_volume_rect(ww, dpi, hover_anim.clamp(0.0, 1.0))
+        let dx = if is_island { island_controls_shift_x(dpi) } else { 0 };
+        shift_btn_rect_x(media_volume_rect(ww, dpi, hover_anim.clamp(0.0, 1.0)), dx)
     };
     let bs = (wx + btn.0, wy + btn.1, wx + btn.2, wy + btn.3);
     let (pw, ph) = vol_popup_size(dpi);
@@ -1750,7 +1786,11 @@ unsafe fn present_vol_popup(popup_hwnd: HWND) {
         );
 
         let pct = (state.volume_level.clamp(0.0, 1.0) * 100.0).round() as i32;
-        let top_txt = format!("{pct}%");
+        let top_txt = if state.volume_muted {
+            "MUTE".to_string()
+        } else {
+            format!("{pct}%")
+        };
         let top_col = if state.volume_muted {
             (245, 140, 140)
         } else {
@@ -1912,6 +1952,10 @@ unsafe fn draw_volume_hud_overlay(
         (None, true) => "Без звука".to_string(),
         (None, false) => format!("{pct}%"),
     };
+    let compact = uh < (48.0 * scale_f).round() as usize;
+    let chrome_w = ((if compact { 9.0 + 10.0 + 44.0 } else { 11.0 + 12.0 + 58.0 })
+        + 14.0 + 7.0 + 8.0) * scale_f;
+    let max_text_w = ((uw as f32 - chrome_w - 16.0).round() as i32).max(28);
     let text_col = if muted { (245, 168, 168) } else { (246, 246, 250) };
     let text_a_q8 = (0.96 * alpha.clamp(0.0, 1.0) * 256.0) as u32;
     with_cached_text_mask(
@@ -1919,7 +1963,7 @@ unsafe fn draw_volume_hud_overlay(
         font_mono,
         &label,
         (8.0 * scale_f).round() as i32,
-        (uw as i32 - 20).max(40),
+        max_text_w,
         DT_CENTER,
         |entry| {
             let (text_left_x, pill_cy) = draw_volume_hud_pill(
@@ -1968,8 +2012,10 @@ fn cursor_hover_state(
     show_media_controls: bool,
     show_repeat: bool,
     edge_cfg: (bool, EdgeLayoutPreset, u8),
+    island_cfg: (bool, f32),
 ) -> (bool, HoverButton) {
     let (is_edge, edge_layout, edge_h_px) = edge_cfg;
+    let (is_island, island_expand) = island_cfg;
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
         if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
@@ -1981,14 +2027,14 @@ fn cursor_hover_state(
         return (false, HoverButton::None);
     }
     let dpi = DPI_CELL.with(Cell::get);
+    let scale_f = dpi.max(72) as f32 / 96.0;
     if is_edge {
         // Keep the transparent upper area (including subtitles) click-through and non-hoverable
         if pt.y < edge_aura_hit_top_y(win_h, hover_anim, edge_h_px, dpi) {
             return (false, HoverButton::None);
         }
         if hover_anim > 0.18 {
-            let scale_f = dpi.max(72) as f32 / 96.0;
-            if show_media_controls && win_w >= 280 {
+            if show_media_controls && win_w >= scale(280, dpi) {
                 let m = edge_aura_media_rects(win_w, win_h, dpi, show_repeat, edge_layout);
                 if rect_hit(m.volume, pt.x, pt.y) {
                     return (true, HoverButton::VolumeMute);
@@ -2005,7 +2051,7 @@ fn cursor_hover_state(
                 if rect_hit(m.prev, pt.x, pt.y) {
                     return (true, HoverButton::MediaPrev);
                 }
-            } else if win_w >= 260
+            } else if win_w >= scale(260, dpi)
                 && rect_hit(
                     edge_aura_volume_rect(
                         win_w,
@@ -2029,32 +2075,204 @@ fn cursor_hover_state(
         }
         return (true, HoverButton::None);
     }
-    if rect_hit(gear_button_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+    if is_island && island_expand < 0.35 {
+        return (true, HoverButton::None);
+    }
+    if hover_anim <= 0.18 {
+        return (true, HoverButton::None);
+    }
+    let dx = if is_island { island_controls_shift_x(dpi) } else { 0 };
+    if rect_hit(gear_button_rect(win_w, dpi, 1.0), pt.x, pt.y) {
         return (true, HoverButton::Gear);
     }
-    if rect_hit(mini_button_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+    if !is_island && rect_hit(mini_button_rect(win_w, dpi, 1.0), pt.x, pt.y) {
         return (true, HoverButton::Mini);
     }
     if win_w >= scale(250, dpi) {
-        if rect_hit(media_volume_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+        if rect_hit(shift_btn_rect_x(media_volume_rect(win_w, dpi, 1.0), dx), pt.x, pt.y) {
             return (true, HoverButton::VolumeMute);
         }
         if show_media_controls {
-            if show_repeat && rect_hit(media_repeat_rect(win_w, dpi, hover_anim), pt.x, pt.y) {
+            if show_repeat && rect_hit(shift_btn_rect_x(media_repeat_rect(win_w, dpi, 1.0), dx), pt.x, pt.y) {
                 return (true, HoverButton::MediaRepeat);
             }
-            if rect_hit(media_next_rect(win_w, dpi, hover_anim, show_repeat), pt.x, pt.y) {
+            if rect_hit(shift_btn_rect_x(media_next_rect(win_w, dpi, 1.0, show_repeat), dx), pt.x, pt.y) {
                 return (true, HoverButton::MediaNext);
             }
-            if rect_hit(media_play_rect(win_w, dpi, hover_anim, show_repeat), pt.x, pt.y) {
+            if rect_hit(shift_btn_rect_x(media_play_rect(win_w, dpi, 1.0, show_repeat), dx), pt.x, pt.y) {
                 return (true, HoverButton::MediaPlay);
             }
-            if rect_hit(media_prev_rect(win_w, dpi, hover_anim, show_repeat), pt.x, pt.y) {
+            if rect_hit(shift_btn_rect_x(media_prev_rect(win_w, dpi, 1.0, show_repeat), dx), pt.x, pt.y) {
                 return (true, HoverButton::MediaPrev);
             }
         }
     }
     (true, HoverButton::None)
+}
+
+fn tooltip_label_for_btn(btn: HoverButton, is_playing: bool, mini_mode: bool, repeat: RepeatMode) -> Option<&'static str> {
+    match btn {
+        HoverButton::Gear | HoverButton::EdgeGear => Some("Настройки"),
+        HoverButton::Mini => Some(if mini_mode { "Обычный размер" } else { "Мини-режим" }),
+        HoverButton::VolumeMute => Some("Звук (клик — вкл/выкл)"),
+        HoverButton::MediaPrev => Some("Предыдущий"),
+        HoverButton::MediaPlay => Some(if is_playing { "Пауза" } else { "Играть" }),
+        HoverButton::MediaNext => Some("Следующий"),
+        HoverButton::MediaRepeat => Some(match repeat {
+            RepeatMode::Off => "Повтор: выкл",
+            RepeatMode::List => "Повтор: список",
+            RepeatMode::One => "Повтор: трек",
+        }),
+        HoverButton::None => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_button_tooltip(
+    pixels: &mut [u32],
+    dims: (usize, usize),
+    scratch: &DibSurface,
+    font_mono: HFONT,
+    anchor: BtnRect,
+    text: &str,
+    dpi: i32,
+    is_premul: bool,
+) {
+    let (uw, uh) = dims;
+    let scale_f = dpi.max(72) as f32 / 96.0;
+    with_cached_text_mask(
+        scratch,
+        font_mono,
+        text,
+        scale(8, dpi),
+        (uw as i32 - scale(16, dpi)).max(40),
+        DT_CENTER,
+        |entry| {
+            let pill_w = entry.text_w as f32 + scale(14, dpi) as f32;
+            let pill_h = scale(20, dpi) as f32;
+            let p_hw = pill_w * 0.5;
+            let p_hh = pill_h * 0.5;
+            let raw_cx = (anchor.0 + anchor.2) as f32 * 0.5;
+            let pill_cx = raw_cx.clamp(p_hw + 4.0, (uw as f32 - p_hw - 4.0).max(p_hw + 4.0));
+            let below = anchor.3 as f32 + 4.0 * scale_f + p_hh;
+            let above = anchor.1 as f32 - 4.0 * scale_f - p_hh;
+            let pill_cy = if is_premul && above >= p_hh + 2.0 {
+                above
+            } else if below + p_hh + 2.0 <= uh as f32 {
+                below
+            } else {
+                above.max(p_hh + 2.0)
+            };
+            let pill_bw = 0.5 + 0.45 * scale_f.max(1.0);
+            for yy in (pill_cy - p_hh - 1.5).floor().max(0.0) as i32
+                ..=(pill_cy + p_hh + 1.5).ceil().min(uh as f32 - 1.0) as i32
+            {
+                for xx in (pill_cx - p_hw - 1.5).floor().max(0.0) as i32
+                    ..=(pill_cx + p_hw + 1.5).ceil().min(uw as f32 - 1.0) as i32
+                {
+                    let d = sd_round_rect(xx as f32 + 0.5, yy as f32 + 0.5, pill_cx, pill_cy, p_hw, p_hh, 6.0 * scale_f);
+                    if d < 0.8 {
+                        let cov = (0.8 - d).clamp(0.0, 1.0) * 0.92;
+                        if is_premul {
+                            blend_premul_px(pixels, uw, uh, xx, yy, (14, 14, 18), cov);
+                        } else {
+                            blend_px(pixels, uw, uh, xx, yy, (14, 14, 18), cov);
+                        }
+                    }
+                    if d.abs() < pill_bw {
+                        let cov = (1.0 - d.abs() / pill_bw).clamp(0.0, 1.0) * 0.9;
+                        if is_premul {
+                            blend_premul_px(pixels, uw, uh, xx, yy, (78, 78, 88), cov);
+                        } else {
+                            blend_px(pixels, uw, uh, xx, yy, (78, 78, 88), cov);
+                        }
+                    }
+                }
+            }
+            let shift_x = (pill_cx - (entry.text_left as f32 + entry.text_w as f32 * 0.5)).round() as i32;
+            let dst_y0 = (pill_cy - scratch.h as f32 * 0.5).round() as i32;
+            let (cw, ch) = (entry.crop_w, entry.crop_h);
+            for ry in 0..ch {
+                let dy = dst_y0 + (entry.y0 + ry) as i32;
+                if dy < 0 || dy >= uh as i32 {
+                    continue;
+                }
+                let mrow = ry * cw;
+                for rx in 0..cw {
+                    let cov = entry.alpha[mrow + rx] as u32;
+                    if cov > 2 {
+                        let dx = (entry.x0 + rx) as i32 + shift_x;
+                        let aq = (cov * 244) >> 8;
+                        if is_premul {
+                            blend_premul_px_q8(pixels, uw, uh, dx, dy, (244, 244, 248), aq);
+                        } else {
+                            blend_px_q8(pixels, uw, uh, dx, dy, (244, 244, 248), aq);
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
+
+thread_local! {
+    static WORD_SPAN_CACHE: RefCell<(usize, String, Vec<i32>)> = const { RefCell::new((0, String::new(), Vec::new())) };
+}
+
+unsafe fn measure_word_x_spans(
+    scratch: &DibSurface,
+    font: HFONT,
+    words: &[(String, f32)],
+    rendered_left: f32,
+    rendered_w: f32,
+) -> Vec<(f32, f32)> {
+    let n = words.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let font_key = font as usize;
+    let joined: String = words
+        .iter()
+        .map(|(w, _)| w.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prefix_px: Vec<i32> = WORD_SPAN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 == font_key && cache.1 == joined && cache.2.len() == n + 1 {
+            return cache.2.clone();
+        }
+        let mut ends = Vec::with_capacity(n + 1);
+        ends.push(0);
+        let old_f = SelectObject(scratch.dc, font);
+        let mut acc = String::with_capacity(joined.len());
+        for (i, (wd, _)) in words.iter().enumerate() {
+            if i > 0 {
+                acc.push(' ');
+            }
+            acc.push_str(wd);
+            let wide = to_wide(&acc);
+            let mut r = RECT { left: 0, top: 0, right: 4096, bottom: scratch.h };
+            DrawTextW(
+                scratch.dc,
+                wide.as_ptr(),
+                -1,
+                &mut r,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            ends.push((r.right - r.left).max(0));
+        }
+        SelectObject(scratch.dc, old_f);
+        *cache = (font_key, joined, ends.clone());
+        ends
+    });
+    let right_lim = rendered_left + rendered_w;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let x0 = (rendered_left + prefix_px[i] as f32).clamp(rendered_left, right_lim);
+        let x1 = (rendered_left + prefix_px[i + 1] as f32).clamp(x0, right_lim);
+        out.push((x0, x1));
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -2503,17 +2721,20 @@ unsafe fn present_widget(hwnd: HWND) {
                 let rib_band_top = uh.saturating_sub(edge_aura_ribbon_max_h(dpi).max(0) as usize);
                 edge_cur_dirty_top = edge_cur_dirty_top.min(rib_band_top);
                 let alpha = ((state.hover_anim - 0.18) / 0.82).clamp(0.0, 1.0) * 0.96;
-                let has_controls = state.settings.show_media_controls && w >= 280;
+                let has_controls = state.settings.show_media_controls && w >= scale(280, dpi);
                 let (row_t, row_b) = edge_aura_top_row_y(h, dpi);
                 let row_cy = (row_t + row_b) / 2;
                 let dur = state.media_info.duration_ms;
 
                 if state.settings.show_media {
-                    let media_text = state.media_info.format_display();
+                    let media_text = state.media_info.format_header_display();
                     if !media_text.is_empty() {
                         if let Some(scratch) = state.text_scratch.as_ref() {
                             let text_y = row_cy - scratch.h / 2;
-                            if has_controls {
+                            let gr = edge_aura_gear_rect(w, h, dpi);
+                            let show_time = dur > 0 && show_edge_aura_time(w, dpi);
+                            let pad_x = scale(24, dpi);
+                            let (title_x, title_max_w) = if has_controls {
                                 let m = edge_aura_media_rects(
                                     w,
                                     h,
@@ -2521,22 +2742,50 @@ unsafe fn present_widget(hwnd: HWND) {
                                     show_rep_now,
                                     state.settings.edge_layout,
                                 );
-                                let gr = edge_aura_gear_rect(w, h, dpi);
-                                let pad_x = scale(24, dpi);
-                                let (title_x, title_max_w) = match state.settings.edge_layout {
+                                match state.settings.edge_layout {
                                     EdgeLayoutPreset::Left => {
                                         let tx = m.volume.2 + scale(18, dpi);
-                                        let tr = if dur > 0 && show_edge_aura_time(w, dpi) {
+                                        let tr = if show_time {
                                             gr.0 - scale(122, dpi)
                                         } else {
                                             gr.0 - scale(16, dpi)
                                         };
-                                        (tx, (tr - tx).max(40))
+                                        (tx, (tr - tx).max(0))
                                     }
                                     EdgeLayoutPreset::Center | EdgeLayoutPreset::Right => {
-                                        (pad_x, (m.prev.0 - pad_x - scale(18, dpi)).max(40))
+                                        (pad_x, (m.prev.0 - pad_x - scale(18, dpi)).max(0))
                                     }
-                                };
+                                }
+                            } else if w >= scale(260, dpi) {
+                                let vol = edge_aura_volume_rect(
+                                    w,
+                                    h,
+                                    dpi,
+                                    false,
+                                    false,
+                                    state.settings.edge_layout,
+                                );
+                                match state.settings.edge_layout {
+                                    EdgeLayoutPreset::Left => {
+                                        let tx = vol.2 + scale(16, dpi);
+                                        let tr = if show_time {
+                                            gr.0 - scale(122, dpi)
+                                        } else {
+                                            gr.0 - scale(16, dpi)
+                                        };
+                                        (tx, (tr - tx).max(0))
+                                    }
+                                    EdgeLayoutPreset::Center => {
+                                        (pad_x, (vol.0 - scale(16, dpi) - pad_x).max(0))
+                                    }
+                                    EdgeLayoutPreset::Right => {
+                                        (pad_x, (vol.0 - scale(16, dpi) - pad_x).max(0))
+                                    }
+                                }
+                            } else {
+                                (pad_x, (w - pad_x * 2).max(0))
+                            };
+                            if title_max_w >= scale(28, dpi) {
                                 draw_cached_text_alpha(
                                     pixels,
                                     (uw, uh),
@@ -2547,21 +2796,25 @@ unsafe fn present_widget(hwnd: HWND) {
                                     title_max_w,
                                     DT_LEFT,
                                     text_y,
-                                    (245, 248, 255),
+                                    pal.text,
                                     alpha,
                                     true,
                                 );
-
-                                if dur > 0 && show_edge_aura_time(w, dpi) {
-                                    let gr = edge_aura_gear_rect(w, h, dpi);
-                                    let time_label = format!(
-                                        "{} / {}",
-                                        format_mm_ss(state.media_info.estimated_position_ms()),
-                                        format_mm_ss(dur)
-                                    );
-                                    let rx1 = gr.0 - scale(12, dpi);
-                                    let right_max_w = scale(104, dpi);
-                                    let rx0 = (rx1 - right_max_w).max(0);
+                            }
+                            if show_time {
+                                let time_label = format!(
+                                    "{} / {}",
+                                    format_mm_ss(state.media_info.estimated_position_ms()),
+                                    format_mm_ss(dur)
+                                );
+                                let rx1 = if !has_controls && state.settings.edge_layout == EdgeLayoutPreset::Right {
+                                    edge_aura_volume_rect(w, h, dpi, false, false, state.settings.edge_layout).0 - scale(14, dpi)
+                                } else {
+                                    gr.0 - scale(12, dpi)
+                                };
+                                let right_max_w = scale(104, dpi);
+                                let rx0 = (rx1 - right_max_w).max(0);
+                                if rx1 - rx0 >= scale(40, dpi) {
                                     draw_cached_text_alpha(
                                         pixels,
                                         (uw, uh),
@@ -2572,50 +2825,11 @@ unsafe fn present_widget(hwnd: HWND) {
                                         (rx1 - rx0).max(40),
                                         DT_RIGHT,
                                         text_y,
-                                        (228, 232, 242),
-                                        alpha * 0.90,
+                                        pal.muted,
+                                        alpha * 0.94,
                                         true,
                                     );
                                 }
-                            } else {
-                                let label = if dur > 0 {
-                                    format!(
-                                        "{media_text}  ·  {} / {}",
-                                        format_mm_ss(state.media_info.estimated_position_ms()),
-                                        format_mm_ss(dur)
-                                    )
-                                } else {
-                                    media_text
-                                };
-                                let pad_x = scale(24, dpi);
-                                let left_lim = if w >= 260 {
-                                    edge_aura_volume_rect(
-                                        w,
-                                        h,
-                                        dpi,
-                                        false,
-                                        false,
-                                        state.settings.edge_layout,
-                                    )
-                                    .0 - scale(16, dpi)
-                                } else {
-                                    w - pad_x
-                                };
-                                let max_w = (left_lim - pad_x).max(40);
-                                draw_cached_text_alpha(
-                                    pixels,
-                                    (uw, uh),
-                                    scratch,
-                                    state.font_title,
-                                    &label,
-                                    pad_x,
-                                    max_w,
-                                    DT_LEFT,
-                                    text_y,
-                                    (245, 248, 255),
-                                    alpha,
-                                    true,
-                                );
                             }
                         }
                     }
@@ -2717,8 +2931,8 @@ unsafe fn present_widget(hwnd: HWND) {
                 let h_raw = state.hover_anim.clamp(0.0, 1.0);
                 let h_ease = h_raw * h_raw * (3.0 - 2.0 * h_raw);
                 let text_scale = 0.72 + 0.28 * h_ease;
-                let active_op = 0.46 + 0.54 * h_ease;
-                let side_op_mul = 0.62 + 0.38 * h_ease;
+                let active_op = 0.72 + 0.28 * h_ease;
+                let side_op_mul = 0.72 + 0.28 * h_ease;
                 let shadow_col = (6, 8, 12);
 
                 let lw = state.lyric_window.prev.trim();
@@ -2757,10 +2971,10 @@ unsafe fn present_widget(hwnd: HWND) {
                         .round()
                         .clamp(stage_top as f32 + 1.0, h as f32) as i32;
                     let center_y = stage_top as f32 + (clip_y1 - stage_top) as f32 * 0.52;
-                    let line_gap = ((15.0 + 10.0 * h_ease) * scale_f)
-                        .min((clip_y1 - stage_top) as f32 * 0.34);
+                    let line_gap = ((19.0 + 9.0 * h_ease) * scale_f)
+                        .min((clip_y1 - stage_top) as f32 * 0.36);
 
-                    if h_ease > 0.02 {
+                    {
                         let max_chars = [
                             cur.chars().count(),
                             nxt.chars().count(),
@@ -2769,7 +2983,7 @@ unsafe fn present_widget(hwnd: HWND) {
                         .into_iter()
                         .max()
                         .unwrap_or(16);
-                        let scrim_w = (max_chars as f32 * 11.5 * scale_f)
+                        let scrim_w = (max_chars as f32 * 11.5 * scale_f * text_scale)
                             .clamp(180.0 * scale_f, lyric_max_w as f32);
                         let scrim_top = (stage_top - scale(4, dpi)).max(0);
                         let scrim_bot =
@@ -2781,7 +2995,7 @@ unsafe fn present_widget(hwnd: HWND) {
                             scrim_w,
                             (scrim_top, scrim_bot),
                             pal,
-                            0.38 * h_ease,
+                            0.46 + 0.18 * h_ease,
                             scale_f,
                         );
                         edge_cur_dirty_top = edge_cur_dirty_top.min(scrim_top.max(0) as usize);
@@ -2948,35 +3162,31 @@ unsafe fn present_widget(hwnd: HWND) {
                                                 pal.stop_c,
                                                 chord_shift * 0.45,
                                             );
-                                            let total_chars: usize = state
-                                                .lyric_window
-                                                .words_progress
-                                                .iter()
-                                                .map(|(wd, _)| wd.chars().count().max(1) + 1)
-                                                .sum();
                                             let word_cnt = state.lyric_window.words_progress.len();
-                                            let mut char_off = 0usize;
-                                            let total_f = total_chars.max(1) as f32;
                                             let scaled_w = e.text_w as f32 * text_scale;
                                             let scaled_left = center_x - scaled_w * 0.5;
-                                            for (wi, (wd, wp)) in
+                                            let spans = measure_word_x_spans(
+                                                scratch,
+                                                state.font_lyric_active,
+                                                &state.lyric_window.words_progress,
+                                                0.0,
+                                                e.text_w as f32,
+                                            );
+                                            for (wi, (_wd, wp)) in
                                                 state.lyric_window.words_progress.iter().enumerate()
                                             {
-                                                let w_chars = wd.chars().count().max(1) + 1;
-                                                let mut dx0 = (scaled_left
-                                                    + (char_off as f32 / total_f) * scaled_w)
-                                                    .round() as i32;
-                                                let mut dx1 = (scaled_left
-                                                    + ((char_off + w_chars) as f32 / total_f)
-                                                        * scaled_w)
-                                                    .round() as i32;
+                                                let (sx0, sx1) = spans[wi];
+                                                let mut dx0 = (scaled_left + sx0 * text_scale).round() as i32;
+                                                let mut dx1 = (scaled_left + sx1 * text_scale).round() as i32;
                                                 if wi == 0 {
                                                     dx0 = (dx0 - 4).max(0);
                                                 }
                                                 if wi + 1 == word_cnt {
                                                     dx1 = (dx1 + 4).min(w);
                                                 }
-                                                char_off += w_chars;
+                                                if dx1 <= dx0 {
+                                                    continue;
+                                                }
                                                 let is_active = wi
                                                     == state.lyric_window.active_word_idx
                                                     && *wp > 0.0
@@ -3122,7 +3332,12 @@ unsafe fn present_widget(hwnd: HWND) {
                         } else {
                             None
                         };
-                        ((cx, (row_t + row_b) as f32 * 0.5), src)
+                        let center = if avail_w < scale(120, dpi) {
+                            (w as f32 * 0.5, (row_t + row_b) as f32 * 0.5)
+                        } else {
+                            (cx, (row_t + row_b) as f32 * 0.5)
+                        };
+                        (center, src)
                     } else {
                         let rib_h = (state.edge_aura_h.round() as i32).clamp(12, h);
                         ((w as f32 * 0.5, (h - rib_h / 2) as f32), src_hud_opt)
@@ -3143,6 +3358,34 @@ unsafe fn present_widget(hwnd: HWND) {
                         scale_f,
                         true,
                     );
+                }
+            }
+            if state.tooltip_timer >= 0.35 && state.hover_anim > 0.25 && state.drag == DragAction::None {
+                if let Some(tip) = tooltip_label_for_btn(
+                    state.tooltip_hover_btn,
+                    state.media_info.is_playing,
+                    state.settings.mini_mode,
+                    state.media_info.repeat_mode,
+                ) {
+                    if let Some(scratch) = state.text_scratch.as_ref() {
+                        let m = edge_aura_media_rects(w, h, dpi, show_rep_now, state.settings.edge_layout);
+                        let anchor = match state.tooltip_hover_btn {
+                            HoverButton::MediaPrev => m.prev,
+                            HoverButton::MediaPlay => m.play,
+                            HoverButton::MediaNext => m.next,
+                            HoverButton::MediaRepeat => m.repeat.unwrap_or(m.play),
+                            HoverButton::VolumeMute => edge_aura_volume_rect(
+                                w, h, dpi, state.settings.show_media_controls, show_rep_now, state.settings.edge_layout,
+                            ),
+                            HoverButton::EdgeGear => edge_aura_gear_rect(w, h, dpi),
+                            _ => (0, 0, 0, 0),
+                        };
+                        if anchor.2 > anchor.0 {
+                            let tip_top = (anchor.1 - scale(28, dpi)).max(0) as usize;
+                            edge_cur_dirty_top = edge_cur_dirty_top.min(tip_top);
+                            draw_button_tooltip(pixels, (uw, uh), scratch, state.font_mono, anchor, tip, dpi, true);
+                        }
+                    }
                 }
             }
             let cur_geom = (state.win_x, state.win_y, w, h);
@@ -3350,15 +3593,15 @@ unsafe fn present_widget(hwnd: HWND) {
                                                 (e.text_left + e.text_w + 2).max(0) as usize,
                                             ),
                                             pal.text,
-                                            (0.28 * (1.0 - ease)).clamp(0.0, 1.0),
-                                            None,
+                                            (0.42 * (1.0 - ease)).clamp(0.0, 1.0),
+                                            Some(pal.bg),
                                         );
                                     },
                                 );
                             }
                             if !out_cur.is_empty() {
                                 let py = (center_y - ease * line_gap).round() as i32;
-                                let target_a = if !lw.is_empty() && lw == out_cur { 0.28 } else { 0.0 };
+                                let target_a = if !lw.is_empty() && lw == out_cur { 0.42 } else { 0.0 };
                                 let alpha = (0.86 * (1.0 - ease) + target_a * ease).clamp(0.0, 1.0);
                                 with_cached_text_mask(
                                     scratch,
@@ -3381,7 +3624,7 @@ unsafe fn present_widget(hwnd: HWND) {
                                             ),
                                             pal.text,
                                             alpha,
-                                            None,
+                                            Some(pal.bg),
                                         );
                                     },
                                 );
@@ -3408,8 +3651,8 @@ unsafe fn present_widget(hwnd: HWND) {
                                             (e.text_left + e.text_w + 2).max(0) as usize,
                                         ),
                                         pal.text,
-                                        0.28,
-                                        None,
+                                        0.42,
+                                        Some(pal.bg),
                                     );
                                 },
                             );
@@ -3432,7 +3675,9 @@ unsafe fn present_widget(hwnd: HWND) {
                             } else {
                                 0.0
                             };
-                            let cy = (center_y + shift - 1.5 * scale_f * enter - pitch_lift - drop_pop * 0.45).round() as i32;
+                            let lift_budget = (line_gap - 19.0 * scale_f).max(2.0 * scale_f);
+                            let total_lift = (pitch_lift + drop_pop * 0.45).min(lift_budget * 0.55);
+                            let cy = (center_y + shift - 1.5 * scale_f * enter - total_lift).round() as i32;
                             let enter_gain = (0.30 + 0.70 * enter).clamp(0.0, 1.0);
                             with_cached_text_mask(
                                 scratch,
@@ -3450,24 +3695,23 @@ unsafe fn present_widget(hwnd: HWND) {
                                     {
                                         let chord_shift = state.viz_ai_fx.chord_shift.sin() * 0.5 + 0.5;
                                         let active_tint = lerp_rgb(pal.accent, pal.stop_c, chord_shift * 0.45);
-                                        let total_chars: usize = state
-                                            .lyric_window
-                                            .words_progress
-                                            .iter()
-                                            .map(|(wd, _)| wd.chars().count().max(1) + 1)
-                                            .sum();
-                                        let mut char_off = 0usize;
-                                        let total_f = total_chars.max(1) as f32;
-                                        for (wi, (wd, wp)) in
+                                        let spans = measure_word_x_spans(
+                                            scratch,
+                                            state.font_lyric_active,
+                                            &state.lyric_window.words_progress,
+                                            tl as f32,
+                                            tw as f32,
+                                        );
+                                        let rem_bounce = (lift_budget - total_lift).max(0.0);
+                                        for (wi, (_wd, wp)) in
                                             state.lyric_window.words_progress.iter().enumerate()
                                         {
-                                            let w_chars = wd.chars().count().max(1) + 1;
-                                            let x0 = (tl as f32 + (char_off as f32 / total_f) * tw as f32)
-                                                .floor() as i32;
-                                            let x1 = (tl as f32
-                                                + ((char_off + w_chars) as f32 / total_f) * tw as f32)
-                                                .ceil() as i32;
-                                            char_off += w_chars;
+                                            let (sx0, sx1) = spans[wi];
+                                            let x0 = sx0.floor() as i32;
+                                            let x1 = sx1.ceil() as i32;
+                                            if x1 <= x0 {
+                                                continue;
+                                            }
                                             let is_active = wi == state.lyric_window.active_word_idx
                                                 && *wp > 0.0
                                                 && *wp < 1.0;
@@ -3477,7 +3721,9 @@ unsafe fn present_widget(hwnd: HWND) {
                                                 3.2
                                             };
                                             let wy_off = if is_active {
-                                                -(state.lyric_window.word_pulse * bounce_scale * scale_f).round() as i32
+                                                -(state.lyric_window.word_pulse * bounce_scale * scale_f)
+                                                    .min(rem_bounce)
+                                                    .round() as i32
                                             } else {
                                                 0
                                             };
@@ -3529,7 +3775,7 @@ unsafe fn present_widget(hwnd: HWND) {
 
                         if !nxt.is_empty() {
                             let ny = (center_y + line_gap + shift).round() as i32;
-                            let alpha = (0.30 * enter).clamp(0.0, 1.0);
+                            let alpha = (0.44 * enter).clamp(0.0, 1.0);
                             with_cached_text_mask(
                                 scratch,
                                 state.font_lyric_side,
@@ -3551,7 +3797,7 @@ unsafe fn present_widget(hwnd: HWND) {
                                         ),
                                         pal.text,
                                         alpha,
-                                        None,
+                                        Some(pal.bg),
                                     );
                                 },
                             );
@@ -3663,60 +3909,86 @@ unsafe fn present_widget(hwnd: HWND) {
             }
         }
 
-        // Clean Now Playing track ONLY (100% software dot + cached glyph mask — ZERO GDI per frame!)
-        let media_text = state.media_info.format_display();
+        // Clean Now Playing track ONLY (fixed title_w avoids TEXT_MASK_CACHE thrash during hover!)
+        let media_text = state.media_info.format_header_display();
+        let is_island_form = state.settings.window_form == WindowForm::DynamicIsland;
+        let island_dx = if is_island_form { island_controls_shift_x(dpi) } else { 0 };
+        if is_collapsed_island && (!state.settings.show_media || media_text.is_empty()) {
+            let dot_r = (3.4 * scale_f).max(2.4);
+            let dot_col = if state.active_audio { pal.accent } else { pal.muted };
+            draw_status_dot(pixels, uw, uh, scale(18, dpi) as f32, (h / 2) as f32, dot_r, dot_col);
+        }
         if state.settings.show_media && !media_text.is_empty() {
-            let left_anchor = if is_collapsed_island {
+            let settled_left = if is_collapsed_island {
                 w - scale(92, dpi)
             } else if state.settings.show_media_controls && w >= scale(250, dpi) {
-                media_prev_rect(w, dpi, state.hover_anim, show_rep_now).0
+                shift_btn_rect_x(media_prev_rect(w, dpi, 1.0, show_rep_now), island_dx).0
             } else if w >= scale(250, dpi) {
-                media_volume_rect(w, dpi, state.hover_anim).0
+                shift_btn_rect_x(media_volume_rect(w, dpi, 1.0), island_dx).0
+            } else if is_island_form {
+                gear_button_rect(w, dpi, 1.0).0
             } else {
-                mini_button_rect(w, dpi, state.hover_anim).0
+                mini_button_rect(w, dpi, 1.0).0
             };
-            let right_edge = (left_anchor - scale(8, dpi)).min(w - scale(14, dpi));
-            let dot_r = (3.6 * scale_f).max(2.6);
-            let dot_x = scale(18, dpi) as f32;
+            let rest_right = w - scale(14, dpi);
+            let hover_right = (settled_left - scale(8, dpi)).min(rest_right);
+            let active_right = if is_collapsed_island {
+                hover_right
+            } else {
+                let t = state.hover_anim.clamp(0.0, 1.0);
+                (rest_right as f32 + (hover_right - rest_right) as f32 * t).round() as i32
+            };
+            let pad_l = scale(28, dpi);
             let title_cy = if is_collapsed_island { h / 2 } else { scale(21, dpi) };
-            let dot_color = if state.media_info.is_playing {
-                pal.accent
-            } else {
-                pal.muted
-            };
-            draw_status_dot(pixels, uw, uh, dot_x, title_cy as f32, dot_r, dot_color);
 
-            if let Some(scratch) = state.text_scratch.as_ref() {
-                let pad_l = scale(28, dpi);
-                let title_w = (right_edge - pad_l).max(scale(32, dpi));
-                let dst_y0 = title_cy - scratch.h / 2;
-                let (clip_t, clip_b) = if is_collapsed_island {
-                    (0, h)
+            if active_right >= scale(26, dpi) {
+                let dot_r = (3.6 * scale_f).max(2.6);
+                let dot_x = scale(18, dpi) as f32;
+                let dot_color = if state.media_info.is_playing {
+                    pal.accent
                 } else {
-                    (scale(4, dpi), scale(38, dpi))
+                    pal.muted
                 };
-                with_cached_text_mask(
-                    scratch,
-                    state.font_title,
-                    &media_text,
-                    pad_l,
-                    title_w,
-                    DT_LEFT,
-                    |e| {
-                        composite_text_mask_u8(
-                            pixels,
-                            (uw, uh),
-                            &e.alpha,
-                            (e.x0, e.y0, e.crop_w, e.crop_h),
-                            dst_y0,
-                            (clip_t, clip_b),
-                            (pad_l.max(0) as usize, (pad_l + title_w).max(0) as usize),
-                            pal.text,
-                            0.98,
-                            None,
-                        );
-                    },
-                );
+                draw_status_dot(pixels, uw, uh, dot_x, title_cy as f32, dot_r, dot_color);
+            }
+
+            if active_right - pad_l >= scale(24, dpi) {
+                if let Some(scratch) = state.text_scratch.as_ref() {
+                    let fixed_w = if is_collapsed_island {
+                        (hover_right - pad_l).max(scale(24, dpi))
+                    } else {
+                        (rest_right - pad_l).max(scale(24, dpi))
+                    };
+                    let dst_y0 = title_cy - scratch.h / 2;
+                    let (clip_t, clip_b) = if is_collapsed_island {
+                        (0, h)
+                    } else {
+                        (scale(4, dpi), scale(38, dpi))
+                    };
+                    let clip_r = active_right.max(pad_l) as usize;
+                    with_cached_text_mask(
+                        scratch,
+                        state.font_title,
+                        &media_text,
+                        pad_l,
+                        fixed_w,
+                        DT_LEFT,
+                        |e| {
+                            composite_text_mask_u8(
+                                pixels,
+                                (uw, uh),
+                                &e.alpha,
+                                (e.x0, e.y0, e.crop_w, e.crop_h),
+                                dst_y0,
+                                (clip_t, clip_b),
+                                (pad_l.max(0) as usize, clip_r),
+                                pal.text,
+                                0.98,
+                                Some(pal.bg),
+                            );
+                        },
+                    );
+                }
             }
         }
 
@@ -3724,8 +3996,10 @@ unsafe fn present_widget(hwnd: HWND) {
         if state.volume_hud_timer > 0.02 && state.vol_popup_anim <= 0.15 {
             if let Some(scratch) = state.text_scratch.as_ref() {
                 let hud_a = (state.volume_hud_timer / 0.45).clamp(0.0, 1.0);
-                let hud_cy = if is_collapsed_island || h < scale(130, dpi) {
+                let hud_cy = if is_collapsed_island {
                     h as f32 * 0.5
+                } else if h < scale(130, dpi) {
+                    (h as f32 - scale(26, dpi) as f32).max(scale(42, dpi) as f32)
                 } else {
                     scale(54, dpi) as f32
                 };
@@ -3743,6 +4017,32 @@ unsafe fn present_widget(hwnd: HWND) {
                     scale_f,
                     false,
                 );
+            }
+        }
+
+        // Lightweight software hover tooltip for widget buttons
+        if !is_collapsed_island && state.tooltip_timer >= 0.35 && state.hover_anim > 0.25 && state.drag == DragAction::None {
+            if let Some(tip) = tooltip_label_for_btn(
+                state.tooltip_hover_btn,
+                state.media_info.is_playing,
+                state.settings.mini_mode,
+                state.media_info.repeat_mode,
+            ) {
+                if let Some(scratch) = state.text_scratch.as_ref() {
+                    let anchor = match state.tooltip_hover_btn {
+                        HoverButton::Gear => gear_button_rect(w, dpi, 1.0),
+                        HoverButton::Mini => mini_button_rect(w, dpi, 1.0),
+                        HoverButton::VolumeMute => shift_btn_rect_x(media_volume_rect(w, dpi, 1.0), island_dx),
+                        HoverButton::MediaRepeat => shift_btn_rect_x(media_repeat_rect(w, dpi, 1.0), island_dx),
+                        HoverButton::MediaNext => shift_btn_rect_x(media_next_rect(w, dpi, 1.0, show_rep_now), island_dx),
+                        HoverButton::MediaPlay => shift_btn_rect_x(media_play_rect(w, dpi, 1.0, show_rep_now), island_dx),
+                        HoverButton::MediaPrev => shift_btn_rect_x(media_prev_rect(w, dpi, 1.0, show_rep_now), island_dx),
+                        _ => (0, 0, 0, 0),
+                    };
+                    if anchor.2 > anchor.0 {
+                        draw_button_tooltip(pixels, (uw, uh), scratch, state.font_mono, anchor, tip, dpi, false);
+                    }
+                }
             }
         }
 
@@ -3780,7 +4080,7 @@ unsafe fn present_widget(hwnd: HWND) {
 }
 
 fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
-    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_layout, edge_h_px, need_fs_check) = with_state(|s| {
+    let (prev_anim, win_w, win_h, show_mc, show_rep, is_edge, edge_layout, edge_h_px, is_island, island_expand, need_fs_check) = with_state(|s| {
         let now = Instant::now();
         let want_fs = s.visible || s.settings.hotkeys.global_enabled;
         let due = want_fs && now.duration_since(s.last_fs_check).as_millis() >= 450;
@@ -3793,10 +4093,12 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             s.settings.window_form == WindowForm::EdgeAura,
             s.settings.edge_layout,
             s.settings.edge_height_px,
+            s.settings.window_form == WindowForm::DynamicIsland,
+            s.island_expand,
             due,
         )
     })
-    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, EdgeLayoutPreset::Center, 24, false));
+    .unwrap_or((0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, EdgeLayoutPreset::Center, 24, false, 1.0, false));
 
     if need_fs_check {
         sync_fullscreen_and_zorder(hwnd, false);
@@ -3822,6 +4124,7 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
         show_mc,
         show_rep,
         (is_edge, edge_layout, edge_h_px),
+        (is_island, island_expand),
     );
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
@@ -3852,6 +4155,17 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
 
         state.hovered = hovered;
         state.hover_btn = hover_btn;
+        if hover_btn != HoverButton::None && state.drag == DragAction::None {
+            if hover_btn == state.tooltip_hover_btn {
+                state.tooltip_timer = (state.tooltip_timer + dt).min(1.0);
+            } else {
+                state.tooltip_hover_btn = hover_btn;
+                state.tooltip_timer = 0.0;
+            }
+        } else {
+            state.tooltip_hover_btn = HoverButton::None;
+            state.tooltip_timer = 0.0;
+        }
 
         if let Some(b) = state.active_bridge() {
             state.volume_level = b.volume;
@@ -3889,15 +4203,20 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                 }
             }
         }
-        let work_rect = state.cached_monitor.map(|m| m.0).unwrap_or_else(|| RECT {
-            left: 0,
-            top: 0,
-            right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
-            bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+        let (work_rect, mon_rect_vp) = state.cached_monitor.unwrap_or_else(|| {
+            let r = RECT {
+                left: 0,
+                top: 0,
+                right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+                bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+            };
+            (r, r)
         });
+        let vp_bounds = if state.fs_active { mon_rect_vp } else { work_rect };
+        let is_island_now = state.settings.window_form == WindowForm::DynamicIsland;
 
         let can_vol_popup = (is_edge_now
-            && state.win_w >= 260
+            && state.win_w >= scale(260, dpi)
             && state.edge_aura_h >= scale(36, dpi) as f32)
             || (!is_edge_now && !is_coll_now && state.win_w >= scale(250, dpi));
         let vol_dragging = state.drag == DragAction::VolumePopup;
@@ -3908,11 +4227,11 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                 || vol_dragging);
         let (on_vol_btn, on_vol_popup) = if check_vol_popup {
             let (popup_rc, bridge_rc) = compute_vol_popup_pos_and_bridge(
-                work_rect,
-                (is_edge_now, state.settings.show_media_controls, show_rep),
+                vp_bounds,
+                (is_edge_now, state.settings.show_media_controls, show_rep, is_island_now),
                 state.settings.edge_layout,
                 (state.win_x, state.win_y, state.win_w, state.win_h),
-                state.hover_anim,
+                1.0,
                 dpi,
             );
             state.vol_popup_pos = popup_rc;
@@ -4415,7 +4734,18 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                     }
                     WindowForm::DynamicIsland => {
                         let bounds = if state.fs_active { mon_rc } else { work };
-                        let target_exp = if state.hovered { 1.0 } else { 0.0 };
+                        if state.hovered {
+                            state.island_hover_delay = (state.island_hover_delay + dt).min(0.2);
+                        } else {
+                            state.island_hover_delay = 0.0;
+                        }
+                        let target_exp = if state.hovered
+                            && (state.island_hover_delay >= 0.09 || state.island_expand > 0.12)
+                        {
+                            1.0
+                        } else {
+                            0.0
+                        };
                         target_island_exp = target_exp;
                         state.island_expand += (target_exp - state.island_expand) * (1.0 - (-9.0 * dt).exp());
                         let coll_w = scale(268, dpi) as f32;
@@ -4588,6 +4918,10 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             || state.volume_hud_timer > 0.01
             || state.adaptive_crossfade.is_some()
             || (tl_hov_target - state.timeline_hover).abs() > 0.005
+            || (state.tooltip_hover_btn != HoverButton::None && state.tooltip_timer < 0.38)
+            || (state.settings.window_form == WindowForm::DynamicIsland
+                && state.hovered
+                && state.island_hover_delay < 0.1)
             || state.lyric_trans < 0.995
             || (show_lyrics_now
                 && state.media_info.is_playing
@@ -4793,8 +5127,8 @@ fn show_tray_menu(hwnd: HWND) {
             return;
         }
         let t_toggle = to_wide(if visible { "Скрыть виджет" } else { "Показать виджет" });
-        let t_mini = to_wide("Мини-режим (F)");
-        let t_form = to_wide(&format!("Форма: {} (W)", form.label()));
+        let t_mini = to_wide("Мини-режим");
+        let t_form = to_wide(&format!("Форма: {}", form.label()));
         let t_settings = to_wide("Настройки...");
         let t_exit = to_wide("Выход");
 
@@ -4892,7 +5226,14 @@ unsafe extern "system" fn wnd_proc(
                     rescale_dpi_size(s.normal_size.1, old_dpi, new_dpi, scale(MIN_HEIGHT, new_dpi)),
                 );
                 if s.settings.window_form == WindowForm::Card {
-                    if let Some(rc) = suggested {
+                    if s.settings.mini_mode {
+                        s.win_w = scale(MINI_WIDTH, new_dpi);
+                        s.win_h = scale(MINI_HEIGHT, new_dpi);
+                        if let Some(rc) = suggested {
+                            s.win_x = rc.left;
+                            s.win_y = rc.top;
+                        }
+                    } else if let Some(rc) = suggested {
                         s.win_x = rc.left;
                         s.win_y = rc.top;
                         s.win_w = (rc.right - rc.left).max(scale(MIN_WIDTH, new_dpi));
@@ -4914,7 +5255,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_SETCURSOR => {
-            let (mini, anim, w, h, show_mc, show_rep, j_on, d_on, form, edge_layout, has_dur) = with_state(|s| {
+            let (mini, anim, w, h, show_mc, show_rep, j_on, d_on, form, edge_layout, has_dur, edge_aura_h, island_exp) = with_state(|s| {
                 (
                     s.settings.mini_mode,
                     s.hover_anim,
@@ -4927,47 +5268,66 @@ unsafe extern "system" fn wnd_proc(
                     s.settings.window_form,
                     s.settings.edge_layout,
                     s.media_info.duration_ms > 0,
+                    s.edge_aura_h,
+                    s.island_expand,
                 )
             })
-            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, WindowForm::Card, EdgeLayoutPreset::Center, false));
+            .unwrap_or((false, 0.0, BASE_WIDTH, BASE_HEIGHT, true, false, false, false, WindowForm::Card, EdgeLayoutPreset::Center, false, 18.0, 1.0));
             let mut pt = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
                 let dpi = DPI_CELL.with(Cell::get);
                 let scale_f = dpi.max(72) as f32 / 96.0;
+                let is_island = form == WindowForm::DynamicIsland;
+                let dx = if is_island { island_controls_shift_x(dpi) } else { 0 };
                 let on_edge_btn = form == WindowForm::EdgeAura
                     && anim > 0.18
-                    && ((show_mc && w >= 280 && {
+                    && ((show_mc && w >= scale(280, dpi) && {
                         let m = edge_aura_media_rects(w, h, dpi, show_rep, edge_layout);
                         rect_hit(m.prev, pt.x, pt.y)
                             || rect_hit(m.play, pt.x, pt.y)
                             || rect_hit(m.next, pt.x, pt.y)
                             || m.repeat.is_some_and(|rr| rect_hit(rr, pt.x, pt.y))
                             || rect_hit(m.volume, pt.x, pt.y)
-                    }) || (!show_mc && w >= 260 && {
+                    }) || (!show_mc && w >= scale(260, dpi) && {
                         rect_hit(edge_aura_volume_rect(w, h, dpi, false, false, edge_layout), pt.x, pt.y)
-                    }) || (w >= scale(260, dpi)
+                    }) || (w >= (260.0 * scale_f).round() as i32
                         && rect_hit(edge_aura_gear_rect(w, h, dpi), pt.x, pt.y)));
                 let has_mc = show_mc && w >= scale(250, dpi);
+                let island_ready = !is_island || island_exp >= 0.35;
                 let on_btn = on_edge_btn
                     || (form != WindowForm::EdgeAura
-                        && anim > 0.25
-                        && (rect_hit(gear_button_rect(w, dpi, anim), pt.x, pt.y)
-                            || rect_hit(mini_button_rect(w, dpi, anim), pt.x, pt.y)
+                        && island_ready
+                        && anim > 0.18
+                        && (rect_hit(gear_button_rect(w, dpi, 1.0), pt.x, pt.y)
+                            || (!is_island && rect_hit(mini_button_rect(w, dpi, 1.0), pt.x, pt.y))
                             || (w >= scale(250, dpi)
-                                && rect_hit(media_volume_rect(w, dpi, anim), pt.x, pt.y))
+                                && rect_hit(shift_btn_rect_x(media_volume_rect(w, dpi, 1.0), dx), pt.x, pt.y))
                             || (has_mc
-                                && ((show_rep && rect_hit(media_repeat_rect(w, dpi, anim), pt.x, pt.y))
-                                    || rect_hit(media_next_rect(w, dpi, anim, show_rep), pt.x, pt.y)
-                                    || rect_hit(media_play_rect(w, dpi, anim, show_rep), pt.x, pt.y)
-                                    || rect_hit(media_prev_rect(w, dpi, anim, show_rep), pt.x, pt.y)))));
+                                && ((show_rep && rect_hit(shift_btn_rect_x(media_repeat_rect(w, dpi, 1.0), dx), pt.x, pt.y))
+                                    || rect_hit(shift_btn_rect_x(media_next_rect(w, dpi, 1.0, show_rep), dx), pt.x, pt.y)
+                                    || rect_hit(shift_btn_rect_x(media_play_rect(w, dpi, 1.0, show_rep), dx), pt.x, pt.y)
+                                    || rect_hit(shift_btn_rect_x(media_prev_rect(w, dpi, 1.0, show_rep), dx), pt.x, pt.y)))));
                 let on_timeline = has_dur
                     && ((form == WindowForm::EdgeAura
                         && anim > 0.18
-                        && h >= scale(48, dpi)
-                        && rect_hit(edge_aura_progress_rect(w, h, dpi), pt.x, pt.y))
+                        && edge_aura_h >= scale(48, dpi) as f32
+                        && {
+                            let (tl_l, tl_t, tl_r, tl_b) = edge_aura_progress_rect(w, h, dpi);
+                            pt.x >= tl_l - scale(6, dpi)
+                                && pt.x <= tl_r + scale(6, dpi)
+                                && pt.y >= tl_t - scale(4, dpi)
+                                && pt.y <= tl_b + scale(2, dpi)
+                        })
                         || (form != WindowForm::EdgeAura
+                            && island_ready
                             && h >= scale(110, dpi)
-                            && rect_hit(progress_bar_rect(w, h, dpi), pt.x, pt.y)));
+                            && {
+                                let (tl_l, tl_t, tl_r, tl_b) = progress_bar_rect(w, h, dpi);
+                                pt.x >= tl_l - scale(8, dpi)
+                                    && pt.x <= tl_r + scale(8, dpi)
+                                    && pt.y >= tl_t - scale(6, dpi)
+                                    && pt.y <= tl_b + scale(4, dpi)
+                            }));
                 let edge = if form == WindowForm::Card {
                     hit_test_resize_edge(pt.x, pt.y, w, h, dpi, mini)
                 } else {
@@ -4985,7 +5345,7 @@ unsafe extern "system" fn wnd_proc(
                             || (j_on && s.joker.hit_test(pt.x as f32, pt.y as f32, uw, uh, scale_f))
                     })
                     .unwrap_or(false);
-                let cur_id = if on_btn || on_char || on_timeline {
+                let cur_id = if on_btn || on_char || (on_timeline && edge == ResizeEdge::None) {
                     IDC_HAND
                 } else {
                     match edge {
@@ -5025,7 +5385,7 @@ unsafe extern "system" fn wnd_proc(
             let scale_f = dpi.max(72) as f32 / 96.0;
 
             if is_edge && anim > 0.18 {
-                if show_mc && w >= 280 {
+                if show_mc && w >= scale(280, dpi) {
                     let m = edge_aura_media_rects(w, h, dpi, show_rep, edge_layout);
                     let cmd = if rect_hit(m.prev, cpt.x, cpt.y) {
                         Some(MediaCommand::Prev)
@@ -5063,7 +5423,7 @@ unsafe extern "system" fn wnd_proc(
                         });
                         return 0;
                     }
-                } else if w >= 260
+                } else if w >= scale(260, dpi)
                     && rect_hit(
                         edge_aura_volume_rect(w, h, dpi, show_mc, show_rep, edge_layout),
                         cpt.x,
@@ -5084,17 +5444,33 @@ unsafe extern "system" fn wnd_proc(
                     if s.media_info.duration_ms == 0 || s.edge_aura_h < scale(48, dpi) as f32 {
                         return None;
                     }
-                    let ms = edge_aura_seek_ms(cpt.x, cpt.y, w, h, dpi, s.media_info.duration_ms)?;
-                    let app = if s.media_info.app_name.is_empty() {
-                        None
+                    let (tl_l, tl_t, tl_r, tl_b) = edge_aura_progress_rect(w, h, dpi);
+                    if cpt.x >= tl_l - scale(6, dpi)
+                        && cpt.x <= tl_r + scale(6, dpi)
+                        && cpt.y >= tl_t - scale(4, dpi)
+                        && cpt.y <= tl_b + scale(2, dpi)
+                    {
+                        let cx = cpt.x.clamp(tl_l, tl_r);
+                        let ms = edge_aura_seek_ms(cx, (tl_t + tl_b) / 2, w, h, dpi, s.media_info.duration_ms)?;
+                        let app = if s.media_info.app_name.is_empty() {
+                            None
+                        } else {
+                            Some(s.media_info.app_name.clone())
+                        };
+                        Some((ms, app, cx))
                     } else {
-                        Some(s.media_info.app_name.clone())
-                    };
-                    Some((ms, app))
+                        None
+                    }
                 })
                 .flatten();
-                if let Some((ms, app)) = edge_seek {
-                    with_state(|s| s.media_monitor.send_command(MediaCommand::Seek(ms), app));
+                if let Some((ms, app, cx)) = edge_seek {
+                    with_state(|s| {
+                        s.media_monitor.send_command(MediaCommand::Seek(ms), app);
+                        s.timeline_hover_x = Some(cx);
+                        s.drag = DragAction::Seek { is_edge: true };
+                        s.last_seek_send = Instant::now();
+                    });
+                    SetCapture(hwnd);
                     return 0;
                 }
             }
@@ -5102,25 +5478,31 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
 
-            if anim > 0.25 && !is_edge {
-                if rect_hit(gear_button_rect(w, dpi, anim), cpt.x, cpt.y) {
+            let (form_now, island_exp) = with_state(|s| (s.settings.window_form, s.island_expand))
+                .unwrap_or((WindowForm::Card, 1.0));
+            let is_island = form_now == WindowForm::DynamicIsland;
+            let dx = if is_island { island_controls_shift_x(dpi) } else { 0 };
+            let island_ready = !is_island || island_exp >= 0.35;
+
+            if anim > 0.18 && island_ready && !is_edge {
+                if rect_hit(gear_button_rect(w, dpi, 1.0), cpt.x, cpt.y) {
                     settings_ui::open_settings(hwnd);
                     return 0;
                 }
-                if rect_hit(mini_button_rect(w, dpi, anim), cpt.x, cpt.y) {
+                if !is_island && rect_hit(mini_button_rect(w, dpi, 1.0), cpt.x, cpt.y) {
                     set_mini_mode(!mini);
                     settings_ui::sync_settings_ui();
                     return 0;
                 }
                 let has_mc = show_mc && w >= scale(250, dpi);
                 if has_mc {
-                    let cmd = if rect_hit(media_prev_rect(w, dpi, anim, show_rep), cpt.x, cpt.y) {
+                    let cmd = if rect_hit(shift_btn_rect_x(media_prev_rect(w, dpi, 1.0, show_rep), dx), cpt.x, cpt.y) {
                         Some(MediaCommand::Prev)
-                    } else if rect_hit(media_play_rect(w, dpi, anim, show_rep), cpt.x, cpt.y) {
+                    } else if rect_hit(shift_btn_rect_x(media_play_rect(w, dpi, 1.0, show_rep), dx), cpt.x, cpt.y) {
                         Some(MediaCommand::PlayPause)
-                    } else if rect_hit(media_next_rect(w, dpi, anim, show_rep), cpt.x, cpt.y) {
+                    } else if rect_hit(shift_btn_rect_x(media_next_rect(w, dpi, 1.0, show_rep), dx), cpt.x, cpt.y) {
                         Some(MediaCommand::Next)
-                    } else if show_rep && rect_hit(media_repeat_rect(w, dpi, anim), cpt.x, cpt.y) {
+                    } else if show_rep && rect_hit(shift_btn_rect_x(media_repeat_rect(w, dpi, 1.0), dx), cpt.x, cpt.y) {
                         Some(MediaCommand::CycleRepeat)
                     } else {
                         None
@@ -5144,7 +5526,7 @@ unsafe extern "system" fn wnd_proc(
                         return 0;
                     }
                 }
-                if w >= scale(250, dpi) && rect_hit(media_volume_rect(w, dpi, anim), cpt.x, cpt.y) {
+                if w >= scale(250, dpi) && rect_hit(shift_btn_rect_x(media_volume_rect(w, dpi, 1.0), dx), cpt.x, cpt.y) {
                     with_state(|s| {
                         s.toggle_volume_mute();
                         s.vol_popup_grace = 0.25;
@@ -5153,35 +5535,52 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
 
-            let seek_target = with_state(|s| {
-                if s.media_info.duration_ms == 0
-                    || s.settings.window_form == WindowForm::EdgeAura
-                    || (s.settings.window_form == WindowForm::DynamicIsland
-                        && s.island_expand < 0.5)
-                {
-                    return None;
-                }
-                let dur = s.media_info.duration_ms;
-                let ms = timeline_seek_ms(cpt.x, cpt.y, w, h, dpi, dur)?;
-                let app = if s.media_info.app_name.is_empty() {
-                    None
-                } else {
-                    Some(s.media_info.app_name.clone())
-                };
-                Some((ms, app))
-            })
-            .flatten();
-            if let Some((ms, app)) = seek_target {
-                with_state(|s| s.media_monitor.send_command(MediaCommand::Seek(ms), app));
-                return 0;
-            }
-
-            let form_now = with_state(|s| s.settings.window_form).unwrap_or(WindowForm::Card);
+            // Resize border takes priority over seek bar in the bottom 8px of Card mode.
             let edge = if form_now == WindowForm::Card {
                 hit_test_resize_edge(cpt.x, cpt.y, w, h, dpi, mini)
             } else {
                 ResizeEdge::None
             };
+            if edge == ResizeEdge::None {
+                let seek_target = with_state(|s| {
+                    if s.media_info.duration_ms == 0
+                        || h < scale(110, dpi)
+                        || s.settings.window_form == WindowForm::EdgeAura
+                        || (s.settings.window_form == WindowForm::DynamicIsland
+                            && s.island_expand < 0.35)
+                    {
+                        return None;
+                    }
+                    let (tl_l, tl_t, tl_r, tl_b) = progress_bar_rect(w, h, dpi);
+                    if cpt.x >= tl_l - scale(8, dpi)
+                        && cpt.x <= tl_r + scale(8, dpi)
+                        && cpt.y >= tl_t - scale(6, dpi)
+                        && cpt.y <= tl_b + scale(4, dpi)
+                    {
+                        let cx = cpt.x.clamp(tl_l, tl_r);
+                        let ms = timeline_seek_ms(cx, (tl_t + tl_b) / 2, w, h, dpi, s.media_info.duration_ms)?;
+                        let app = if s.media_info.app_name.is_empty() {
+                            None
+                        } else {
+                            Some(s.media_info.app_name.clone())
+                        };
+                        Some((ms, app, cx))
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+                if let Some((ms, app, cx)) = seek_target {
+                    with_state(|s| {
+                        s.media_monitor.send_command(MediaCommand::Seek(ms), app);
+                        s.timeline_hover_x = Some(cx);
+                        s.drag = DragAction::Seek { is_edge: false };
+                        s.last_seek_send = Instant::now();
+                    });
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
             let action = if edge != ResizeEdge::None {
                 DragAction::Resize {
                     edge,
@@ -5277,6 +5676,39 @@ unsafe extern "system" fn wnd_proc(
                     });
                 }
                 DragAction::VolumePopup => {}
+                DragAction::Seek { is_edge } => {
+                    let mut cpt = pt;
+                    ScreenToClient(hwnd, &mut cpt);
+                    with_state(|s| {
+                        if s.media_info.duration_ms == 0 {
+                            return;
+                        }
+                        let (tl_l, tl_t, tl_r, tl_b) = if is_edge {
+                            edge_aura_progress_rect(s.win_w, s.win_h, dpi)
+                        } else {
+                            progress_bar_rect(s.win_w, s.win_h, dpi)
+                        };
+                        let cx = cpt.x.clamp(tl_l, tl_r);
+                        s.timeline_hover_x = Some(cx);
+                        let now = Instant::now();
+                        if now.duration_since(s.last_seek_send).as_millis() >= 60 {
+                            s.last_seek_send = now;
+                            let ms = if is_edge {
+                                edge_aura_seek_ms(cx, (tl_t + tl_b) / 2, s.win_w, s.win_h, dpi, s.media_info.duration_ms)
+                            } else {
+                                timeline_seek_ms(cx, (tl_t + tl_b) / 2, s.win_w, s.win_h, dpi, s.media_info.duration_ms)
+                            };
+                            if let Some(target_ms) = ms {
+                                let app = if s.media_info.app_name.is_empty() {
+                                    None
+                                } else {
+                                    Some(s.media_info.app_name.clone())
+                                };
+                                s.media_monitor.send_command(MediaCommand::Seek(target_ms), app);
+                            }
+                        }
+                    });
+                }
                 DragAction::Move { grab_x, grab_y, start_x, start_y } => {
                     with_state(|s| {
                         let mut nx = start_x + (pt.x - grab_x);
@@ -5295,6 +5727,8 @@ unsafe extern "system" fn wnd_proc(
                                 } else if (ny - bot_y).abs() <= snap {
                                     ny = bot_y;
                                 }
+                                nx = nx.clamp(work.left + 8, (work.right - s.win_w - 8).max(work.left + 8));
+                                ny = ny.clamp(work.top + 8, (work.bottom - s.win_h - 8).max(work.top + 8));
                             }
                         }
                         s.win_x = nx;
@@ -5341,6 +5775,32 @@ unsafe extern "system" fn wnd_proc(
                 let uh = s.win_h.max(1) as usize;
                 let mut need_sync = false;
                 match prev {
+                    DragAction::Seek { is_edge } => {
+                        let mut cpt = POINT { x: 0, y: 0 };
+                        unsafe {
+                            if GetCursorPos(&mut cpt) != 0 && ScreenToClient(hwnd, &mut cpt) != 0 && s.media_info.duration_ms > 0 {
+                                let (tl_l, tl_t, tl_r, tl_b) = if is_edge {
+                                    edge_aura_progress_rect(s.win_w, s.win_h, dpi)
+                                } else {
+                                    progress_bar_rect(s.win_w, s.win_h, dpi)
+                                };
+                                let cx = cpt.x.clamp(tl_l, tl_r);
+                                let ms = if is_edge {
+                                    edge_aura_seek_ms(cx, (tl_t + tl_b) / 2, s.win_w, s.win_h, dpi, s.media_info.duration_ms)
+                                } else {
+                                    timeline_seek_ms(cx, (tl_t + tl_b) / 2, s.win_w, s.win_h, dpi, s.media_info.duration_ms)
+                                };
+                                if let Some(target_ms) = ms {
+                                    let app = if s.media_info.app_name.is_empty() {
+                                        None
+                                    } else {
+                                        Some(s.media_info.app_name.clone())
+                                    };
+                                    s.media_monitor.send_command(MediaCommand::Seek(target_ms), app);
+                                }
+                            }
+                        }
+                    }
                     DragAction::GrabJoker => {
                         s.joker.end_grab(uw, uh, scale_f);
                     }
@@ -5410,6 +5870,32 @@ unsafe extern "system" fn wnd_proc(
                 let uw = s.win_w.max(1) as usize;
                 let uh = s.win_h.max(1) as usize;
                 match prev {
+                    DragAction::Seek { is_edge } => {
+                        let mut cpt = POINT { x: 0, y: 0 };
+                        unsafe {
+                            if GetCursorPos(&mut cpt) != 0 && ScreenToClient(hwnd, &mut cpt) != 0 && s.media_info.duration_ms > 0 {
+                                let (tl_l, tl_t, tl_r, tl_b) = if is_edge {
+                                    edge_aura_progress_rect(s.win_w, s.win_h, dpi)
+                                } else {
+                                    progress_bar_rect(s.win_w, s.win_h, dpi)
+                                };
+                                let cx = cpt.x.clamp(tl_l, tl_r);
+                                let ms = if is_edge {
+                                    edge_aura_seek_ms(cx, (tl_t + tl_b) / 2, s.win_w, s.win_h, dpi, s.media_info.duration_ms)
+                                } else {
+                                    timeline_seek_ms(cx, (tl_t + tl_b) / 2, s.win_w, s.win_h, dpi, s.media_info.duration_ms)
+                                };
+                                if let Some(target_ms) = ms {
+                                    let app = if s.media_info.app_name.is_empty() {
+                                        None
+                                    } else {
+                                        Some(s.media_info.app_name.clone())
+                                    };
+                                    s.media_monitor.send_command(MediaCommand::Seek(target_ms), app);
+                                }
+                            }
+                        }
+                    }
                     DragAction::GrabJoker => {
                         s.joker.end_grab(uw, uh, scale_f);
                         false
@@ -5498,7 +5984,7 @@ unsafe extern "system" fn wnd_proc(
                     if s.fs_active {
                         !s.raw_wheel_registered
                     } else {
-                        s.hover_btn == HoverButton::VolumeMute
+                        s.hovered
                     }
                 } else {
                     true
@@ -5526,10 +6012,30 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONDBLCLK => {
-            let next = with_state(|s| s.settings.mode.next());
-            if let Some(m) = next {
-                set_mode(m);
-                settings_ui::sync_settings_ui();
+            let block = with_state(|s| {
+                let mut cpt = POINT { x: 0, y: 0 };
+                let has_pt = GetCursorPos(&mut cpt) != 0 && ScreenToClient(hwnd, &mut cpt) != 0;
+                let dpi = DPI_CELL.with(Cell::get);
+                let on_bar = has_pt && s.media_info.duration_ms > 0 && {
+                    if s.settings.window_form == WindowForm::EdgeAura {
+                        let (l, t, r, b) = edge_aura_progress_rect(s.win_w, s.win_h, dpi);
+                        cpt.x >= l - scale(6, dpi) && cpt.x <= r + scale(6, dpi) && cpt.y >= t - scale(4, dpi) && cpt.y <= b + scale(2, dpi)
+                    } else if s.win_h >= scale(110, dpi) {
+                        let (l, t, r, b) = progress_bar_rect(s.win_w, s.win_h, dpi);
+                        cpt.x >= l - scale(8, dpi) && cpt.x <= r + scale(8, dpi) && cpt.y >= t - scale(6, dpi) && cpt.y <= b + scale(4, dpi)
+                    } else {
+                        false
+                    }
+                };
+                s.hover_btn != HoverButton::None || on_bar || s.settings.window_form == WindowForm::EdgeAura
+            })
+            .unwrap_or(true);
+            if !block {
+                let next = with_state(|s| s.settings.mode.next());
+                if let Some(m) = next {
+                    set_mode(m);
+                    settings_ui::sync_settings_ui();
+                }
             }
             0
         }
@@ -5676,6 +6182,7 @@ pub fn run() {
         let class_name = to_wide(WINDOW_CLASS_NAME);
 
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance,
             hCursor: cursor,

@@ -25,8 +25,8 @@ pub struct SceneDrawCtx<'a> {
 pub fn progress_bar_rect(w: i32, h: i32, dpi: i32) -> (i32, i32, i32, i32) {
     let s = |v: i32| (v * dpi + 48) / 96;
     let pad_x = s(22);
-    let bar_h = s(16).max(14);
-    let bottom = h - s(5);
+    let bar_h = s(14).max(12);
+    let bottom = h - s(10);
     let top = (bottom - bar_h).max(0);
     (pad_x, top, (w - pad_x).max(pad_x + 20), bottom)
 }
@@ -637,6 +637,7 @@ pub fn draw_progress_bar(
     let cx_all = (l + r) as f32 * 0.5;
     let hw_all = tw * 0.5;
 
+    let played_col = pal.accent;
     for y in y0..=y1 {
         let fy = y as f32 + 0.5;
         for x in l..=r {
@@ -644,40 +645,48 @@ pub fn draw_progress_bar(
             let d = sd_round_rect(fx, fy, cx_all, cy, hw_all, track_hh, track_hh);
             if d < 0.8 {
                 let cov = (0.8 - d).clamp(0.0, 1.0);
-                if fx <= play_x {
-                    blend_px(buf, w, h, x, y, pal.accent, cov * (0.76 + exp * 0.20));
-                } else {
-                    blend_px(buf, w, h, x, y, pal.border, cov * (0.38 + exp * 0.24));
+                let edge_k = ((play_x - fx + 0.8) / 1.6).clamp(0.0, 1.0);
+                let col = lerp_rgb((255, 255, 255), played_col, edge_k);
+                let a = (0.18 + exp * 0.14) + (0.58 + exp * 0.20) * edge_k;
+                blend_px(buf, w, h, x, y, col, cov * a.clamp(0.0, 0.96));
+            }
+        }
+    }
+
+    // Subtle DPI-scaled hover scrub hairline
+    if let Some(hx) = hover_x {
+        if hx >= l && hx <= r && exp > 0.1 {
+            let sy0 = (cy - track_hh - 2.0 * scale_f).round() as i32;
+            let sy1 = (cy + track_hh + 2.0 * scale_f).round() as i32;
+            let hw_s = (scale_f.round() as i32).max(1);
+            for xx in hx..(hx + hw_s).min(r + 1) {
+                for yy in sy0..=sy1 {
+                    blend_px(buf, w, h, xx, yy, (255, 255, 255), 0.50 * exp);
                 }
             }
         }
     }
 
-    // Subtle hover scrub hairline
-    if let Some(hx) = hover_x {
-        if hx >= l && hx <= r && exp > 0.1 {
-            let sy0 = (cy - track_hh - 2.0 * scale_f).round() as i32;
-            let sy1 = (cy + track_hh + 2.0 * scale_f).round() as i32;
-            for yy in sy0..=sy1 {
-                blend_px(buf, w, h, hx, yy, (255, 255, 255), 0.50 * exp);
-            }
-        }
-    }
-
-    // Playhead dot appears smoothly on hover
+    // Playhead dot with dark halo so it pops cleanly even on Mono/Titanium bars
     if exp > 0.05 {
         let ph_r = (2.0 + exp * 2.2) * scale_f;
-        let ph_x0 = (play_x - ph_r - 2.0).floor().max(0.0) as i32;
-        let ph_x1 = (play_x + ph_r + 2.0).ceil().min(w as f32 - 1.0) as i32;
-        let ph_y0 = (cy - ph_r - 2.0).floor().max(0.0) as i32;
-        let ph_y1 = (cy + ph_r + 2.0).ceil().min(h as f32 - 1.0) as i32;
+        let halo_r = ph_r + 1.5 * scale_f;
+        let ph_x0 = (play_x - halo_r - 1.5).floor().max(0.0) as i32;
+        let ph_x1 = (play_x + halo_r + 1.5).ceil().min(w as f32 - 1.0) as i32;
+        let ph_y0 = (cy - halo_r - 1.5).floor().max(0.0) as i32;
+        let ph_y1 = (cy + halo_r + 1.5).ceil().min(h as f32 - 1.0) as i32;
         for yy in ph_y0..=ph_y1 {
             let dy = yy as f32 + 0.5 - cy;
             for xx in ph_x0..=ph_x1 {
                 let dx = xx as f32 + 0.5 - play_x;
-                let d = (dx * dx + dy * dy).sqrt() - ph_r;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let dh = dist - halo_r;
+                if dh < 0.8 {
+                    blend_px(buf, w, h, xx, yy, (8, 8, 12), (0.8 - dh).clamp(0.0, 1.0) * 0.58 * exp);
+                }
+                let d = dist - ph_r;
                 if d < 0.8 {
-                    blend_px(buf, w, h, xx, yy, (255, 255, 255), (0.8 - d).clamp(0.0, 1.0) * 0.96 * exp);
+                    blend_px(buf, w, h, xx, yy, (255, 255, 255), (0.8 - d).clamp(0.0, 1.0) * 0.98 * exp);
                 }
             }
         }
