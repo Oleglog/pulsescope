@@ -554,59 +554,6 @@ pub fn draw_atmosphere(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
     }
 }
 
-/// Calm rotating geometric resonance ring during instrumental lyric gaps.
-pub fn draw_instrumental_bloom(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    center: (f32, f32),
-    scale_f: f32,
-    phase: f32,
-    pal: Palette,
-    open_factor: f32,
-) {
-    draw_instrumental_bloom_ex(buf, dims, center, scale_f, phase, pal, open_factor, 1.0, false);
-}
-
-/// Premultiplied-alpha and opacity-aware variant of `draw_instrumental_bloom` (for EdgeAura).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_instrumental_bloom_ex(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    center: (f32, f32),
-    scale_f: f32,
-    phase: f32,
-    pal: Palette,
-    open_factor: f32,
-    opacity: f32,
-    premul: bool,
-) {
-    let (cx, cy) = center;
-    let f = open_factor.clamp(0.0, 1.0);
-    let op = opacity.clamp(0.0, 1.0);
-    if f <= 0.02 || op <= 0.01 {
-        return;
-    }
-    let base_r = (16.0 + f * 12.0) * scale_f;
-    let petals = 6usize;
-    for p in 0..petals {
-        let ang = (p as f32 / petals as f32) * TAU + phase * 0.55;
-        let px = cx + ang.cos() * base_r * 0.58;
-        let py = cy + ang.sin() * base_r * 0.58;
-        let col = if p.is_multiple_of(2) { pal.accent } else { pal.stop_c };
-        draw_circle_outline_aa_ex(
-            buf,
-            dims,
-            (px, py),
-            base_r * 0.45,
-            0.7 * scale_f,
-            col,
-            0.28 * f * op,
-            !premul,
-            premul,
-        );
-    }
-}
-
 /// Minimal honest playback progress/seek bar: hairline at rest, gently expands on hover.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_progress_bar(
@@ -1205,7 +1152,6 @@ mod tests {
 
         draw_ferrofluid(&mut buf, w, h, &ctx);
         draw_atmosphere(&mut buf, w, h, &ctx);
-        draw_instrumental_bloom(&mut buf, (w, h), (260.0, 90.0), 1.0, 1.0, ctx.pal, 0.8);
         draw_default_frame_highlight(&mut buf, w, h, &ctx);
 
         draw_progress_bar(&mut buf, w, h, 96, 45_000, 180_000, ctx.pal, 0.0, None);
@@ -1224,31 +1170,6 @@ mod tests {
         draw_edge_aura(&mut buf, 320, 24, &ctx);
         assert!((buf[23 * 320 + 80] >> 24) > 0);
         assert!((buf[23 * 320 + 160] >> 24) > 0);
-
-        let mut premul_buf = vec![0u32; 160 * 120];
-        draw_instrumental_bloom_ex(
-            &mut premul_buf,
-            (160, 120),
-            (80.0, 60.0),
-            1.0,
-            0.7,
-            ctx.pal,
-            0.9,
-            0.75,
-            true,
-        );
-        let mut lit = 0usize;
-        for &px in &premul_buf {
-            let a = (px >> 24) & 0xFF;
-            let r = (px >> 16) & 0xFF;
-            let g = (px >> 8) & 0xFF;
-            let b = px & 0xFF;
-            assert!(r <= a && g <= a && b <= a, "invalid premul pixel {px:#010x}");
-            if a > 0 {
-                lit += 1;
-            }
-        }
-        assert!(lit > 40);
     }
 
     #[test]

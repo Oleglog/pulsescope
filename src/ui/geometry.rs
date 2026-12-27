@@ -13,15 +13,8 @@ pub(super) fn format_mm_ss(ms: u64) -> String {
     format!("{m}:{s:02}")
 }
 
-const EDGE_SUBTITLE_STAGE_H: i32 = 96;
-
-pub(super) fn edge_aura_total_height(base_h: i32, subs_active: bool, dpi: i32) -> i32 {
-    let rib_max = edge_aura_ribbon_max_h(dpi).max(scale(base_h, dpi));
-    if subs_active {
-        rib_max + scale(EDGE_SUBTITLE_STAGE_H, dpi)
-    } else {
-        rib_max
-    }
+pub(super) fn edge_aura_total_height(base_h: i32, dpi: i32) -> i32 {
+    edge_aura_ribbon_max_h(dpi).max(scale(base_h, dpi))
 }
 
 pub(super) fn edge_aura_hit_top_y(win_h: i32, hover_anim: f32, edge_h_px: u8, dpi: i32) -> i32 {

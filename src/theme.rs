@@ -164,14 +164,6 @@ impl Default for CustomColors {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum SttProvider {
-    #[default]
-    Groq,
-    Gemini,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum DancerKind {
     #[default]
     Combo,
@@ -231,9 +223,7 @@ pub struct MusicAiConfig {
     pub weight_mid: f32,
     pub weight_high: f32,
     pub process_loopback: bool,
-    pub silero_vad: bool,
     pub track_memory: bool,
-    pub lrclib_structure: bool,
 }
 
 impl Default for MusicAiConfig {
@@ -252,9 +242,7 @@ impl Default for MusicAiConfig {
             weight_mid: 1.00,
             weight_high: 0.85,
             process_loopback: true,
-            silero_vad: true,
             track_memory: true,
-            lrclib_structure: true,
         }
     }
 }
@@ -377,14 +365,10 @@ pub struct AppSettings {
     pub edge_intensity_pct: u8,
     #[serde(default = "default_edge_height")]
     pub edge_height_px: u8,
-    #[serde(default = "default_true")]
-    pub edge_show_subtitles: bool,
     #[serde(default)]
     pub edge_monitor_index: Option<usize>,
     #[serde(default)]
     pub dock_to_player: bool,
-    #[serde(default = "default_true")]
-    pub living_lyrics: bool,
     #[serde(default = "default_true")]
     pub atmosphere_fx: bool,
     #[serde(default)]
@@ -409,16 +393,6 @@ pub struct AppSettings {
     pub fullscreen_autohide: bool,
     #[serde(default)]
     pub show_in_fullscreen: Option<bool>,
-    #[serde(default = "default_true")]
-    pub show_lyrics: bool,
-    #[serde(default)]
-    pub show_stt: bool,
-    #[serde(default)]
-    pub stt_provider: SttProvider,
-    #[serde(default)]
-    pub gemini_api_key: String,
-    #[serde(default)]
-    pub groq_api_key: String,
     #[serde(default)]
     pub preferred_source: String,
     #[serde(default)]
@@ -445,10 +419,6 @@ pub struct AppSettings {
     pub dancer_positions: std::collections::BTreeMap<String, f32>,
     #[serde(default = "default_one")]
     pub dancer_pos_x: f32,
-    #[serde(default)]
-    pub lyrics_offset_ms: i32,
-    #[serde(default)]
-    pub lyrics_offsets_by_app: std::collections::BTreeMap<String, i32>,
     #[serde(default)]
     pub music_ai: MusicAiConfig,
     #[serde(default)]
@@ -491,10 +461,8 @@ impl Default for AppSettings {
             edge_layout: EdgeLayoutPreset::Center,
             edge_intensity_pct: default_edge_intensity(),
             edge_height_px: default_edge_height(),
-            edge_show_subtitles: true,
             edge_monitor_index: None,
             dock_to_player: false,
-            living_lyrics: true,
             atmosphere_fx: true,
             adaptive_mood: false,
             island_pos: None,
@@ -507,11 +475,6 @@ impl Default for AppSettings {
             show_media_controls: true,
             fullscreen_autohide: true,
             show_in_fullscreen: Some(false),
-            show_lyrics: true,
-            show_stt: false,
-            stt_provider: SttProvider::Groq,
-            gemini_api_key: String::new(),
-            groq_api_key: String::new(),
             preferred_source: String::new(),
             source_filter: SourceFilter::Auto,
             hotkeys: HotkeysConfig::default(),
@@ -525,8 +488,6 @@ impl Default for AppSettings {
             active_dancers: Some(vec![DancerKind::Combo.hero_id().to_string()]),
             dancer_positions: std::collections::BTreeMap::new(),
             dancer_pos_x: 1.0,
-            lyrics_offset_ms: 0,
-            lyrics_offsets_by_app: std::collections::BTreeMap::new(),
             music_ai: MusicAiConfig::default(),
             joker_switch: JokerSwitchConfig::default(),
         }
@@ -543,35 +504,6 @@ impl AppSettings {
             PathBuf::from(appdata).join("pulsescope").join("settings.json")
         } else {
             PathBuf::from("pulsescope_settings.json")
-        }
-    }
-
-    pub fn effective_lyrics_offset_ms(&self, app_name: &str) -> i32 {
-        let key = app_name.trim().to_lowercase();
-        if !key.is_empty() {
-            if let Some(&v) = self.lyrics_offsets_by_app.get(&key) {
-                return v.clamp(-3000, 3000);
-            }
-        }
-        self.lyrics_offset_ms.clamp(-3000, 3000)
-    }
-
-    pub fn set_lyrics_offset_for_app(&mut self, app_name: &str, ms: i32) {
-        let clamped = ms.clamp(-3000, 3000);
-        let key = app_name.trim().to_lowercase();
-        if key.is_empty() {
-            self.lyrics_offset_ms = clamped;
-        } else {
-            self.lyrics_offsets_by_app.insert(key, clamped);
-        }
-    }
-
-    pub fn reset_lyrics_offset_for_app(&mut self, app_name: &str) {
-        let key = app_name.trim().to_lowercase();
-        if key.is_empty() {
-            self.lyrics_offset_ms = 0;
-        } else {
-            self.lyrics_offsets_by_app.remove(&key);
         }
     }
 
@@ -593,15 +525,6 @@ impl AppSettings {
         }
         self.fullscreen_autohide = !self.show_in_fullscreen();
         self.dancer_pos_x = self.dancer_pos_x.clamp(0.0, 1.0);
-        self.lyrics_offset_ms = self.lyrics_offset_ms.clamp(-3000, 3000);
-        let mut norm_offsets = std::collections::BTreeMap::new();
-        for (k, v) in std::mem::take(&mut self.lyrics_offsets_by_app) {
-            let nk = k.trim().to_lowercase();
-            if !nk.is_empty() {
-                norm_offsets.insert(nk, v.clamp(-3000, 3000));
-            }
-        }
-        self.lyrics_offsets_by_app = norm_offsets;
         self.music_ai.latency_comp_ms = self.music_ai.latency_comp_ms.clamp(0.0, 120.0);
         self.music_ai.music_speech_gate = self.music_ai.music_speech_gate.clamp(0.05, 0.90);
         self.joker_switch.crossfade_sec = self.joker_switch.crossfade_sec.clamp(0.03, 1.0);
@@ -611,25 +534,16 @@ impl AppSettings {
         self.joker_switch.cam_zoom_strength = self.joker_switch.cam_zoom_strength.clamp(0.0, 1.5);
     }
 
-    /// Exports settings JSON with API keys stripped so files can be shared safely.
+    /// Exports settings JSON safely so files can be shared and backed up.
     pub fn to_export_json(&self) -> io::Result<String> {
-        let mut safe = self.clone();
-        safe.gemini_api_key.clear();
-        safe.groq_api_key.clear();
-        serde_json::to_string_pretty(&safe)
+        serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    /// Imports settings JSON, clamping values and keeping existing local API keys when omitted.
+    /// Imports settings JSON and clamps numeric fields to valid ranges.
     pub fn import_from_json(&self, raw: &str) -> Result<Self, String> {
         let mut imported: Self =
             serde_json::from_str(raw).map_err(|e| format!("неверный JSON: {e}"))?;
-        if imported.gemini_api_key.trim().is_empty() {
-            imported.gemini_api_key.clone_from(&self.gemini_api_key);
-        }
-        if imported.groq_api_key.trim().is_empty() {
-            imported.groq_api_key.clone_from(&self.groq_api_key);
-        }
         imported.sanitize();
         Ok(imported)
     }
@@ -887,10 +801,8 @@ mod tests {
             edge_layout: EdgeLayoutPreset::Left,
             edge_intensity_pct: 120,
             edge_height_px: 30,
-            edge_show_subtitles: false,
             edge_monitor_index: Some(1),
             dock_to_player: true,
-            living_lyrics: true,
             atmosphere_fx: false,
             adaptive_mood: true,
             island_pos: Some((640, 24)),
@@ -903,11 +815,6 @@ mod tests {
             show_media_controls: false,
             fullscreen_autohide: false,
             show_in_fullscreen: Some(true),
-            show_lyrics: true,
-            show_stt: true,
-            stt_provider: SttProvider::Groq,
-            gemini_api_key: "test-key".to_string(),
-            groq_api_key: "test-groq-key".to_string(),
             preferred_source: "Spotify".to_string(),
             source_filter: SourceFilter::MusicOnly,
             hotkeys: HotkeysConfig::default(),
@@ -928,12 +835,6 @@ mod tests {
                 m
             },
             dancer_pos_x: 0.25,
-            lyrics_offset_ms: -200,
-            lyrics_offsets_by_app: {
-                let mut m = std::collections::BTreeMap::new();
-                m.insert("liner".to_string(), 300);
-                m
-            },
             music_ai: MusicAiConfig::default(),
             joker_switch: JokerSwitchConfig::default(),
         };
@@ -942,14 +843,13 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert_eq!(loaded, s);
 
-        let legacy_json = r#"{"mode":"horizon","click_through":true,"skin":"retrocrt","adaptive_pool":"modern","palette":"cyberpunk","speech_capsule":true,"anticipation_timeline":true,"custom_colors":{"stop_a":[1,2,3],"stop_b":[4,5,6],"stop_c":[7,8,9]}}"#;
+        let legacy_json = r#"{"mode":"horizon","click_through":true,"skin":"retrocrt","adaptive_pool":"modern","palette":"cyberpunk","speech_capsule":true,"anticipation_timeline":true,"show_lyrics":true,"show_stt":true,"gemini_api_key":"old","groq_api_key":"old","edge_show_subtitles":true,"lyrics_offset_ms":200,"custom_colors":{"stop_a":[1,2,3],"stop_b":[4,5,6],"stop_c":[7,8,9]}}"#;
         let legacy: AppSettings = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy.mode, VizMode::Bars);
         assert_eq!(legacy.palette, PaletteKind::Mono);
         assert_eq!(legacy.window_form, WindowForm::Card);
         assert_eq!(legacy.active_custom_hero_id, None);
         assert_eq!(legacy.active_dancers, None);
-        assert!(legacy.edge_show_subtitles);
         assert!(!legacy.show_in_fullscreen());
 
         let legacy_fs_on: AppSettings =
@@ -969,47 +869,21 @@ mod tests {
     }
 
     #[test]
-    fn per_app_lyrics_offsets_fallback_and_clamp() {
-        let mut s = AppSettings {
-            lyrics_offset_ms: -200,
-            ..Default::default()
-        };
-        assert_eq!(s.effective_lyrics_offset_ms("Spotify"), -200);
-        s.set_lyrics_offset_for_app("Liner", 450);
-        assert_eq!(s.effective_lyrics_offset_ms("liner"), 450);
-        assert_eq!(s.effective_lyrics_offset_ms("  LINER "), 450);
-        assert_eq!(s.effective_lyrics_offset_ms("Spotify"), -200);
-        s.set_lyrics_offset_for_app("Yandex", 9999);
-        assert_eq!(s.effective_lyrics_offset_ms("yandex"), 3000);
-        s.reset_lyrics_offset_for_app("Liner");
-        assert_eq!(s.effective_lyrics_offset_ms("Liner"), -200);
-    }
-
-    #[test]
-    fn export_strips_api_keys_and_import_preserves_local_keys_and_sanitizes() {
+    fn export_import_roundtrip_sanitizes_values() {
         let local = AppSettings {
-            gemini_api_key: "AIza-local".to_string(),
-            groq_api_key: "gsk_local".to_string(),
             palette: PaletteKind::Ocean,
             opacity_pct: 82,
             ..Default::default()
         };
         let exported = local.to_export_json().unwrap();
-        assert!(!exported.contains("AIza-local"));
-        assert!(!exported.contains("gsk_local"));
-
         let imported = local.import_from_json(&exported).unwrap();
-        assert_eq!(imported.gemini_api_key, "AIza-local");
-        assert_eq!(imported.groq_api_key, "gsk_local");
         assert_eq!(imported.palette, PaletteKind::Ocean);
         assert_eq!(imported.opacity_pct, 82);
 
-        let bad_vals = r#"{"opacity_pct":5,"edge_height_px":200,"lyrics_offsets_by_app":{" Liner ":9000,"":100}}"#;
+        let bad_vals = r#"{"opacity_pct":5,"edge_height_px":200,"gemini_api_key":"ignored"}"#;
         let clamped = local.import_from_json(bad_vals).unwrap();
         assert_eq!(clamped.opacity_pct, 35);
         assert_eq!(clamped.edge_height_px, 56);
-        assert_eq!(clamped.effective_lyrics_offset_ms("liner"), 3000);
-        assert!(!clamped.lyrics_offsets_by_app.contains_key(""));
         assert!(local.import_from_json("{broken").is_err());
     }
 }

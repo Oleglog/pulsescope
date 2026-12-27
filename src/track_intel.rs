@@ -1,4 +1,3 @@
-use crate::lyrics::LyricStructure;
 use crate::theme::MusicAiConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -16,9 +15,6 @@ pub struct TrackGuidance {
     pub known_peak_low_db: Option<f32>,
     pub known_bpm: Option<f32>,
     pub known_bpm_conf: f32,
-    pub in_instrumental: bool,
-    pub instrumental_eta_sec: Option<f32>,
-    pub silero_speech_prob: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -239,18 +235,8 @@ impl TrackMemoryStore {
         }
     }
 
-    pub fn build_guidance(
-        &self,
-        key: &str,
-        pos_ms: u64,
-        lyric_struct: Option<&LyricStructure>,
-        silero_prob: Option<f32>,
-        cfg: &MusicAiConfig,
-    ) -> TrackGuidance {
-        let mut g = TrackGuidance {
-            silero_speech_prob: if cfg.silero_vad { silero_prob } else { None },
-            ..Default::default()
-        };
+    pub fn build_guidance(&self, key: &str, cfg: &MusicAiConfig) -> TrackGuidance {
+        let mut g = TrackGuidance::default();
 
         if cfg.track_memory {
             if let Some(e) = self.tracks.get(key) {
@@ -266,14 +252,6 @@ impl TrackMemoryStore {
                         g.known_bpm_conf = e.bpm_confidence.clamp(0.0, 1.0);
                     }
                 }
-            }
-        }
-
-        if cfg.lrclib_structure {
-            if let Some(ls) = lyric_struct.filter(|l| l.has_synced && l.track_key == key) {
-                let m = ls.moment_at(pos_ms);
-                g.in_instrumental = m.in_instrumental;
-                g.instrumental_eta_sec = m.instrumental_eta_sec;
             }
         }
 
@@ -334,7 +312,7 @@ mod tests {
         store.on_track_started(&key, "DJ", "Banger", 180_000);
 
         let cfg = MusicAiConfig::default();
-        let g = store.build_guidance(&key, 10_000, None, None, &cfg);
+        let g = store.build_guidance(&key, &cfg);
         assert!(g.known_peak_db.is_some_and(|db| (db + 6.0).abs() < 0.5));
         assert!(g.known_peak_low_db.is_some_and(|db| (db + 8.0).abs() < 0.5));
         assert!(g.known_bpm.is_some_and(|b| (b - 140.0).abs() < 1.0));

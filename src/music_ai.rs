@@ -63,8 +63,6 @@ pub struct MusicTelemetry {
     pub chord_change: f32,
     pub motion_scale: f32,
     pub side_ratio: f32,
-    pub in_instrumental: bool,
-    pub instrumental_eta_sec: Option<f32>,
 }
 
 impl Default for MusicTelemetry {
@@ -102,8 +100,6 @@ impl Default for MusicTelemetry {
             chord_change: 0.0,
             motion_scale: 1.0,
             side_ratio: 0.0,
-            in_instrumental: false,
-            instrumental_eta_sec: None,
         }
     }
 }
@@ -1132,8 +1128,6 @@ impl MusicAi {
                 chord_change: (self.chord_change * 0.2).clamp(0.0, 1.0),
                 motion_scale: 1.0,
                 side_ratio: self.side_ratio,
-                in_instrumental: self.guidance.in_instrumental,
-                instrumental_eta_sec: self.guidance.instrumental_eta_sec,
                 ..Default::default()
             }
         } else {
@@ -1170,8 +1164,6 @@ impl MusicAi {
                 chord_change: self.chord_change.clamp(0.0, 1.0),
                 motion_scale: 1.0,
                 side_ratio: self.side_ratio,
-                in_instrumental: self.guidance.in_instrumental,
-                instrumental_eta_sec: self.guidance.instrumental_eta_sec,
             }
         };
         self.clear_pending();
@@ -1774,44 +1766,18 @@ impl MusicAi {
             * (onset_rate / 3.0).clamp(0.0, 1.0);
         let base_conf = (0.42 * sub_cue + 0.34 * rhythm_cue + 0.24 * tonal_cue + 0.22 * perc_cue)
             .clamp(0.0, 1.0);
-        let mut looks_like_speech = self.sub_ratio_smooth < 0.04
+        let looks_like_speech = self.sub_ratio_smooth < 0.04
             && rhythm_cue < 0.28
             && self.vocal_mod_index > 0.20
             && self.chroma_conc_smooth < 0.48
             && self.side_ratio < 0.28;
-        let silero = self.guidance.silero_speech_prob;
-        let mut raw_music_conf = if !music_active {
+        let raw_music_conf = if !music_active {
             0.0
+        } else if looks_like_speech {
+            (base_conf * 0.30).min(0.22)
         } else {
-            if let Some(sp) = silero {
-                if sp >= 0.58
-                    && self.sub_ratio_smooth < 0.06
-                    && rhythm_cue < 0.34
-                    && self.perc_ratio_smooth < 0.42
-                    && self.side_ratio < 0.30
-                {
-                    looks_like_speech = true;
-                }
-            }
-            if looks_like_speech {
-                if silero.is_some_and(|sp| sp >= 0.58) {
-                    (base_conf * 0.22).min(0.16)
-                } else {
-                    (base_conf * 0.30).min(0.22)
-                }
-            } else {
-                base_conf
-            }
+            base_conf
         };
-        if let Some(sp) = silero {
-            if sp < 0.25
-                && music_active
-                && !looks_like_speech
-                && (sub_cue > 0.18 || rhythm_cue > 0.25 || tonal_cue > 0.35)
-            {
-                raw_music_conf = (raw_music_conf + 0.12).min(1.0);
-            }
-        }
         let conf_k = 1.0 - (-hop_dt / 0.22).exp();
         self.music_confidence += (raw_music_conf - self.music_confidence) * conf_k;
 
@@ -2887,47 +2853,6 @@ mod tests {
         assert!(
             !last_sil.pre_drop_armed,
             "expected pre_drop_armed cleared on paused silence"
-        );
-    }
-
-    #[test]
-    fn silero_vad_suppresses_pure_speech_but_preserves_singing_over_beat() {
-        let sr = 48_000u32;
-        let mut seed = 0x517E_2026u32;
-        let n = (sr as f32 * 3.0) as usize;
-        let mut speech = vec![0.0f32; n];
-        for (i, slot) in speech.iter_mut().enumerate() {
-            let t = i as f32 / sr as f32;
-            // Irregular syllabic modulation across vocal formants (no sub-bass or metronomic pulse).
-            let env = (0.10 + 0.90 * (TAU * 3.7 * t).sin().max(0.0).powf(2.0))
-                * (0.45 + 0.55 * (TAU * 1.3 * t + 0.6).sin().max(0.0));
-            let mut formant = 0.0f32;
-            for f in [360.0f32, 610.0, 940.0, 1_310.0, 1_780.0, 2_290.0] {
-                formant += (TAU * f * t + lcg_noise(&mut seed) * 0.25).sin() * 0.12;
-            }
-            *slot = (formant * env * 0.55).clamp(-1.0, 1.0);
-        }
-
-        let mut ai_speech = MusicAi::new();
-        ai_speech.set_guidance(TrackGuidance {
-            silero_speech_prob: Some(0.90),
-            ..Default::default()
-        });
-        let sp_frames = feed_signal_raw(&mut ai_speech, &speech, sr);
-        let sp_conf = sp_frames.last().unwrap().music_confidence;
-        assert!(sp_conf < 0.20, "expected Silero pure speech conf < 0.20, got {sp_conf}");
-
-        let phonk = render_phonk_loop(sr, 3.0, 132.0);
-        let mut ai_sing = MusicAi::new();
-        ai_sing.set_guidance(TrackGuidance {
-            silero_speech_prob: Some(0.90),
-            ..Default::default()
-        });
-        let sing_frames = feed_signal_raw(&mut ai_sing, &phonk, sr);
-        let sing_conf = sing_frames.last().unwrap().music_confidence;
-        assert!(
-            sing_conf > 0.45,
-            "expected singing over beat preserved > 0.45, got {sing_conf}"
         );
     }
 
