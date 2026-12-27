@@ -46,8 +46,6 @@ pub(super) enum HoverTarget {
     OffsetReset,
     OffsetChip(usize),
     LyricsClearCacheBtn,
-    EdgeSubToggle,
-    EdgeGotoBtn,
     Form(usize),
     ResetIslandBtn,
     EdgePreset(usize),
@@ -228,11 +226,8 @@ pub(super) fn hit_hover(
                     return HoverTarget::LyricsClearCacheBtn;
                 }
             }
-            if lay.tog_edge_sub_tab3.contains(x, y) {
-                return HoverTarget::EdgeSubToggle;
-            }
-            if lay.edge_goto_btn.contains(x, y) {
-                return HoverTarget::EdgeGotoBtn;
+            if lay.tog_edge_subtitles.contains(x, y) {
+                return HoverTarget::Toggle(22);
             }
         }
         4 => {
@@ -300,9 +295,6 @@ pub(super) fn hit_hover(
                 }
                 if lay.edge_h_slider.contains(x, y) {
                     return HoverTarget::EdgeHeightSlider;
-                }
-                if lay.tog_edge_subtitles.contains(x, y) {
-                    return HoverTarget::Toggle(22);
                 }
                 if lay.edge_mon_box.contains(x, y) {
                     return HoverTarget::EdgeMonBox;
@@ -459,8 +451,8 @@ pub(super) struct TabLayout {
     pub(super) lyrics_status_rc: BoxRc,
     pub(super) lyrics_clear_cache_btn: BoxRc,
     pub(super) edge_sub_card: BoxRc,
-    pub(super) tog_edge_sub_tab3: BoxRc,
-    pub(super) edge_goto_btn: BoxRc,
+    pub(super) tog_edge_subtitles: BoxRc,
+    pub(super) edge_sub_desc_rc: BoxRc,
     pub(super) lyrics_preview_card: BoxRc,
     // Tab 4: Window & Forms (2-column Bento top + full-width spatial/EdgeAura bottom)
     pub(super) source_card: BoxRc,
@@ -492,7 +484,6 @@ pub(super) struct TabLayout {
     pub(super) edge_int_slider: BoxRc,
     pub(super) edge_h_lbl_rc: BoxRc,
     pub(super) edge_h_slider: BoxRc,
-    pub(super) tog_edge_subtitles: BoxRc,
     pub(super) edge_mon_box: BoxRc,
     // Tab 5: Hotkeys
     pub(super) hk_top_card: BoxRc,
@@ -737,10 +728,9 @@ impl TabLayout {
         let lyrics_status_rc = BoxRc { l: mx, t: lst_y, r: mr - clr_w - gap, b: lst_y + s(24) };
         let lyrics_clear_cache_btn = BoxRc { l: mr - clr_w, t: lst_y, r: mr, b: lst_y + s(24) };
 
-        let edge_sub_card = BoxRc { l: pad, t: lyrics_card.b + s(12), r: pad + inner, b: lyrics_card.b + s(66) };
-        let goto_w = s(106);
-        let tog_edge_sub_tab3 = BoxRc { l: mx, t: edge_sub_card.t + s(12), r: mr - goto_w - gap, b: edge_sub_card.b - s(12) };
-        let edge_goto_btn = BoxRc { l: mr - goto_w, t: edge_sub_card.t + s(12), r: mr, b: edge_sub_card.b - s(12) };
+        let edge_sub_card = BoxRc { l: pad, t: lyrics_card.b + s(12), r: pad + inner, b: lyrics_card.b + s(74) };
+        let tog_edge_subtitles = BoxRc { l: mx, t: edge_sub_card.t + s(10), r: mr, b: edge_sub_card.t + s(34) };
+        let edge_sub_desc_rc = BoxRc { l: mx, t: tog_edge_subtitles.b + s(2), r: mr, b: edge_sub_card.b - s(8) };
         let lp_t = edge_sub_card.b + s(12);
         let lp_h = (h - lp_t - bottom_pad).clamp(s(90), s(240));
         let lyrics_preview_card = BoxRc { l: pad, t: lp_t, r: pad + inner, b: lp_t + lp_h };
@@ -830,8 +820,7 @@ impl TabLayout {
         let edge_h_lbl_rc = BoxRc { l: mx + hw + gap, t: sl_lbl_y, r: mr, b: sl_lbl_y + s(16) };
         let edge_h_slider = BoxRc { l: mx + hw + gap, t: edge_h_lbl_rc.b + s(2), r: mr, b: edge_h_lbl_rc.b + s(26) };
         let eb_y = edge_int_slider.b + s(6);
-        let tog_edge_subtitles = BoxRc { l: mx, t: eb_y, r: mx + hw, b: eb_y + s(28) };
-        let edge_mon_box = BoxRc { l: mx + hw + gap, t: eb_y, r: mr, b: eb_y + s(28) };
+        let edge_mon_box = BoxRc { l: mx, t: eb_y, r: mr, b: eb_y + s(28) };
 
         // Tab 5: Hotkeys — rows stretch gently when window is taller
         let hk_top_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(114) };
@@ -946,8 +935,8 @@ impl TabLayout {
             lyrics_status_rc,
             lyrics_clear_cache_btn,
             edge_sub_card,
-            tog_edge_sub_tab3,
-            edge_goto_btn,
+            tog_edge_subtitles,
+            edge_sub_desc_rc,
             lyrics_preview_card,
             source_card,
             source_presets,
@@ -978,7 +967,6 @@ impl TabLayout {
             edge_int_slider,
             edge_h_lbl_rc,
             edge_h_slider,
-            tog_edge_subtitles,
             edge_mon_box,
             hk_top_card,
             tog_hk_global,

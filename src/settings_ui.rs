@@ -910,8 +910,6 @@ fn target_rect(lay: &TabLayout, target: HoverTarget) -> Option<BoxRc> {
         HoverTarget::OffsetReset => Some(lay.offset_box),
         HoverTarget::OffsetChip(i) => lay.offset_chips.get(i).copied(),
         HoverTarget::LyricsClearCacheBtn => Some(lay.lyrics_clear_cache_btn),
-        HoverTarget::EdgeSubToggle => Some(lay.tog_edge_sub_tab3),
-        HoverTarget::EdgeGotoBtn => Some(lay.edge_goto_btn),
         HoverTarget::Form(i) => lay.forms.get(i).copied(),
         HoverTarget::ResetIslandBtn => Some(lay.reset_island_btn),
         HoverTarget::EdgePreset(i) => lay.edge_presets.get(i).copied(),
@@ -981,8 +979,7 @@ fn focus_targets_for_tab(cur: &SettingsState, settings: &crate::theme::AppSettin
                 v.push(HoverTarget::OffsetPlus);
                 v.push(HoverTarget::LyricsClearCacheBtn);
             }
-            v.push(HoverTarget::EdgeSubToggle);
-            v.push(HoverTarget::EdgeGotoBtn);
+            v.push(HoverTarget::Toggle(22));
         }
         4 => {
             for i in 0..3 { v.push(HoverTarget::SourcePreset(i)); }
@@ -1003,7 +1000,6 @@ fn focus_targets_for_tab(cur: &SettingsState, settings: &crate::theme::AppSettin
                     for i in 0..3 { v.push(HoverTarget::EdgePreset(i)); }
                     v.push(HoverTarget::EdgeIntSlider);
                     v.push(HoverTarget::EdgeHeightSlider);
-                    v.push(HoverTarget::Toggle(22));
                     v.push(HoverTarget::EdgeMonBox);
                 }
             }
@@ -1712,16 +1708,10 @@ unsafe fn present_settings() {
                     fill_round(buf, uw, uh, lay.lyrics_clear_cache_btn, ccf, if cur.hover == HoverTarget::LyricsClearCacheBtn { BORDER_RIM } else { BORDER }, sc(7));
                 }
 
-                // EdgeAura subtitles card (direct toggle + link to Tab 4)
+                // EdgeAura subtitles card (single canonical toggle lives in Text tab)
                 fill_round(buf, uw, uh, lay.edge_sub_card, CARD_BG, BORDER, sc(12));
-                if cur.hover == HoverTarget::EdgeSubToggle || cur.pressed == HoverTarget::EdgeSubToggle {
-                    let pad_x = scale(5, cur.dpi);
-                    let hrc = BoxRc { l: lay.tog_edge_sub_tab3.l - pad_x, t: lay.tog_edge_sub_tab3.t, r: lay.tog_edge_sub_tab3.r + pad_x, b: lay.tog_edge_sub_tab3.b };
-                    fill_round(buf, uw, uh, hrc, (24, 24, 30), BORDER_SOFT_COL, sc(7));
-                }
-                draw_toggle_anim(buf, uw, uh, lay.tog_edge_sub_tab3, cur.tog_anim[22], cur.dpi);
-                let gfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::EdgeGotoBtn, &cur);
-                fill_round(buf, uw, uh, lay.edge_goto_btn, gfill, if cur.hover == HoverTarget::EdgeGotoBtn { BORDER_RIM } else { BORDER }, sc(7));
+                draw_toggle_hover(buf, uw, uh, lay.tog_edge_subtitles, 22, &cur, cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_edge_subtitles, cur.tog_anim[22], cur.dpi);
 
                 // Live lyrics status & preview card (fills lower area meaningfully)
                 fill_round(buf, uw, uh, lay.lyrics_preview_card, CARD_BG, BORDER, sc(12));
@@ -1847,8 +1837,6 @@ unsafe fn present_settings() {
                             let kr = if active { sc(9) } else { sc(7) };
                             fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, BORDER_RIM);
                         }
-                        draw_toggle_hover(buf, uw, uh, lay.tog_edge_subtitles, 22, &cur, cur.dpi);
-                        draw_toggle_anim(buf, uw, uh, lay.tog_edge_subtitles, cur.tog_anim[22], cur.dpi);
                         let mfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::EdgeMonBox, &cur);
                         fill_round(buf, uw, uh, lay.edge_mon_box, mfill, if cur.hover == HoverTarget::EdgeMonBox { BORDER_RIM } else { BORDER }, sc(8));
                     }
@@ -2440,8 +2428,13 @@ unsafe fn present_settings() {
                     draw_text(surf.dc, cur.font_small, "Очистить кэш", lay.lyrics_clear_cache_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                 }
 
-                draw_text(surf.dc, cur.font_reg, "Субтитры в Кромке", RECT { left: lay.tog_edge_sub_tab3.l, top: lay.tog_edge_sub_tab3.t, right: lay.tog_edge_sub_tab3.r - scale(44, cur.dpi), bottom: lay.tog_edge_sub_tab3.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
-                draw_text(surf.dc, cur.font_small, "В «Окно» →", lay.edge_goto_btn.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+                draw_text(surf.dc, cur.font_reg, "Субтитры в Кромке", RECT { left: lay.tog_edge_subtitles.l, top: lay.tog_edge_subtitles.t, right: lay.tog_edge_subtitles.r - scale(48, cur.dpi), bottom: lay.tog_edge_subtitles.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                let edge_sub_desc = if settings.show_lyrics {
+                    "Удобно отключать в играх, оставляя ленту Кромки"
+                } else {
+                    "Включите «Текст треков» выше, чтобы субтитры работали"
+                };
+                draw_text(surf.dc, cur.font_small, edge_sub_desc, lay.edge_sub_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
 
                 // Preview card content
                 let lp = lay.lyrics_preview_card;
@@ -2525,7 +2518,6 @@ unsafe fn present_settings() {
                         draw_text(surf.dc, cur.font_small, &int_lbl, lay.edge_int_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
                         let h_lbl = format!("Высота кромки: {} px", settings.edge_height_px);
                         draw_text(surf.dc, cur.font_small, &h_lbl, lay.edge_h_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
-                        draw_text(surf.dc, cur.font_small, "Субтитры в Кромке", RECT { left: lay.tog_edge_subtitles.l, top: lay.tog_edge_subtitles.t, right: lay.tog_edge_subtitles.r - scale(42, cur.dpi), bottom: lay.tog_edge_subtitles.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                         let mon_lbl = ui::edge_monitor_label();
                         draw_text(surf.dc, cur.font_small, &mon_lbl, lay.edge_mon_box.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                     }
@@ -3244,11 +3236,7 @@ unsafe fn activate_target(hwnd: HWND, target: HoverTarget) {
             let _ = ui::clear_lyrics_cache();
             sync_settings_ui();
         }
-        HoverTarget::EdgeSubToggle => {
-            ui::set_edge_show_subtitles(!settings.edge_show_subtitles);
-            sync_settings_ui();
-        }
-        HoverTarget::EdgeGotoBtn | HoverTarget::HkFsLink => {
+        HoverTarget::HkFsLink => {
             let mut c = st();
             if c.active_tab == 6 {
                 set_backup_status(String::new());
@@ -4408,10 +4396,8 @@ mod tests {
         assert_eq!(hit_hover(&lay3, 3, all_off, w, h3, ocx, ocy), HoverTarget::None);
         let (ccx, ccy) = center(lay3.lyrics_clear_cache_btn);
         assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ccx, ccy), HoverTarget::LyricsClearCacheBtn);
-        let (esx, esy) = center(lay3.tog_edge_sub_tab3);
-        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, esx, esy), HoverTarget::EdgeSubToggle);
-        let (egx, egy) = center(lay3.edge_goto_btn);
-        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, egx, egy), HoverTarget::EdgeGotoBtn);
+        let (esx, esy) = center(lay3.tog_edge_subtitles);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, esx, esy), HoverTarget::Toggle(22));
 
         let (h4, lay4) = lay_for(4);
         let (fmx, fmy) = center(lay4.forms[2]);
@@ -4545,7 +4531,8 @@ mod tests {
                     ("offset_chip2", lay.offset_chips[2]),
                     ("lyrics_status", lay.lyrics_status_rc),
                     ("lyrics_clear", lay.lyrics_clear_cache_btn),
-                    ("edge_goto", lay.edge_goto_btn),
+                    ("tog_edge_subtitles", lay.tog_edge_subtitles),
+                    ("edge_sub_desc", lay.edge_sub_desc_rc),
                 ];
                 for (n, r) in tab3 {
                     assert_in_bounds(r, w, h, n);
@@ -4575,7 +4562,6 @@ mod tests {
                     ("edge_int_sl", lay.edge_int_slider),
                     ("edge_h_lbl", lay.edge_h_lbl_rc),
                     ("edge_h_sl", lay.edge_h_slider),
-                    ("tog_edge_subtitles", lay.tog_edge_subtitles),
                     ("edge_mon_box", lay.edge_mon_box),
                     ("tog_mini", lay.tog_mini),
                     ("tog_top", lay.tog_topmost),
