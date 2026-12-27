@@ -2004,6 +2004,7 @@ unsafe fn draw_volume_hud_overlay(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cursor_hover_state(
     hwnd: HWND,
     hover_anim: f32,

@@ -715,6 +715,7 @@ fn draw_edge_preview(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_card_preview(
     buf: &mut [u32],
     w: usize,
