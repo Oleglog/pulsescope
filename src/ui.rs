@@ -882,7 +882,7 @@ pub fn set_window_form(form: WindowForm) {
     let hwnd = main_hwnd();
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
-    let glow_pad = (14.0 * scale_f).ceil() as i32;
+    let glow_pad = (26.0 * scale_f).ceil() as i32;
     let (_, mon_w) = monitor_work_and_width(hwnd);
     with_state(|s| {
         let prev_form = s.settings.window_form;
@@ -946,7 +946,8 @@ pub fn set_window_form(form: WindowForm) {
         }
         s.morph_canvas_clean = false;
         s.form_morph = if let Some(from) = snap {
-            compute_morph_union(from.rect, to_rect, glow_pad).map(|union_rc| FormMorph {
+            compute_morph_union_for_pair(prev_form, form, from.rect, to_rect, glow_pad).map(
+                |union_rc| FormMorph {
                 from_form: prev_form,
                 to_form: form,
                 from_rect: from.rect,
@@ -4591,12 +4592,15 @@ unsafe fn present_morph_composite(
     let dst_slice = std::slice::from_raw_parts_mut(canvas.bits, cw * ch);
     let src_full = std::slice::from_raw_parts(src.bits, sw * sh);
     let to_pixels = &src_full[crop_y0 * sw..(crop_y0 + crop_h) * sw];
-    let rect = morph.sample_rect();
     let args = MorphCompositeArgs {
         canvas_origin: (ux, uy),
         canvas_size: (cw, ch),
-        rect,
+        from_form: morph.from_form,
+        to_form: morph.to_form,
+        from_rect: morph.from_rect,
+        to_rect: morph.to_rect,
         t: morph.progress(),
+        bass: state.analyzer.bass,
         glow_pad: morph.glow_pad,
         from_pixels: &morph.from_pixels,
         from_size: morph.from_size,
@@ -4604,8 +4608,9 @@ unsafe fn present_morph_composite(
         to_pixels,
         to_size: (sw, crop_h),
         to_is_edge,
-        accent: pal.stop_a,
-        accent2: pal.stop_c,
+        stop_a: pal.stop_a,
+        stop_b: pal.stop_b,
+        stop_c: pal.stop_c,
         scale_f,
     };
     let dirty = composite_morph_frame(dst_slice, &mut morph.prev_dirty, &args);
