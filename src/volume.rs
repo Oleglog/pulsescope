@@ -1,5 +1,7 @@
 use crate::media::process_friendly_app;
-use crate::player_volume::{DirectOutcome, DirectSource, DirectVolumeDriver};
+use crate::player_volume::{
+    should_arm_minimized, DirectOutcome, DirectSource, DirectVolumeDriver,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
@@ -525,6 +527,61 @@ fn apply_volume_cmd(
             let base_lvl = last.map(|s| clamp_volume(s.level)).unwrap_or(0.0);
             match cmd_set {
                 Some(want) => {
+                    if should_arm_minimized(want, base_lvl) {
+                        // Pre-attenuate per-app mixer BEFORE raising internal slider to 100% (zero spike)
+                        let prev_mixer =
+                            read_app_mixer(handles, target_pid, target_app, name_cache)
+                                .unwrap_or((1.0, false));
+                        let safe_ratio = clamp_volume(want);
+                        if set_app_mixer(
+                            handles,
+                            target_pid,
+                            target_app,
+                            name_cache,
+                            Some(safe_ratio),
+                            false,
+                        ) {
+                            if let Some(armed) =
+                                direct.arm_minimized_to_max(target_pid, target_app)
+                            {
+                                let final_ratio =
+                                    clamp_volume(safe_ratio / armed.level.max(0.01));
+                                if (final_ratio - safe_ratio).abs() > 0.005 {
+                                    let _ = set_app_mixer(
+                                        handles,
+                                        target_pid,
+                                        target_app,
+                                        name_cache,
+                                        Some(final_ratio),
+                                        false,
+                                    );
+                                }
+                                if final_ratio < 0.999 {
+                                    mixer_trimmed.insert(app_key);
+                                } else {
+                                    mixer_trimmed.remove(&app_key);
+                                }
+                                let eff = clamp_volume(armed.level * final_ratio);
+                                backend.store(
+                                    VolumeBackend::PlayerMinimizedMixer as u8,
+                                    Ordering::Release,
+                                );
+                                if cmd_seq.load(Ordering::Acquire) == applied_seq {
+                                    level_bits.store(eff.to_bits(), Ordering::Release);
+                                    muted_out.store(false, Ordering::Release);
+                                }
+                                return true;
+                            }
+                            let _ = set_app_mixer(
+                                handles,
+                                target_pid,
+                                target_app,
+                                name_cache,
+                                Some(prev_mixer.0),
+                                prev_mixer.1,
+                            );
+                        }
+                    }
                     if let Some((ratio, eff, capped)) = compute_minimized_mixer(want, base_lvl) {
                         let want_mute = want <= 0.001;
                         if set_app_mixer(

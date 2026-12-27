@@ -20,8 +20,10 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowPlacement, GetWindowRect,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WINDOWPLACEMENT, WM_GETOBJECT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_USER,
+    PostMessageW, SendMessageTimeoutW, SetWindowPlacement, SetWindowPos, ShowWindow, HWND_BOTTOM,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_USER,
 };
 
 const OBJID_CLIENT: isize = -4;
@@ -49,6 +51,7 @@ const UIA_CACHE_TTL: Duration = Duration::from_secs(120);
 const UIA_MISS_COOLDOWN: Duration = Duration::from_millis(2_000);
 const UIA_STALE_COOLDOWN: Duration = Duration::from_millis(400);
 const RANGE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+const ARM_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 const WAKE_COOLDOWN: Duration = Duration::from_secs(30);
 const ZERO_DEBOUNCE_NEEDED: u8 = 2;
 
@@ -99,6 +102,7 @@ pub struct DirectVolumeDriver {
     range_fail_until: HashMap<String, Instant>,
     click_confirmed: HashMap<String, bool>,
     minimized_click_blocked: HashMap<String, bool>,
+    arm_fail_until: HashMap<String, Instant>,
     last_known: HashMap<String, DirectState>,
     pending_zero_streak: HashMap<String, u8>,
     last_wake: HashMap<isize, Instant>,
@@ -117,6 +121,7 @@ impl DirectVolumeDriver {
             range_fail_until: HashMap::new(),
             click_confirmed: HashMap::new(),
             minimized_click_blocked: HashMap::new(),
+            arm_fail_until: HashMap::new(),
             last_known: HashMap::new(),
             pending_zero_streak: HashMap::new(),
             last_wake: HashMap::new(),
@@ -151,6 +156,85 @@ impl DirectVolumeDriver {
         self.cached.as_ref().is_some_and(|c| {
             c.app_name.eq_ignore_ascii_case(app_name) && is_hwnd_iconic_or_hidden(c.hwnd)
         })
+    }
+
+    /// Briefly restores a taskbar-minimized player behind all windows (no focus steal),
+    /// raises its internal slider to max, and immediately re-minimizes it preserving placement.
+    /// Callers MUST attenuate per-app WASAPI mixer FIRST so audio never spikes.
+    pub fn arm_minimized_to_max(
+        &mut self,
+        target_pid: Option<u32>,
+        app_name: &str,
+    ) -> Option<DirectState> {
+        let app_key = app_name.trim().to_ascii_lowercase();
+        if self
+            .arm_fail_until
+            .get(&app_key)
+            .is_some_and(|t| t.elapsed() < ARM_RETRY_COOLDOWN)
+        {
+            return None;
+        }
+        let (hwnd, min_v, max_v, range, slider) = self
+            .ensure_target(target_pid, app_name, true)
+            .map(|t| (t.hwnd, t.min, t.max, t.range.clone(), t.slider.clone()))?;
+        unsafe {
+            // Only temporarily un-minimize taskbar-minimized windows; never force-show tray-hidden apps
+            if IsWindow(hwnd) == 0 || IsIconic(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+                return None;
+            }
+            let mut orig_wp: WINDOWPLACEMENT = std::mem::zeroed();
+            orig_wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut orig_wp) == 0 {
+                return None;
+            }
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            thread::sleep(Duration::from_millis(80));
+            let mut final_lvl: Option<f32> = None;
+            for frac in [0.99f32, 0.96f32] {
+                if click_slider_background(hwnd, &slider, frac) {
+                    for _ in 0..8 {
+                        thread::sleep(Duration::from_millis(30));
+                        if let Some(after) = read_range_norm(&range, min_v, max_v) {
+                            if after >= 0.90 {
+                                final_lvl = Some(after);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if final_lvl.is_some() {
+                    break;
+                }
+            }
+            let mut restore_wp = orig_wp;
+            restore_wp.showCmd = SW_SHOWMINNOACTIVE as u32;
+            let _ = SetWindowPlacement(hwnd, &restore_wp);
+
+            if let Some(lvl) = final_lvl {
+                let st = DirectState {
+                    level: lvl,
+                    muted: false,
+                    source: DirectSource::Ui,
+                };
+                self.last_nonzero.insert(hwnd as isize, lvl);
+                self.last_known.insert(app_key.clone(), st);
+                self.pending_zero_streak.remove(&app_key);
+                self.arm_fail_until.remove(&app_key);
+                Some(st)
+            } else {
+                self.arm_fail_until.insert(app_key, Instant::now());
+                None
+            }
+        }
     }
 
     pub fn read(&mut self, target_pid: Option<u32>, app_name: &str) -> DirectOutcome {
@@ -864,6 +948,10 @@ pub fn is_direct_only_player(app_name: &str) -> bool {
         || is_winamp_ipc_candidate(app_name)
 }
 
+pub fn should_arm_minimized(want: f32, base_internal: f32) -> bool {
+    clamp_volume(want) > clamp_volume(base_internal) + 0.005 && clamp_volume(base_internal) < 0.96
+}
+
 pub fn should_debounce_zero_drop(
     prev: Option<DirectState>,
     next: DirectState,
@@ -1442,6 +1530,12 @@ mod tests {
             resolve_iconic_client_point(5000, 5000, (1100, 705), (-32000, -32000), (451, 91)),
             None
         );
+
+        assert!(should_arm_minimized(0.30, 0.26));
+        assert!(should_arm_minimized(0.20, 0.0));
+        assert!(!should_arm_minimized(0.20, 0.26));
+        assert!(!should_arm_minimized(0.26, 0.26));
+        assert!(!should_arm_minimized(1.0, 0.98));
     }
 
     #[test]
