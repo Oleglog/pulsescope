@@ -614,15 +614,25 @@ fn draw_edge_preview(
     } = p;
     fill_round(buf, w, h, rc, BG_TOP, BORDER, scale(8, dpi) as f32);
     let h_frac = ((height_px as f32 - 12.0) / 44.0).clamp(0.0, 1.0);
-    let ribbon_h = ((rc.h() as f32 * (0.34 + h_frac * 0.48)).round() as i32).clamp(scale(14, dpi), rc.h() - scale(4, dpi));
-    let rib_t = (rc.b - 1 - ribbon_h).max(rc.t + 2);
-    let int_k = (intensity_pct as f32 / 100.0).clamp(0.2, 1.6);
-    for y in rib_t..(rc.b - 1) {
-        let tf = ((y - rib_t) as f32 / ribbon_h.max(1) as f32).clamp(0.0, 1.0);
-        let alpha = (tf * tf * 0.48 * int_k).clamp(0.0, 0.85);
-        for x in (rc.l + 2)..(rc.r - 2) {
-            let u = (x - rc.l) as f32 / rc.w().max(1) as f32;
-            let col = pal.sample_color_with_custom(custom, u, 0.78, 0.5);
+    let max_rib_h = ((rc.h() as f32 * (0.38 + h_frac * 0.48)).round() as i32).clamp(scale(14, dpi), rc.h() - scale(4, dpi));
+    let rib_t = (rc.b - 1 - max_rib_h).max(rc.t + 2);
+    let gain = (intensity_pct as f32 / 100.0).clamp(0.2, 1.6);
+    let dyn_k = 0.42 + 0.58 * gain;
+    let alpha_k = 0.46 + 0.54 * (gain / (0.64 + 0.36 * gain));
+    for x in (rc.l + 2)..(rc.r - 2) {
+        let u = (x - rc.l) as f32 / rc.w().max(1) as f32;
+        let sym = (u - 0.5).abs() * 2.0;
+        let dome = (1.0 - sym * sym * 0.55).max(0.28);
+        let wave = 1.0 / (1.0 + ((sym - 0.62) * 5.2).powi(2));
+        let raw_e = (0.22 + (0.95 * dome + 0.62 * wave) * dyn_k).max(0.0);
+        let inten = raw_e / (1.0 + raw_e);
+        let col_h = ((max_rib_h as f32 * (0.50 + inten * 0.50)).round() as i32).max(scale(6, dpi));
+        let col_t = (rc.b - 1 - col_h).max(rc.t + 2);
+        let col = pal.sample_color_with_custom(custom, u, 0.78, 0.5);
+        for y in col_t..(rc.b - 1) {
+            let tf = ((y - col_t) as f32 / col_h.max(1) as f32).clamp(0.0, 1.0);
+            let fall = 0.5 * tf * (1.0 + tf);
+            let alpha = (fall * inten * alpha_k * 1.08).clamp(0.0, 0.90);
             blend_px(buf, w, h, x, y, col, alpha);
         }
     }

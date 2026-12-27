@@ -803,23 +803,35 @@ pub fn draw_edge_aura_progress_bar(
 }
 
 /// Vibrant Edge Aura ribbon anchored above the taskbar (programmatic Ambilight).
+/// Uses soft-saturation and per-column vertical reach so heavy bass never clips into a flat band.
 pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_>) {
     if w == 0 || h == 0 || buf.len() < w * h {
         return;
     }
     let wf = w as f32;
     let hf = h as f32;
-    let pulse = (0.68
-        + ctx.bass * 0.48
-        + ctx.ai.kick_pulse * 0.28
-        + ctx.ai.drop * 0.35
-        + ctx.ai.drop_flash * 0.45)
-        .clamp(0.0, 1.25);
+    let pulse_raw = ctx.bass * 0.62
+        + ctx.ai.kick_pulse * 0.45
+        + ctx.ai.drop * 0.45
+        + ctx.ai.drop_flash * 0.55;
+    let pulse = pulse_raw / (1.0 + pulse_raw * 0.45);
+    let kick_p = ctx.ai.kick_pulse.clamp(0.0, 1.0);
+    let has_wave = kick_p > 0.02;
+    let wave_pos = (1.0 - kick_p).powf(0.65) * 1.12;
+    let wave_env = if has_wave {
+        kick_p * (1.0 - kick_p) * 3.6
+    } else {
+        0.0
+    };
+    let snare_r = ctx.ai.snare_ripple.clamp(0.0, 1.4);
+    let hihat_r = ctx.ai.hihat_roll.clamp(0.0, 1.0);
     let dur = ctx.ai.track_dur_ms.max(1) as f32;
     let play_u = (ctx.ai.track_pos_ms as f32 / dur).clamp(0.0, 1.0);
     let pal = ctx.palette.colors_with_custom(ctx.custom_colors);
     let feather = 0.085;
     let gain = ctx.edge_intensity.clamp(0.2, 1.6);
+    let dyn_k = 0.42 + 0.58 * gain;
+    let alpha_k = 0.46 + 0.54 * (gain / (0.64 + 0.36 * gain));
 
     static SIN256: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     let sin_lut = SIN256.get_or_init(|| {
@@ -836,155 +848,201 @@ pub fn draw_edge_aura(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'_
 
     thread_local! {
         static COL_INTEN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COL_TOP: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COL_INV_R: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
         static COL_R: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
         static COL_G: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
         static COL_B: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-        static ROW_CACHE: std::cell::RefCell<Vec<(u32, u32, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    let gain_q8 = (gain * 256.0) as u32;
+    let gain_q8 = (alpha_k * 1.08 * 256.0) as u32;
     COL_INTEN.with(|ci_cell| {
-        COL_R.with(|cr_cell| {
-            COL_G.with(|cg_cell| {
-                COL_B.with(|cb_cell| {
-                    ROW_CACHE.with(|row_cell| {
-                        let mut c_inten = ci_cell.borrow_mut();
-                        let mut c_r = cr_cell.borrow_mut();
-                        let mut c_g = cg_cell.borrow_mut();
-                        let mut c_b = cb_cell.borrow_mut();
-                        c_inten.clear();
-                        c_r.clear();
-                        c_g.clear();
-                        c_b.clear();
-                        c_inten.reserve(w);
-                        c_r.reserve(w);
-                        c_g.reserve(w);
-                        c_b.reserve(w);
+        COL_TOP.with(|ct_cell| {
+            COL_INV_R.with(|cir_cell| {
+                COL_R.with(|cr_cell| {
+                    COL_G.with(|cg_cell| {
+                        COL_B.with(|cb_cell| {
+                            let mut c_inten = ci_cell.borrow_mut();
+                            let mut c_top = ct_cell.borrow_mut();
+                            let mut c_inv_r = cir_cell.borrow_mut();
+                            let mut c_r = cr_cell.borrow_mut();
+                            let mut c_g = cg_cell.borrow_mut();
+                            let mut c_b = cb_cell.borrow_mut();
+                            c_inten.clear();
+                            c_top.clear();
+                            c_inv_r.clear();
+                            c_r.clear();
+                            c_g.clear();
+                            c_b.clear();
+                            c_inten.reserve(w);
+                            c_top.reserve(w);
+                            c_inv_r.reserve(w);
+                            c_r.reserve(w);
+                            c_g.reserve(w);
+                            c_b.reserve(w);
 
-                        let phase = ctx.phase;
-                        let inv_wf = 1.0 / wf;
-                        let p1 = phase * 2.2;
-                        let p2 = phase * 2.9;
-                        let drift_off = phase * 0.04;
-                        let sample_col = |x: usize| -> (u32, u32, u32, u32) {
-                            let u = x as f32 * inv_wf;
-                            let sym = (u - 0.5).abs() * 2.0;
-                            let fidx = sym * (NUM_BANDS - 1) as f32;
-                            let i0 = (fidx as usize).min(NUM_BANDS - 1);
-                            let i1 = (i0 + 1).min(NUM_BANDS - 1);
-                            let frac = fidx - i0 as f32;
-                            let amp = ctx.bands[i0] + (ctx.bands[i1] - ctx.bands[i0]) * frac;
+                            let phase = ctx.phase;
+                            let inv_wf = 1.0 / wf;
+                            let p1 = phase * 2.5;
+                            let p2 = phase * 3.4;
+                            let drift_off = phase * 0.08 + ctx.ai.chord_shift * 0.06;
+                            let sample_col = |x: usize| -> (u32, u32, u32, u32, u32, u32) {
+                                let u = x as f32 * inv_wf;
+                                let sym = (u - 0.5).abs() * 2.0;
+                                // Slightly widen mids/highs across the bar so the whole ribbon breathes
+                                let sym_band = sym.powf(0.80);
+                                let fidx = sym_band * (NUM_BANDS - 1) as f32;
+                                let i0 = (fidx as usize).min(NUM_BANDS - 1);
+                                let i1 = (i0 + 1).min(NUM_BANDS - 1);
+                                let frac = fidx - i0 as f32;
+                                let amp = ctx.bands[i0] + (ctx.bands[i1] - ctx.bands[i0]) * frac;
+                                let freq_boost = 0.88 + 0.54 * sym;
 
-                            let drift = u + drift_off;
-                            let shimmer = 0.88
-                                + 0.12 * fast_sin(u * 11.0 - p1)
-                                + 0.06 * fast_sin(u * 23.0 + p2);
-                            let col = sample_cyclic_palette(pal, drift);
-                            let d_play = u - play_u;
-                            let d2_p = d_play * d_play * 260.0;
-                            let play_glow = if d2_p < 8.0 {
-                                // Smooth rational approximation to exp(-d2_p) * 0.42
-                                let denom = 1.0 + d2_p * (1.0 + d2_p * (0.5 + d2_p * 0.166_667));
-                                0.42 / denom
-                            } else {
-                                0.0
+                                let wave = if has_wave {
+                                    let dw = (sym - wave_pos) * 5.8;
+                                    wave_env / (1.0 + dw * dw)
+                                } else {
+                                    0.0
+                                };
+                                let side_spark = (snare_r * 0.42 + hihat_r * 0.32)
+                                    * (0.35 + 0.65 * sym)
+                                    * (0.65 + 0.35 * fast_sin(u * 29.0 + p2));
+
+                                let drift = u + drift_off + wave * 0.07;
+                                let shimmer = 0.84
+                                    + 0.16 * fast_sin(u * 13.0 - p1)
+                                    + 0.08 * fast_sin(u * 27.0 + p2);
+                                let col = sample_cyclic_palette(pal, drift);
+                                let d_play = u - play_u;
+                                let d2_p = d_play * d_play * 260.0;
+                                let play_glow = if d2_p < 8.0 {
+                                    let denom = 1.0 + d2_p * (1.0 + d2_p * (0.5 + d2_p * 0.166_667));
+                                    0.28 / denom
+                                } else {
+                                    0.0
+                                };
+                                let played_k = 1.0 - smoothstep(play_u - feather, play_u + feather, u);
+                                let base_floor = 0.18 + 0.08 * played_k;
+                                let bass_dome = ctx.bass * 0.42 * (1.0 - sym * 0.48);
+                                let raw_e = (base_floor
+                                    + (amp * freq_boost * 1.90
+                                        + wave * 0.62
+                                        + side_spark * 0.52
+                                        + bass_dome)
+                                        * dyn_k)
+                                    * (0.68 + 0.85 * pulse)
+                                    * shimmer;
+                                // Soft saturation strictly < 1.0 so heavy bass keeps visible motion & shimmer
+                                let inten = ((raw_e / (1.0 + raw_e)) + play_glow * 0.45).clamp(0.0, 0.96);
+                                let reach_q8 = (((0.50 + inten * 0.50).clamp(0.48, 1.0)) * 256.0) as u32;
+                                let top_q8 = 256u32.saturating_sub(reach_q8);
+                                let inv_r_q8 = (256 * 256) / reach_q8.max(64);
+                                let col_mix = lerp_rgb(
+                                    col,
+                                    (255, 245, 228),
+                                    (play_glow * 0.55 + amp * 0.18 + wave * 0.26).clamp(0.0, 0.72),
+                                );
+                                (
+                                    (inten * 256.0) as u32,
+                                    top_q8,
+                                    inv_r_q8,
+                                    col_mix.0 as u32,
+                                    col_mix.1 as u32,
+                                    col_mix.2 as u32,
+                                )
                             };
-                            let played_k = 1.0 - smoothstep(play_u - feather, play_u + feather, u);
-                            let played_floor = 0.08 + 0.16 * played_k;
-                            let inten = (((0.34 + amp * 0.90 + played_floor) * pulse * shimmer)
-                                + play_glow)
-                                .clamp(0.0, 1.0);
-                            let col_mix = lerp_rgb(
-                                col,
-                                (255, 245, 228),
-                                (play_glow * 0.65 + amp * 0.16).clamp(0.0, 0.78),
-                            );
-                            (
-                                (inten * 256.0) as u32,
-                                col_mix.0 as u32,
-                                col_mix.1 as u32,
-                                col_mix.2 as u32,
-                            )
-                        };
 
-                        // Evaluate smooth Ambilight ribbon every 4th pixel with exact quarter-step lerp
-                        let mut prev = sample_col(0);
-                        c_inten.push(prev.0);
-                        c_r.push(prev.1);
-                        c_g.push(prev.2);
-                        c_b.push(prev.3);
-                        let mut x = 4usize;
-                        while x < w {
-                            let next = sample_col(x);
-                            for k in 1..=3u32 {
-                                let ik = 4 - k;
-                                c_inten.push((prev.0 * ik + next.0 * k) >> 2);
-                                c_r.push((prev.1 * ik + next.1 * k) >> 2);
-                                c_g.push((prev.2 * ik + next.2 * k) >> 2);
-                                c_b.push((prev.3 * ik + next.3 * k) >> 2);
-                            }
-                            c_inten.push(next.0);
-                            c_r.push(next.1);
-                            c_g.push(next.2);
-                            c_b.push(next.3);
-                            prev = next;
-                            x += 4;
-                        }
-                        while c_inten.len() < w {
-                            let s = sample_col(c_inten.len());
-                            c_inten.push(s.0);
-                            c_r.push(s.1);
-                            c_g.push(s.2);
-                            c_b.push(s.3);
-                        }
-
-                        let mut rows = row_cell.borrow_mut();
-                        rows.clear();
-                        rows.reserve(h);
-                        let core_scale = 0.34 * 0.42 * pulse;
-                        for y in 0..h {
-                            let v = (y as f32 + 0.5) / hf;
-                            let v_pow_q8 = (v.powf(1.32) * 256.0) as u32;
-                            let core_q8 = (smoothstep(0.74, 1.0, v) * core_scale * 256.0) as u32;
-                            let white_k = smoothstep(0.84, 1.0, v) * 0.38;
-                            let inv_wk_q8 = ((1.0 - white_k) * 256.0) as u32;
-                            let w_add_q8 = (255.0 * white_k * 256.0) as u32;
-                            rows.push((v_pow_q8, core_q8, inv_wk_q8, w_add_q8));
-                        }
-
-                        // Pure integer SoA row-major writes (auto-vectorizable, zero f32::round)
-                        let ci_s = &c_inten[..w];
-                        let cr_s = &c_r[..w];
-                        let cg_s = &c_g[..w];
-                        let cb_s = &c_b[..w];
-                        for (y, &(v_pow_q8, core_q8, inv_wk_q8, w_add_q8)) in rows.iter().enumerate()
-                        {
-                            let dst_row = &mut buf[y * w..(y + 1) * w];
-                            let row_v_gain = (v_pow_q8 * gain_q8) >> 8;
-                            let row_core_gain = (core_q8 * gain_q8) >> 8;
-                            if row_core_gain == 0 && row_v_gain == 0 {
-                                dst_row.fill(0);
-                                continue;
-                            }
-                            if w_add_q8 == 0 {
-                                // Fast path for top 84% of ribbon rows (no bottom white core blend)
-                                for (x, px) in dst_row.iter_mut().enumerate() {
-                                    let a = (((row_v_gain * ci_s[x]) >> 8) + row_core_gain).min(255);
-                                    let pr = (cr_s[x] * a) >> 8;
-                                    let pg = (cg_s[x] * a) >> 8;
-                                    let pb = (cb_s[x] * a) >> 8;
-                                    *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                            // Evaluate smooth Ambilight ribbon every 4th pixel with exact quarter-step lerp
+                            let mut prev = sample_col(0);
+                            c_inten.push(prev.0);
+                            c_top.push(prev.1);
+                            c_inv_r.push(prev.2);
+                            c_r.push(prev.3);
+                            c_g.push(prev.4);
+                            c_b.push(prev.5);
+                            let mut x = 4usize;
+                            while x < w {
+                                let next = sample_col(x);
+                                for k in 1..=3u32 {
+                                    let ik = 4 - k;
+                                    c_inten.push((prev.0 * ik + next.0 * k) >> 2);
+                                    c_top.push((prev.1 * ik + next.1 * k) >> 2);
+                                    c_inv_r.push((prev.2 * ik + next.2 * k) >> 2);
+                                    c_r.push((prev.3 * ik + next.3 * k) >> 2);
+                                    c_g.push((prev.4 * ik + next.4 * k) >> 2);
+                                    c_b.push((prev.5 * ik + next.5 * k) >> 2);
                                 }
-                            } else {
-                                for (x, px) in dst_row.iter_mut().enumerate() {
-                                    let a = (((row_v_gain * ci_s[x]) >> 8) + row_core_gain).min(255);
-                                    let pr = (((cr_s[x] * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
-                                    let pg = (((cg_s[x] * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
-                                    let pb = (((cb_s[x] * inv_wk_q8 + w_add_q8) >> 8) * a) >> 8;
-                                    *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                                c_inten.push(next.0);
+                                c_top.push(next.1);
+                                c_inv_r.push(next.2);
+                                c_r.push(next.3);
+                                c_g.push(next.4);
+                                c_b.push(next.5);
+                                prev = next;
+                                x += 4;
+                            }
+                            while c_inten.len() < w {
+                                let s = sample_col(c_inten.len());
+                                c_inten.push(s.0);
+                                c_top.push(s.1);
+                                c_inv_r.push(s.2);
+                                c_r.push(s.3);
+                                c_g.push(s.4);
+                                c_b.push(s.5);
+                            }
+
+                            let core_scale = 0.24 * (0.28 + 0.72 * pulse);
+                            let ci_s = &c_inten[..w];
+                            let ct_s = &c_top[..w];
+                            let cir_s = &c_inv_r[..w];
+                            let cr_s = &c_r[..w];
+                            let cg_s = &c_g[..w];
+                            let cb_s = &c_b[..w];
+
+                            for y in 0..h {
+                                let v = (y as f32 + 0.5) / hf;
+                                let v_q8 = (v * 256.0) as u32;
+                                let row_core_q8 =
+                                    (((smoothstep(0.78, 1.0, v) * core_scale * 256.0) as u32) * gain_q8) >> 8;
+                                let white_k = smoothstep(0.84, 1.0, v) * 0.34;
+                                let inv_wk_q8 = ((1.0 - white_k) * 256.0) as u32;
+                                let w_add_q8 = (255.0 * white_k * 256.0) as u32;
+                                let dst_row = &mut buf[y * w..(y + 1) * w];
+
+                                if w_add_q8 == 0 {
+                                    for (x, px) in dst_row.iter_mut().enumerate() {
+                                        let t = v_q8.saturating_sub(ct_s[x]);
+                                        let vl = ((t * cir_s[x]) >> 8).min(256);
+                                        let fall = (vl + ((vl * vl) >> 8)) >> 1;
+                                        let ci = ci_s[x];
+                                        let base_a = (((fall * ci) >> 8) * gain_q8) >> 8;
+                                        let core_a = (row_core_q8 * ci) >> 8;
+                                        let a = (base_a + core_a).min(255);
+                                        let pr = (cr_s[x] * a) >> 8;
+                                        let pg = (cg_s[x] * a) >> 8;
+                                        let pb = (cb_s[x] * a) >> 8;
+                                        *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                                    }
+                                } else {
+                                    for (x, px) in dst_row.iter_mut().enumerate() {
+                                        let t = v_q8.saturating_sub(ct_s[x]);
+                                        let vl = ((t * cir_s[x]) >> 8).min(256);
+                                        let fall = (vl + ((vl * vl) >> 8)) >> 1;
+                                        let ci = ci_s[x];
+                                        let base_a = (((fall * ci) >> 8) * gain_q8) >> 8;
+                                        let core_a = (row_core_q8 * ci) >> 8;
+                                        let a = (base_a + core_a).min(255);
+                                        let mr = ((cr_s[x] * inv_wk_q8 + w_add_q8) >> 8).min(255);
+                                        let mg = ((cg_s[x] * inv_wk_q8 + w_add_q8) >> 8).min(255);
+                                        let mb = ((cb_s[x] * inv_wk_q8 + w_add_q8) >> 8).min(255);
+                                        let pr = (mr * a) >> 8;
+                                        let pg = (mg * a) >> 8;
+                                        let pb = (mb * a) >> 8;
+                                        *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
                 });
             });
@@ -1266,6 +1324,12 @@ mod tests {
         let fx = FxState::new();
         let mut qctx = sample_ctx(&zero_bands, &[], &fx);
         qctx.bass = 0.0;
+        qctx.ai.buildup = 0.0;
+        qctx.ai.drop = 0.0;
+        qctx.ai.kick_pulse = 0.0;
+        qctx.ai.drop_flash = 0.0;
+        qctx.ai.snare_ripple = 0.0;
+        qctx.ai.hihat_roll = 0.0;
         qctx.edge_intensity = 0.5;
         draw_edge_aura(&mut buf_quiet, 200, 24, &qctx);
         for &px in &buf_quiet {
@@ -1274,6 +1338,52 @@ mod tests {
             let g = (px >> 8) & 0xFF;
             let b = px & 0xFF;
             assert!(r <= a && g <= a && b <= a, "invalid premul pixel in silence {px:#010x}");
+        }
+        // In silence the center ribbon stays calm (well below saturated white/opaque ceiling)
+        let quiet_mid_a = (buf_quiet[23 * 200 + 100] >> 24) & 0xFF;
+        assert!(quiet_mid_a < 90, "expected calm silence alpha < 90, got {quiet_mid_a}");
+    }
+
+    #[test]
+    fn edge_aura_soft_saturation_keeps_motion_under_heavy_bass_and_kick_wave() {
+        let w = 320usize;
+        let h = 36usize;
+        let heavy_bands = [0.95f32; NUM_BANDS];
+        let fx = FxState::new();
+
+        let mut buf_lo = vec![0u32; w * h];
+        let mut ctx_lo = sample_ctx(&heavy_bands, &[], &fx);
+        ctx_lo.bass = 0.85;
+        ctx_lo.edge_intensity = 1.6;
+        ctx_lo.ai.kick_pulse = 0.0;
+        draw_edge_aura(&mut buf_lo, w, h, &ctx_lo);
+
+        let mut buf_kick = vec![0u32; w * h];
+        let mut ctx_kick = sample_ctx(&heavy_bands, &[], &fx);
+        ctx_kick.bass = 0.85;
+        ctx_kick.edge_intensity = 1.6;
+        ctx_kick.ai.kick_pulse = 0.55;
+        draw_edge_aura(&mut buf_kick, w, h, &ctx_kick);
+
+        // Even at max slider (160%) and heavy bass, middle and upper-mid rows stay strictly below flat 255 clipping
+        let mid_a_lo = (buf_lo[18 * w + w / 2] >> 24) & 0xFF;
+        let mid_a_kick = (buf_kick[18 * w + w / 2] >> 24) & 0xFF;
+        assert!(mid_a_lo < 250 && mid_a_kick < 250, "flat clipped alpha: lo={mid_a_lo}, kick={mid_a_kick}");
+        let hi_a_lo = (buf_lo[26 * w + w / 2] >> 24) & 0xFF;
+        let hi_a_kick = (buf_kick[26 * w + w / 2] >> 24) & 0xFF;
+        assert!(hi_a_lo < 250 && hi_a_kick < 250, "flat clipped upper-mid alpha: lo={hi_a_lo}, kick={hi_a_kick}");
+        // Travelling kick wave visibly boosts outer mid-band brightness while moving away from center
+        let wave_x = (w as f32 * 0.82) as usize;
+        let side_lo = (buf_lo[22 * w + wave_x] >> 24) & 0xFF;
+        let side_kick = (buf_kick[22 * w + wave_x] >> 24) & 0xFF;
+        assert!(side_kick > side_lo, "expected kick wave boost at side: lo={side_lo}, kick={side_kick}");
+
+        for &px in &buf_kick {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a, "invalid premul pixel {px:#010x}");
         }
     }
 }
