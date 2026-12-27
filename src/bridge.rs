@@ -12,8 +12,91 @@ use std::time::{Duration, Instant};
 pub const BRIDGE_PORT: u16 = 47321;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 16;
 const STALE_TAB_TTL: Duration = Duration::from_millis(2_500);
 const CMD_OPTIMISTIC_HOLD: Duration = Duration::from_millis(450);
+
+static BRIDGE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ACTIVE_CONNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BRIDGE_TOKEN: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+
+fn token_cell() -> &'static Mutex<String> {
+    BRIDGE_TOKEN.get_or_init(|| Mutex::new(String::new()))
+}
+
+pub fn set_enabled(enabled: bool) {
+    BRIDGE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_enabled() -> bool {
+    BRIDGE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_token(token: &str) {
+    if let Ok(mut g) = token_cell().lock() {
+        *g = token.trim().to_string();
+    }
+}
+
+fn current_token() -> String {
+    token_cell().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+struct ConnGuard;
+
+impl ConnGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_CONNS.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if cur >= MAX_CONCURRENT_CONNS {
+                return None;
+            }
+            match ACTIVE_CONNS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn const_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn host_allowed(host: Option<&str>) -> bool {
+    match host.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(h) => {
+            let low = h.to_ascii_lowercase();
+            low == format!("127.0.0.1:{BRIDGE_PORT}")
+                || low == format!("localhost:{BRIDGE_PORT}")
+                || low == format!("[::1]:{BRIDGE_PORT}")
+        }
+    }
+}
+
+fn content_type_is_json(ct: Option<&str>) -> bool {
+    ct.map(str::trim)
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("application/json"))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BridgeSnapshot {
@@ -450,10 +533,19 @@ fn origin_allowed(origin: Option<&str>) -> bool {
     match origin.map(str::trim).filter(|s| !s.is_empty()) {
         None => true,
         Some(o) => {
+            if o.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return false;
+            }
             let low = o.to_ascii_lowercase();
-            low.starts_with("chrome-extension://")
-                || low.starts_with("moz-extension://")
-                || low.starts_with("extension://")
+            let rest = low
+                .strip_prefix("chrome-extension://")
+                .or_else(|| low.strip_prefix("moz-extension://"))
+                .or_else(|| low.strip_prefix("extension://"));
+            rest.is_some_and(|id| {
+                !id.is_empty()
+                    && id.len() <= 80
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
         }
     }
 }
@@ -463,11 +555,22 @@ fn server_loop(inner: Arc<Mutex<BridgeInner>>) {
     let Ok(listener) = TcpListener::bind(&addr) else {
         return;
     };
-    for stream in listener.incoming().flatten() {
+    for mut stream in listener.incoming().flatten() {
+        if !is_enabled() {
+            write_http(&mut stream, "503 Service Unavailable", None, "{\"ok\":false,\"error\":\"disabled\"}");
+            continue;
+        }
+        let Some(guard) = ConnGuard::try_acquire() else {
+            write_http(&mut stream, "503 Service Unavailable", None, "{\"ok\":false,\"error\":\"busy\"}");
+            continue;
+        };
         let shared = Arc::clone(&inner);
         let _ = thread::Builder::new()
             .name("pulsescope-bridge-req".to_string())
-            .spawn(move || handle_client(stream, shared));
+            .spawn(move || {
+                let _guard = guard;
+                handle_client(stream, shared);
+            });
     }
 }
 
@@ -491,6 +594,9 @@ fn handle_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
     let mut header_bytes = req_line.len();
     let mut content_len: usize = 0;
     let mut origin: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut req_token: Option<String> = None;
 
     loop {
         let mut line = String::new();
@@ -510,11 +616,17 @@ fn handle_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
                 content_len = val.parse::<usize>().unwrap_or(0);
             } else if key.eq_ignore_ascii_case("origin") {
                 origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("host") {
+                host = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("x-pulsescope-token") {
+                req_token = Some(val.to_string());
             }
         }
     }
 
-    if !origin_allowed(origin.as_deref()) {
+    if !host_allowed(host.as_deref()) || !origin_allowed(origin.as_deref()) {
         write_http(&mut stream, "403 Forbidden", None, "{\"ok\":false}");
         return;
     }
@@ -523,6 +635,15 @@ fn handle_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
     if method == "OPTIONS" {
         write_http(&mut stream, "204 No Content", allow_origin, "");
         return;
+    }
+
+    let expected_tok = current_token();
+    if !expected_tok.is_empty() {
+        let got = req_token.as_deref().unwrap_or("");
+        if !const_time_eq(got.as_bytes(), expected_tok.as_bytes()) {
+            write_http(&mut stream, "401 Unauthorized", allow_origin, "{\"ok\":false}");
+            return;
+        }
     }
 
     if method == "GET" && path == "/bridge/status" {
@@ -552,6 +673,10 @@ fn handle_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
     }
 
     if method == "POST" && path == "/bridge/sync" {
+        if !content_type_is_json(content_type.as_deref()) {
+            write_http(&mut stream, "415 Unsupported Media Type", allow_origin, "{\"ok\":false}");
+            return;
+        }
         if content_len > MAX_BODY_BYTES {
             write_http(&mut stream, "413 Payload Too Large", allow_origin, "{\"ok\":false}");
             return;
@@ -579,7 +704,7 @@ fn handle_client(mut stream: TcpStream, inner: Arc<Mutex<BridgeInner>>) {
 fn write_http(stream: &mut TcpStream, status: &str, allow_origin: Option<&str>, body: &str) {
     let cors = match allow_origin {
         Some(o) => format!(
-            "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n"
+            "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-PulseScope-Token\r\n"
         ),
         None => String::new(),
     };
@@ -601,8 +726,19 @@ mod tests {
         assert!(origin_allowed(Some("")));
         assert!(origin_allowed(Some("chrome-extension://abcdef123456")));
         assert!(origin_allowed(Some("moz-extension://1111-2222")));
+        assert!(!origin_allowed(Some("chrome-extension://evil/path")));
+        assert!(!origin_allowed(Some("chrome-extension://bad id")));
         assert!(!origin_allowed(Some("https://evil.example")));
         assert!(!origin_allowed(Some("http://127.0.0.1:8080")));
+        assert!(host_allowed(None));
+        assert!(host_allowed(Some("127.0.0.1:47321")));
+        assert!(host_allowed(Some("localhost:47321")));
+        assert!(!host_allowed(Some("evil.example:47321")));
+        assert!(content_type_is_json(Some("application/json; charset=utf-8")));
+        assert!(!content_type_is_json(Some("text/plain")));
+        assert!(const_time_eq(b"secret", b"secret"));
+        assert!(!const_time_eq(b"secret", b"secrex"));
+        assert!(!const_time_eq(b"secret", b"short"));
     }
 
     #[test]

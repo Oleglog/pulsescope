@@ -3,7 +3,8 @@ use crate::dsp::NUM_BANDS;
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
     blend_premul_px, blend_premul_px_q8, draw_atmosphere, draw_default_frame_highlight,
-    draw_edge_aura, draw_ferrofluid, draw_island_pill_bars, draw_progress_bar, SceneDrawCtx,
+    draw_edge_aura, draw_ferrofluid, draw_island_pill_bars, draw_progress_bar, ProgressBarSpec,
+    SceneDrawCtx,
 };
 use crate::theme::{
     lerp_rgb, shade_color, CustomColors, EdgeLayoutPreset, Palette, PaletteKind, VizMode,
@@ -482,10 +483,7 @@ fn put_ui_px(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_speaker_icon(
-    buf: &mut [u32],
-    dims: (usize, usize),
+struct SpeakerIconSpec {
     center: (f32, f32),
     level: f32,
     muted: bool,
@@ -493,7 +491,10 @@ fn draw_speaker_icon(
     col: (u8, u8, u8),
     alpha: f32,
     is_premul: bool,
-) {
+}
+
+fn draw_speaker_icon(buf: &mut [u32], dims: (usize, usize), spec: SpeakerIconSpec) {
+    let SpeakerIconSpec { center, level, muted, scale_f, col, alpha, is_premul } = spec;
     let (w, h) = dims;
     let (cx, cy) = center;
     let r = (7.5 * scale_f).ceil() as i32;
@@ -577,17 +578,21 @@ fn draw_speaker_icon(
 
 /// Renders the premultiplied-alpha vertical volume popup (100% top, 0% bottom).
 /// Returns `(top_label_cy, bot_label_cy)` for compositing live `%` and `0` text masks.
-#[allow(clippy::too_many_arguments)]
+pub struct VolumePopupSpec {
+    pub dpi: i32,
+    pub level: f32,
+    pub muted: bool,
+    pub dragging: bool,
+    pub anim: f32,
+    pub pal: Palette,
+}
+
 pub fn draw_vertical_volume_popup(
     buf: &mut [u32],
     dims: (usize, usize),
-    dpi: i32,
-    level: f32,
-    muted: bool,
-    dragging: bool,
-    anim: f32,
-    pal: Palette,
+    spec: VolumePopupSpec,
 ) -> (i32, i32) {
+    let VolumePopupSpec { dpi, level, muted, dragging, anim, pal } = spec;
     let (w, h) = dims;
     buf.fill(0);
     let a = anim.clamp(0.0, 1.0);
@@ -694,19 +699,23 @@ pub fn draw_vertical_volume_popup(
 
 /// Draws the floating Volume HUD pill background, speaker icon, and mini bar.
 /// Returns `(text_left_x, pill_cy)` so caller can composite the text mask right inside.
-#[allow(clippy::too_many_arguments)]
+pub struct VolumeHudPillSpec {
+    pub center: (f32, f32),
+    pub text_w: f32,
+    pub level: f32,
+    pub muted: bool,
+    pub alpha: f32,
+    pub pal: Palette,
+    pub scale_f: f32,
+    pub is_premul: bool,
+}
+
 pub fn draw_volume_hud_pill(
     buf: &mut [u32],
     dims: (usize, usize),
-    center: (f32, f32),
-    text_w: f32,
-    level: f32,
-    muted: bool,
-    alpha: f32,
-    pal: Palette,
-    scale_f: f32,
-    is_premul: bool,
+    spec: VolumeHudPillSpec,
 ) -> (i32, i32) {
+    let VolumeHudPillSpec { center, text_w, level, muted, alpha, pal, scale_f, is_premul } = spec;
     let (w, h) = dims;
     let compact = h < (48.0 * scale_f).round() as usize;
     let pill_h = if compact {
@@ -757,13 +766,15 @@ pub fn draw_volume_hud_pill(
     draw_speaker_icon(
         buf,
         (w, h),
-        (icon_cx, cy),
-        level,
-        muted,
-        scale_f * if compact { 0.88 } else { 0.96 },
-        (244, 244, 248),
-        alpha,
-        is_premul,
+        SpeakerIconSpec {
+            center: (icon_cx, cy),
+            level,
+            muted,
+            scale_f: scale_f * if compact { 0.88 } else { 0.96 },
+            col: (244, 244, 248),
+            alpha,
+            is_premul,
+        },
     );
 
     let bar_l = left + pad_l + icon_w + g1;
@@ -817,17 +828,17 @@ pub fn draw_volume_hud_pill(
     ((bar_r + g2).round() as i32, cy.round() as i32)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_gear_icon(
-    buf: &mut [u32],
-    dims: (usize, usize),
+struct GearIconSpec {
     rc: BtnRect,
     center: (f32, f32),
     scale_f: f32,
     col: (u8, u8, u8),
     anim: f32,
     is_premul: bool,
-) {
+}
+
+fn draw_gear_icon(buf: &mut [u32], dims: (usize, usize), spec: GearIconSpec) {
+    let GearIconSpec { rc, center, scale_f, col, anim, is_premul } = spec;
     let (w, h) = dims;
     let (gcx, gcy) = center;
     let outer_r = 7.0 * scale_f;
@@ -852,17 +863,17 @@ fn draw_gear_icon(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_repeat_icon(
-    buf: &mut [u32],
-    dims: (usize, usize),
+struct RepeatIconSpec {
     center: (f32, f32),
     mode: RepeatMode,
     scale_f: f32,
     col: (u8, u8, u8),
     anim: f32,
     is_premul: bool,
-) {
+}
+
+fn draw_repeat_icon(buf: &mut [u32], dims: (usize, usize), spec: RepeatIconSpec) {
+    let RepeatIconSpec { center, mode, scale_f, col, anim, is_premul } = spec;
     let (w, h) = dims;
     let (cx, cy) = center;
     let rad = (8.0 * scale_f).ceil() as i32;
@@ -989,10 +1000,7 @@ fn draw_glass_capsule(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_capsule_button_bg(
-    buf: &mut [u32],
-    dims: (usize, usize),
+struct CapsuleBtnSpec {
     rc: BtnRect,
     pal: Palette,
     hovered: bool,
@@ -1001,7 +1009,14 @@ fn draw_capsule_button_bg(
     anim: f32,
     scale_f: f32,
     is_premul: bool,
+}
+
+fn draw_capsule_button_bg(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    spec: CapsuleBtnSpec,
 ) -> (f32, f32, (u8, u8, u8)) {
+    let CapsuleBtnSpec { rc, pal, hovered, primary, active, anim, scale_f, is_premul } = spec;
     let (w, h) = dims;
     let cx = (rc.0 + rc.2) as f32 * 0.5;
     let cy = (rc.1 + rc.3) as f32 * 0.5;
@@ -1098,44 +1113,50 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         let (vcx, vcy, vcol) = draw_capsule_button_bg(
             buf,
             (w, h),
-            m.prev,
-            pal,
-            view.hover_btn == HoverButton::MediaPrev,
-            false,
-            false,
-            anim,
-            scale_f,
-            true,
+            CapsuleBtnSpec {
+                rc: m.prev,
+                pal,
+                hovered: view.hover_btn == HoverButton::MediaPrev,
+                primary: false,
+                active: false,
+                anim,
+                scale_f,
+                is_premul: true,
+            },
         );
-        draw_skip_icon(buf, (w, h), (vcx, vcy), -1.0, scale_f, vcol, anim, true);
+        draw_skip_icon(buf, (w, h), SkipIconSpec { center: (vcx, vcy), dir: -1.0, scale_f, col: vcol, anim, is_premul: true });
 
         let (pcx, pcy, pcol) = draw_capsule_button_bg(
             buf,
             (w, h),
-            m.play,
-            pal,
-            view.hover_btn == HoverButton::MediaPlay,
-            true,
-            false,
-            anim,
-            scale_f,
-            true,
+            CapsuleBtnSpec {
+                rc: m.play,
+                pal,
+                hovered: view.hover_btn == HoverButton::MediaPlay,
+                primary: true,
+                active: false,
+                anim,
+                scale_f,
+                is_premul: true,
+            },
         );
-        draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim, true);
+        draw_play_pause_icon(buf, (w, h), PlayPauseIconSpec { center: (pcx, pcy), is_playing: view.is_playing, scale_f, col: pcol, anim, is_premul: true });
 
         let (ncx, ncy, ncol) = draw_capsule_button_bg(
             buf,
             (w, h),
-            m.next,
-            pal,
-            view.hover_btn == HoverButton::MediaNext,
-            false,
-            false,
-            anim,
-            scale_f,
-            true,
+            CapsuleBtnSpec {
+                rc: m.next,
+                pal,
+                hovered: view.hover_btn == HoverButton::MediaNext,
+                primary: false,
+                active: false,
+                anim,
+                scale_f,
+                is_premul: true,
+            },
         );
-        draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim, true);
+        draw_skip_icon(buf, (w, h), SkipIconSpec { center: (ncx, ncy), dir: 1.0, scale_f, col: ncol, anim, is_premul: true });
 
         // Subtle hairline vertical divider separating transport from Repeat / Volume
         let after_next_l = m.repeat.map(|r| r.0).unwrap_or(m.volume.0);
@@ -1152,16 +1173,18 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
             let (rcx, rcy, rcol) = draw_capsule_button_bg(
                 buf,
                 (w, h),
-                rep_r,
-                pal,
-                view.hover_btn == HoverButton::MediaRepeat,
-                false,
-                rep_on,
-                anim,
-                scale_f,
-                true,
+                CapsuleBtnSpec {
+                    rc: rep_r,
+                    pal,
+                    hovered: view.hover_btn == HoverButton::MediaRepeat,
+                    primary: false,
+                    active: rep_on,
+                    anim,
+                    scale_f,
+                    is_premul: true,
+                },
             );
-            draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, true);
+            draw_repeat_icon(buf, (w, h), RepeatIconSpec { center: (rcx, rcy), mode: view.repeat_mode, scale_f, col: rcol, anim, is_premul: true });
         }
     }
 
@@ -1177,25 +1200,29 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         let (icx, icy, icol) = draw_capsule_button_bg(
             buf,
             (w, h),
-            vr,
-            pal,
-            view.hover_btn == HoverButton::VolumeMute,
-            false,
-            view.vol_popup_open,
-            anim,
-            scale_f,
-            true,
+            CapsuleBtnSpec {
+                rc: vr,
+                pal,
+                hovered: view.hover_btn == HoverButton::VolumeMute,
+                primary: false,
+                active: view.vol_popup_open,
+                anim,
+                scale_f,
+                is_premul: true,
+            },
         );
         draw_speaker_icon(
             buf,
             (w, h),
-            (icx + 0.3 * scale_f, icy),
-            view.volume_level,
-            view.volume_muted,
-            scale_f,
-            icol,
-            anim,
-            true,
+            SpeakerIconSpec {
+                center: (icx + 0.3 * scale_f, icy),
+                level: view.volume_level,
+                muted: view.volume_muted,
+                scale_f,
+                col: icol,
+                alpha: anim,
+                is_premul: true,
+            },
         );
     }
 
@@ -1213,16 +1240,18 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         let (gcx, gcy, gcol) = draw_capsule_button_bg(
             buf,
             (w, h),
-            gr,
-            gpal,
-            view.hover_btn == HoverButton::EdgeGear,
-            false,
-            false,
-            anim,
-            scale_f,
-            true,
+            CapsuleBtnSpec {
+                rc: gr,
+                pal: gpal,
+                hovered: view.hover_btn == HoverButton::EdgeGear,
+                primary: false,
+                active: false,
+                anim,
+                scale_f,
+                is_premul: true,
+            },
         );
-        draw_gear_icon(buf, (w, h), gr, (gcx, gcy), scale_f, gcol, anim, true);
+        draw_gear_icon(buf, (w, h), GearIconSpec { rc: gr, center: (gcx, gcy), scale_f, col: gcol, anim, is_premul: true });
     }
 }
 
@@ -2092,10 +2121,7 @@ fn draw_particles(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>, sca
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_hover_button_bg(
-    buf: &mut [u32],
-    dims: (usize, usize),
+struct HoverBtnSpec {
     rc: (i32, i32, i32, i32),
     hovered: bool,
     inverted: bool,
@@ -2103,7 +2129,14 @@ fn draw_hover_button_bg(
     pal: Palette,
     scale_f: f32,
     is_premul: bool,
+}
+
+fn draw_hover_button_bg(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    spec: HoverBtnSpec,
 ) -> (f32, f32, (u8, u8, u8)) {
+    let HoverBtnSpec { rc, hovered, inverted, anim, pal, scale_f, is_premul } = spec;
     let (w, h) = dims;
     let (left, top, right, bottom) = rc;
     let cx = (left + right) as f32 * 0.5;
@@ -2165,15 +2198,9 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
     let (gcx, gcy, gcol) = draw_hover_button_bg(
         buf,
         (w, h),
-        gr,
-        view.hover_btn == HoverButton::Gear,
-        false,
-        anim,
-        pal,
-        scale_f,
-        false,
+        HoverBtnSpec { rc: gr, hovered: view.hover_btn == HoverButton::Gear, inverted: false, anim, pal, scale_f, is_premul: false },
     );
-    draw_gear_icon(buf, (w, h), gr, (gcx, gcy), scale_f, gcol, anim, false);
+    draw_gear_icon(buf, (w, h), GearIconSpec { rc: gr, center: (gcx, gcy), scale_f, col: gcol, anim, is_premul: false });
 
     // 2. Mini-mode toggle button (hidden in DynamicIsland where Mini has no visual effect)
     if !is_island {
@@ -2181,13 +2208,7 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         let (mcx, mcy, mcol) = draw_hover_button_bg(
             buf,
             (w, h),
-            mr,
-            view.hover_btn == HoverButton::Mini,
-            view.mini_mode,
-            anim,
-            pal,
-            scale_f,
-            false,
+            HoverBtnSpec { rc: mr, hovered: view.hover_btn == HoverButton::Mini, inverted: view.mini_mode, anim, pal, scale_f, is_premul: false },
         );
         let (outer_hw, outer_hh) = (6.0 * scale_f, 4.5 * scale_f);
         let stroke_hw = 0.55 + 0.5 * scale_f.max(1.0);
@@ -2218,58 +2239,34 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
             let (rcx, rcy, rcol) = draw_hover_button_bg(
                 buf,
                 (w, h),
-                rr,
-                view.hover_btn == HoverButton::MediaRepeat,
-                rep_on,
-                anim,
-                pal,
-                scale_f,
-                false,
+                HoverBtnSpec { rc: rr, hovered: view.hover_btn == HoverButton::MediaRepeat, inverted: rep_on, anim, pal, scale_f, is_premul: false },
             );
-            draw_repeat_icon(buf, (w, h), (rcx, rcy), view.repeat_mode, scale_f, rcol, anim, false);
+            draw_repeat_icon(buf, (w, h), RepeatIconSpec { center: (rcx, rcy), mode: view.repeat_mode, scale_f, col: rcol, anim, is_premul: false });
         }
 
         let nr = shift_btn_rect_x(media_next_rect(w as i32, view.dpi, anim, view.show_repeat), dx);
         let (ncx, ncy, ncol) = draw_hover_button_bg(
             buf,
             (w, h),
-            nr,
-            view.hover_btn == HoverButton::MediaNext,
-            false,
-            anim,
-            pal,
-            scale_f,
-            false,
+            HoverBtnSpec { rc: nr, hovered: view.hover_btn == HoverButton::MediaNext, inverted: false, anim, pal, scale_f, is_premul: false },
         );
-        draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim, false);
+        draw_skip_icon(buf, (w, h), SkipIconSpec { center: (ncx, ncy), dir: 1.0, scale_f, col: ncol, anim, is_premul: false });
 
         let pr = shift_btn_rect_x(media_play_rect(w as i32, view.dpi, anim, view.show_repeat), dx);
         let (pcx, pcy, pcol) = draw_hover_button_bg(
             buf,
             (w, h),
-            pr,
-            view.hover_btn == HoverButton::MediaPlay,
-            false,
-            anim,
-            pal,
-            scale_f,
-            false,
+            HoverBtnSpec { rc: pr, hovered: view.hover_btn == HoverButton::MediaPlay, inverted: false, anim, pal, scale_f, is_premul: false },
         );
-        draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim, false);
+        draw_play_pause_icon(buf, (w, h), PlayPauseIconSpec { center: (pcx, pcy), is_playing: view.is_playing, scale_f, col: pcol, anim, is_premul: false });
 
         let vr = shift_btn_rect_x(media_prev_rect(w as i32, view.dpi, anim, view.show_repeat), dx);
         let (vcx, vcy, vcol) = draw_hover_button_bg(
             buf,
             (w, h),
-            vr,
-            view.hover_btn == HoverButton::MediaPrev,
-            false,
-            anim,
-            pal,
-            scale_f,
-            false,
+            HoverBtnSpec { rc: vr, hovered: view.hover_btn == HoverButton::MediaPrev, inverted: false, anim, pal, scale_f, is_premul: false },
         );
-        draw_skip_icon(buf, (w, h), (vcx, vcy), -1.0, scale_f, vcol, anim, false);
+        draw_skip_icon(buf, (w, h), SkipIconSpec { center: (vcx, vcy), dir: -1.0, scale_f, col: vcol, anim, is_premul: false });
     }
 
     // 4. Volume icon button right next to playback controls (opens vertical slider on hover)
@@ -2278,39 +2275,35 @@ fn draw_hover_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>
         let (icx, icy, icol) = draw_hover_button_bg(
             buf,
             (w, h),
-            vr,
-            view.hover_btn == HoverButton::VolumeMute,
-            false,
-            anim,
-            pal,
-            scale_f,
-            false,
+            HoverBtnSpec { rc: vr, hovered: view.hover_btn == HoverButton::VolumeMute, inverted: false, anim, pal, scale_f, is_premul: false },
         );
         draw_speaker_icon(
             buf,
             (w, h),
-            (icx + 0.3 * scale_f, icy),
-            view.volume_level,
-            view.volume_muted,
-            scale_f,
-            icol,
-            anim,
-            false,
+            SpeakerIconSpec {
+                center: (icx + 0.3 * scale_f, icy),
+                level: view.volume_level,
+                muted: view.volume_muted,
+                scale_f,
+                col: icol,
+                alpha: anim,
+                is_premul: false,
+            },
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_play_pause_icon(
-    buf: &mut [u32],
-    dims: (usize, usize),
+struct PlayPauseIconSpec {
     center: (f32, f32),
     is_playing: bool,
     scale_f: f32,
     col: (u8, u8, u8),
     anim: f32,
     is_premul: bool,
-) {
+}
+
+fn draw_play_pause_icon(buf: &mut [u32], dims: (usize, usize), spec: PlayPauseIconSpec) {
+    let PlayPauseIconSpec { center, is_playing, scale_f, col, anim, is_premul } = spec;
     let (w, h) = dims;
     let (cx, cy) = center;
     let half_h = 4.5 * scale_f;
@@ -2347,17 +2340,17 @@ fn draw_play_pause_icon(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_skip_icon(
-    buf: &mut [u32],
-    dims: (usize, usize),
+struct SkipIconSpec {
     center: (f32, f32),
     dir: f32,
     scale_f: f32,
     col: (u8, u8, u8),
     anim: f32,
     is_premul: bool,
-) {
+}
+
+fn draw_skip_icon(buf: &mut [u32], dims: (usize, usize), spec: SkipIconSpec) {
+    let SkipIconSpec { center, dir, scale_f, col, anim, is_premul } = spec;
     let (w, h) = dims;
     let (cx, cy) = center;
     let half_h = 4.2 * scale_f;
@@ -2456,17 +2449,17 @@ fn sample_mask_bilinear_q8(mask: &[u8], cw: usize, ch: usize, sx: f32, sy: f32) 
 }
 
 /// Soft feathered premultiplied backdrop behind hovered EdgeAura subtitles for crisp legibility.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_edge_subtitle_scrim(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    center_x: f32,
-    span_w: f32,
-    y_bounds: (i32, i32),
-    pal: Palette,
-    alpha: f32,
-    scale_f: f32,
-) {
+pub struct SubtitleScrimSpec {
+    pub center_x: f32,
+    pub span_w: f32,
+    pub y_bounds: (i32, i32),
+    pub pal: Palette,
+    pub alpha: f32,
+    pub scale_f: f32,
+}
+
+pub fn draw_edge_subtitle_scrim(buf: &mut [u32], dims: (usize, usize), spec: SubtitleScrimSpec) {
+    let SubtitleScrimSpec { center_x, span_w, y_bounds, pal, alpha, scale_f } = spec;
     let (w, h) = dims;
     let a = alpha.clamp(0.0, 0.55);
     if a <= 0.005 || w == 0 || h == 0 || span_w <= 4.0 {
@@ -2515,21 +2508,36 @@ pub fn draw_edge_subtitle_scrim(
 
 /// Premultiplied-alpha text compositor with smooth bilinear downscaling (for EdgeAura subtitles).
 /// Uses an exact 1:1 integer fast path when `scale >= 0.996` for razor-sharp native GDI glyphs.
-#[allow(clippy::too_many_arguments)]
+pub struct ScaledTextMaskSpec<'a> {
+    pub mask: &'a [u8],
+    pub crop: (usize, usize, usize, usize),
+    pub pivot: (f32, f32),
+    pub dst_center: (f32, f32),
+    pub scale: f32,
+    pub clip_y: (i32, i32),
+    pub dst_clip_x: (i32, i32),
+    pub color: (u8, u8, u8),
+    pub alpha: f32,
+    pub shadow: Option<((u8, u8, u8), f32)>,
+}
+
 pub fn composite_text_mask_premul_scaled_u8(
     buf: &mut [u32],
     dims: (usize, usize),
-    mask: &[u8],
-    crop: (usize, usize, usize, usize),
-    pivot: (f32, f32),
-    dst_center: (f32, f32),
-    scale: f32,
-    clip_y: (i32, i32),
-    dst_clip_x: (i32, i32),
-    color: (u8, u8, u8),
-    alpha: f32,
-    shadow: Option<((u8, u8, u8), f32)>,
+    spec: ScaledTextMaskSpec<'_>,
 ) {
+    let ScaledTextMaskSpec {
+        mask,
+        crop,
+        pivot,
+        dst_center,
+        scale,
+        clip_y,
+        dst_clip_x,
+        color,
+        alpha,
+        shadow,
+    } = spec;
     let (w, h) = dims;
     let (mx0, my0, cw, ch) = crop;
     let sc = scale.clamp(0.25, 2.0);
@@ -2643,23 +2651,40 @@ pub fn composite_text_mask_premul_scaled_u8(
 }
 
 /// Premultiplied-alpha karaoke sweep compositor with smooth bilinear scale & opacity control.
-#[allow(clippy::too_many_arguments)]
+pub struct ScaledKaraokeMaskSpec<'a> {
+    pub mask: &'a [u8],
+    pub crop: (usize, usize, usize, usize),
+    pub pivot: (f32, f32),
+    pub dst_center: (f32, f32),
+    pub scale: f32,
+    pub clip_y: (i32, i32),
+    pub text_w: f32,
+    pub progress: f32,
+    pub enter: f32,
+    pub opacity: f32,
+    pub scale_f: f32,
+    pub pal: Palette,
+}
+
 pub fn composite_karaoke_mask_premul_scaled_u8(
     buf: &mut [u32],
     dims: (usize, usize),
-    mask: &[u8],
-    crop: (usize, usize, usize, usize),
-    pivot: (f32, f32),
-    dst_center: (f32, f32),
-    scale: f32,
-    clip_y: (i32, i32),
-    text_w: f32,
-    progress: f32,
-    enter: f32,
-    opacity: f32,
-    scale_f: f32,
-    pal: Palette,
+    spec: ScaledKaraokeMaskSpec<'_>,
 ) {
+    let ScaledKaraokeMaskSpec {
+        mask,
+        crop,
+        pivot,
+        dst_center,
+        scale,
+        clip_y,
+        text_w,
+        progress,
+        enter,
+        opacity,
+        scale_f,
+        pal,
+    } = spec;
     let (w, h) = dims;
     let (mx0, my0, cw, ch) = crop;
     let sc = scale.clamp(0.25, 2.0);
@@ -2831,19 +2856,19 @@ pub fn composite_karaoke_mask_premul_scaled_u8(
 }
 
 /// Fast opaque-surface compositor for cropped u8 cached glyph alpha masks (zero GDI per frame).
-#[allow(clippy::too_many_arguments)]
-pub fn composite_text_mask_u8(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    mask: &[u8],
-    crop: (usize, usize, usize, usize),
-    dst_y0: i32,
-    clip_y: (i32, i32),
-    scan_x: (usize, usize),
-    color: (u8, u8, u8),
-    alpha: f32,
-    shadow_col: Option<(u8, u8, u8)>,
-) {
+pub struct TextMaskSpec<'a> {
+    pub mask: &'a [u8],
+    pub crop: (usize, usize, usize, usize),
+    pub dst_y0: i32,
+    pub clip_y: (i32, i32),
+    pub scan_x: (usize, usize),
+    pub color: (u8, u8, u8),
+    pub alpha: f32,
+    pub shadow_col: Option<(u8, u8, u8)>,
+}
+
+pub fn composite_text_mask_u8(buf: &mut [u32], dims: (usize, usize), spec: TextMaskSpec<'_>) {
+    let TextMaskSpec { mask, crop, dst_y0, clip_y, scan_x, color, alpha, shadow_col } = spec;
     let (w, h) = dims;
     let (mx0, my0, cw, ch) = crop;
     if alpha <= 0.005 || w == 0 || h == 0 || cw == 0 || ch == 0 {
@@ -2894,20 +2919,34 @@ pub fn composite_text_mask_u8(
 }
 
 /// Fast integer karaoke sweep compositor for cropped u8 cached glyph alpha masks.
-#[allow(clippy::too_many_arguments)]
+pub struct KaraokeMaskSpec<'a> {
+    pub mask: &'a [u8],
+    pub crop: (usize, usize, usize, usize),
+    pub dst_y0: i32,
+    pub clip_y: (i32, i32),
+    pub text_span: (f32, f32),
+    pub progress: f32,
+    pub enter: f32,
+    pub scale_f: f32,
+    pub pal: Palette,
+}
+
 pub fn composite_karaoke_mask_u8(
     buf: &mut [u32],
     dims: (usize, usize),
-    mask: &[u8],
-    crop: (usize, usize, usize, usize),
-    dst_y0: i32,
-    clip_y: (i32, i32),
-    text_span: (f32, f32),
-    progress: f32,
-    enter: f32,
-    scale_f: f32,
-    pal: Palette,
+    spec: KaraokeMaskSpec<'_>,
 ) {
+    let KaraokeMaskSpec {
+        mask,
+        crop,
+        dst_y0,
+        clip_y,
+        text_span,
+        progress,
+        enter,
+        scale_f,
+        pal,
+    } = spec;
     let (w, h) = dims;
     let (mx0, my0, cw, ch) = crop;
     let (text_left, text_w) = text_span;
@@ -2999,24 +3038,41 @@ pub fn composite_karaoke_mask_u8(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+pub struct KaraokeMaskU32Spec<'a> {
+    pub mask: &'a [u32],
+    pub mw: usize,
+    pub mh: usize,
+    pub dst_y0: i32,
+    pub clip_y0: i32,
+    pub clip_y1: i32,
+    pub text_left: f32,
+    pub text_w: f32,
+    pub progress: f32,
+    pub enter: f32,
+    pub scale_f: f32,
+    pub pal: Palette,
+}
+
 pub fn composite_karaoke_mask(
     buf: &mut [u32],
-    w: usize,
-    h: usize,
-    mask: &[u32],
-    mw: usize,
-    mh: usize,
-    dst_y0: i32,
-    clip_y0: i32,
-    clip_y1: i32,
-    text_left: f32,
-    text_w: f32,
-    progress: f32,
-    enter: f32,
-    scale_f: f32,
-    pal: Palette,
+    dims: (usize, usize),
+    spec: KaraokeMaskU32Spec<'_>,
 ) {
+    let (w, h) = dims;
+    let KaraokeMaskU32Spec {
+        mask,
+        mw,
+        mh,
+        dst_y0,
+        clip_y0,
+        clip_y1,
+        text_left,
+        text_w,
+        progress,
+        enter,
+        scale_f,
+        pal,
+    } = spec;
     if w == 0 || h == 0 || mw == 0 || mh == 0 || text_w <= 0.0 {
         return;
     }
@@ -3222,14 +3278,16 @@ pub fn render_frame_pixels_with_crossfade(
     if view.show_progress_bar {
         draw_progress_bar(
             buf,
-            w,
-            h,
-            view.dpi,
-            view.ai_fx.track_pos_ms,
-            view.ai_fx.track_dur_ms,
-            pal,
-            view.timeline_hover,
-            view.timeline_hover_x,
+            (w, h),
+            ProgressBarSpec {
+                dpi: view.dpi,
+                pos_ms: view.ai_fx.track_pos_ms,
+                dur_ms: view.ai_fx.track_dur_ms,
+                pal,
+                anim: 1.0,
+                hover_expand: view.timeline_hover,
+                hover_x: view.timeline_hover_x,
+            },
         );
     }
 
@@ -3401,7 +3459,22 @@ mod tests {
         }
         let pal = PaletteKind::Aurora.colors_with_custom(CustomColors::default());
         composite_karaoke_mask(
-            &mut buf, w, h, &mask, w, 24, 30, 0, h as i32, 20.0, 200.0, 0.5, 1.0, 1.0, pal,
+            &mut buf,
+            (w, h),
+            KaraokeMaskU32Spec {
+                mask: &mask,
+                mw: w,
+                mh: 24,
+                dst_y0: 30,
+                clip_y0: 0,
+                clip_y1: h as i32,
+                text_left: 20.0,
+                text_w: 200.0,
+                progress: 0.5,
+                enter: 1.0,
+                scale_f: 1.0,
+                pal,
+            },
         );
         let luma = |px: u32| ((px >> 16) & 0xFF) + ((px >> 8) & 0xFF) + (px & 0xFF);
         assert!(luma(buf[40 * w + 40]) > luma(buf[40 * w + 200]) + 100);
@@ -3527,7 +3600,11 @@ mod tests {
             assert!((vol_frac_from_y(pb, pt, pb) - 0.0).abs() < 1e-6);
             let mut pbuf = vec![0u32; (pw * ph) as usize];
             let pal = PaletteKind::Mono.colors_with_custom(CustomColors::default());
-            draw_vertical_volume_popup(&mut pbuf, (pw as usize, ph as usize), dpi, 0.75, false, false, 1.0, pal);
+            draw_vertical_volume_popup(
+                &mut pbuf,
+                (pw as usize, ph as usize),
+                VolumePopupSpec { dpi, level: 0.75, muted: false, dragging: false, anim: 1.0, pal },
+            );
             assert_eq!((pbuf[0] >> 24) & 0xFF, 0);
             assert!((pbuf[(ph as usize / 2) * pw as usize + pw as usize / 2] >> 24) & 0xFF > 200);
         }
@@ -3586,51 +3663,68 @@ mod tests {
         composite_karaoke_mask_premul_scaled_u8(
             &mut buf_small,
             (w, h),
-            &mask,
-            (70, 10, cw, ch),
-            (130.0, 20.0),
-            (130.0, 50.0),
-            0.72,
-            (0, h as i32),
-            cw as f32,
-            0.55,
-            1.0,
-            0.46,
-            1.0,
-            pal,
+            ScaledKaraokeMaskSpec {
+                mask: &mask,
+                crop: (70, 10, cw, ch),
+                pivot: (130.0, 20.0),
+                dst_center: (130.0, 50.0),
+                scale: 0.72,
+                clip_y: (0, h as i32),
+                text_w: cw as f32,
+                progress: 0.55,
+                enter: 1.0,
+                opacity: 0.46,
+                scale_f: 1.0,
+                pal,
+            },
         );
         let mut buf_full = vec![0u32; w * h];
-        draw_edge_subtitle_scrim(&mut buf_full, (w, h), 130.0, cw as f32, (20, 80), pal, 0.36, 1.0);
+        draw_edge_subtitle_scrim(
+            &mut buf_full,
+            (w, h),
+            SubtitleScrimSpec {
+                center_x: 130.0,
+                span_w: cw as f32,
+                y_bounds: (20, 80),
+                pal,
+                alpha: 0.36,
+                scale_f: 1.0,
+            },
+        );
         composite_karaoke_mask_premul_scaled_u8(
             &mut buf_full,
             (w, h),
-            &mask,
-            (70, 10, cw, ch),
-            (130.0, 20.0),
-            (130.0, 50.0),
-            1.0,
-            (0, h as i32),
-            cw as f32,
-            0.55,
-            1.0,
-            1.0,
-            1.0,
-            pal,
+            ScaledKaraokeMaskSpec {
+                mask: &mask,
+                crop: (70, 10, cw, ch),
+                pivot: (130.0, 20.0),
+                dst_center: (130.0, 50.0),
+                scale: 1.0,
+                clip_y: (0, h as i32),
+                text_w: cw as f32,
+                progress: 0.55,
+                enter: 1.0,
+                opacity: 1.0,
+                scale_f: 1.0,
+                pal,
+            },
         );
         let mut buf_text = vec![0u32; w * h];
         composite_text_mask_premul_scaled_u8(
             &mut buf_text,
             (w, h),
-            &mask,
-            (70, 10, cw, ch),
-            (130.0, 20.0),
-            (130.0, 50.0),
-            0.75,
-            (0, h as i32),
-            (0, w as i32),
-            pal.text,
-            0.65,
-            Some(((6, 8, 12), 0.65)),
+            ScaledTextMaskSpec {
+                mask: &mask,
+                crop: (70, 10, cw, ch),
+                pivot: (130.0, 20.0),
+                dst_center: (130.0, 50.0),
+                scale: 0.75,
+                clip_y: (0, h as i32),
+                dst_clip_x: (0, w as i32),
+                color: pal.text,
+                alpha: 0.65,
+                shadow: Some(((6, 8, 12), 0.65)),
+            },
         );
 
         let verify_premul = |buf: &[u32]| {

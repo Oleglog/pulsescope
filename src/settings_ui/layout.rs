@@ -1,4 +1,4 @@
-use crate::theme::WindowForm;
+pub(super) use crate::theme::{EdgeLayoutPreset, PaletteKind, WindowForm};
 use windows_sys::Win32::Foundation::RECT;
 
 pub(super) fn scale(px: i32, dpi: i32) -> i32 {
@@ -30,6 +30,7 @@ pub(super) enum HoverTarget {
     RailStatus,
     Toggle(usize),
     Mode(usize),
+    ScenePreset(usize),
     Palette(usize),
     Slider,
     JokerPackBtn,
@@ -46,6 +47,7 @@ pub(super) enum HoverTarget {
     OffsetReset,
     OffsetChip(usize),
     LyricsClearCacheBtn,
+    LyricsRetryBtn,
     Form(usize),
     ResetIslandBtn,
     EdgePreset(usize),
@@ -59,6 +61,7 @@ pub(super) enum HoverTarget {
     SourcePrev,
     SourceNext,
     SourceBox,
+    BridgeExtBtn,
     HkFsLink,
     HotkeyRow(usize),
     HotkeyResetBtn,
@@ -84,6 +87,7 @@ pub(super) struct VisibleFlags {
     pub(super) dancer_custom_start: usize,
     pub(super) dancer_has_pages: bool,
     pub(super) lyrics_on: bool,
+    pub(super) lyrics_empty: bool,
     pub(super) offset_chips_vis: usize,
     pub(super) form: WindowForm,
     pub(super) update_ready: bool,
@@ -131,6 +135,11 @@ pub(super) fn hit_hover(
             }
             if lay.tog_adaptive.contains(x, y) {
                 return HoverTarget::Toggle(14);
+            }
+            for (i, r) in lay.scene_presets.iter().enumerate() {
+                if r.contains(x, y) {
+                    return HoverTarget::ScenePreset(i);
+                }
             }
             if lay.tog_atmosphere.contains(x, y) {
                 return HoverTarget::Toggle(13);
@@ -229,6 +238,9 @@ pub(super) fn hit_hover(
             if lay.tog_edge_subtitles.contains(x, y) {
                 return HoverTarget::Toggle(22);
             }
+            if vis.lyrics_on && vis.lyrics_empty && lay.lyrics_retry_btn.contains(x, y) {
+                return HoverTarget::LyricsRetryBtn;
+            }
         }
         4 => {
             for (i, r) in lay.source_presets.iter().enumerate() {
@@ -251,6 +263,12 @@ pub(super) fn hit_hover(
             if lay.tog_media_ctrl.contains(x, y) {
                 return HoverTarget::Toggle(12);
             }
+            if lay.tog_bridge.contains(x, y) {
+                return HoverTarget::Toggle(23);
+            }
+            if lay.bridge_ext_btn.contains(x, y) {
+                return HoverTarget::BridgeExtBtn;
+            }
             if lay.tog_mini.contains(x, y) {
                 return HoverTarget::Toggle(1);
             }
@@ -259,6 +277,9 @@ pub(super) fn hit_hover(
             }
             if lay.tog_autohide.contains(x, y) {
                 return HoverTarget::Toggle(11);
+            }
+            if lay.tog_min_restore.contains(x, y) {
+                return HoverTarget::Toggle(24);
             }
             if !vis.uiaccess_active && lay.uiaccess_btn.contains(x, y) {
                 return HoverTarget::UiAccessBtn;
@@ -408,6 +429,8 @@ pub(super) struct TabLayout {
     pub(super) mode_desc_rc: BoxRc,
     pub(super) tog_adaptive: BoxRc,
     pub(super) adaptive_sub_rc: BoxRc,
+    pub(super) scene_preset_lbl_rc: BoxRc,
+    pub(super) scene_presets: [BoxRc; 3],
     pub(super) extras_card: BoxRc,
     pub(super) opacity_card: BoxRc,
     pub(super) atmosphere_hdr_rc: BoxRc,
@@ -454,6 +477,8 @@ pub(super) struct TabLayout {
     pub(super) tog_edge_subtitles: BoxRc,
     pub(super) edge_sub_desc_rc: BoxRc,
     pub(super) lyrics_preview_card: BoxRc,
+    pub(super) lyrics_badge_rc: BoxRc,
+    pub(super) lyrics_retry_btn: BoxRc,
     // Tab 4: Window & Forms (2-column Bento top + full-width spatial/EdgeAura bottom)
     pub(super) source_card: BoxRc,
     pub(super) source_presets: [BoxRc; 3],
@@ -462,11 +487,14 @@ pub(super) struct TabLayout {
     pub(super) source_next: BoxRc,
     pub(super) tog_media: BoxRc,
     pub(super) tog_media_ctrl: BoxRc,
+    pub(super) tog_bridge: BoxRc,
     pub(super) bridge_status_rc: BoxRc,
+    pub(super) bridge_ext_btn: BoxRc,
     pub(super) win_card: BoxRc,
     pub(super) tog_mini: BoxRc,
     pub(super) tog_topmost: BoxRc,
     pub(super) tog_autohide: BoxRc,
+    pub(super) tog_min_restore: BoxRc,
     pub(super) uiaccess_btn: BoxRc,
     pub(super) desk_fps_lbl: BoxRc,
     pub(super) desk_fps_btns: [BoxRc; 4],
@@ -499,6 +527,7 @@ pub(super) struct TabLayout {
     // Tab 6: Updates & Backup
     pub(super) update_card: BoxRc,
     pub(super) update_ver_rc: BoxRc,
+    pub(super) update_info_box: BoxRc,
     pub(super) update_status_rc: BoxRc,
     pub(super) update_notes_rc: BoxRc,
     pub(super) update_prog_rc: BoxRc,
@@ -581,28 +610,40 @@ impl TabLayout {
         // Shared live track strip (Tabs 0 & 1)
         let live_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(54) };
 
-        // Tab 0: Scene — adapts cleanly down to MIN_H and stretches gracefully when taller
-        let scene_avail = (h - live_card.b - s(12) - bottom_pad).max(s(300));
-        let mode_extra = ((scene_avail - s(304)) / 2).clamp(0, s(68));
+        // Tab 0: Scene — filled cleanly with Scene Reactivity presets (no empty bottom void)
+        let scene_avail = (h - live_card.b - s(12) - bottom_pad).max(s(330));
+        let mode_extra = ((scene_avail - s(360)) / 2).clamp(0, s(48));
         let mode_card = BoxRc {
             l: pad,
             t: live_card.b + s(12),
             r: pad + inner,
-            b: live_card.b + s(12) + s(188) + mode_extra,
+            b: live_card.b + s(12) + s(248) + mode_extra,
         };
-        let my1 = mode_card.t + s(34);
-        let mode_btn_h = s(50) + (mode_extra / 2).min(s(34));
+        let my1 = mode_card.t + s(32);
+        let mode_btn_h = s(50) + (mode_extra / 2).min(s(26));
         let modes = std::array::from_fn(|i| {
             let l = mx + i as i32 * (m5w + gap);
             let r = if i == 4 { mr } else { l + m5w };
             BoxRc { l, t: my1, r, b: my1 + mode_btn_h }
         });
-        let mode_desc_rc = BoxRc { l: mx, t: modes[0].b + s(8), r: mr, b: modes[0].b + s(26) };
-        let tog_adaptive = BoxRc { l: mx, t: mode_desc_rc.b + s(12), r: mr, b: mode_desc_rc.b + s(38) };
-        let adaptive_sub_rc = BoxRc { l: mx, t: tog_adaptive.b + s(3), r: mr, b: tog_adaptive.b + s(21) };
+        let mode_desc_rc = BoxRc { l: mx, t: modes[0].b + s(7), r: mr, b: modes[0].b + s(24) };
+        let tog_adaptive = BoxRc { l: mx, t: mode_desc_rc.b + s(10), r: mr, b: mode_desc_rc.b + s(34) };
+        let adaptive_sub_rc = BoxRc { l: mx, t: tog_adaptive.b + s(2), r: mr, b: tog_adaptive.b + s(18) };
+        let scene_preset_lbl_rc = BoxRc {
+            l: mx,
+            t: adaptive_sub_rc.b + s(12),
+            r: mr,
+            b: adaptive_sub_rc.b + s(28),
+        };
+        let sp_y = scene_preset_lbl_rc.b + s(4);
+        let scene_presets = std::array::from_fn(|i| {
+            let l = mx + i as i32 * (m3w + gap);
+            let r = if i == 2 { mr } else { l + m3w };
+            BoxRc { l, t: sp_y, r, b: sp_y + s(28) }
+        });
 
         let bento_t = mode_card.b + s(12);
-        let bento_h = s(104).max((h - bento_t - bottom_pad).min(s(128)));
+        let bento_h = (h - bento_t - bottom_pad).clamp(s(100), s(160));
         let extras_card = BoxRc { l: pad, t: bento_t, r: pad + (inner - gap) / 2, b: bento_t + bento_h };
         let opacity_card = BoxRc { l: extras_card.r + gap, t: bento_t, r: pad + inner, b: bento_t + bento_h };
 
@@ -670,7 +711,7 @@ impl TabLayout {
         let joker_pack_btn = BoxRc { l: mx, t: joker_desc_rc.b + s(8), r: mx + hw, b: joker_desc_rc.b + s(38) };
         let joker_reload_btn = BoxRc { l: mx + hw + gap, t: joker_desc_rc.b + s(8), r: mr, b: joker_desc_rc.b + s(38) };
 
-        let tip_h = s(56);
+        let tip_h = s(66);
         let dancer_t = joker_card.b + s(12);
         let dancer_avail = (h - dancer_t - s(10) - tip_h - bottom_pad).max(s(310));
         let fixed_dancer_chrome = s(140);
@@ -724,7 +765,7 @@ impl TabLayout {
             BoxRc { l, t: ochy, r, b: ochy + s(24) }
         });
         let lst_y = offset_chips[0].b + s(8);
-        let clr_w = s(118);
+        let clr_w = s(126);
         let lyrics_status_rc = BoxRc { l: mx, t: lst_y, r: mr - clr_w - gap, b: lst_y + s(24) };
         let lyrics_clear_cache_btn = BoxRc { l: mr - clr_w, t: lst_y, r: mr, b: lst_y + s(24) };
 
@@ -732,8 +773,25 @@ impl TabLayout {
         let tog_edge_subtitles = BoxRc { l: mx, t: edge_sub_card.t + s(10), r: mr, b: edge_sub_card.t + s(34) };
         let edge_sub_desc_rc = BoxRc { l: mx, t: tog_edge_subtitles.b + s(2), r: mr, b: edge_sub_card.b - s(8) };
         let lp_t = edge_sub_card.b + s(12);
-        let lp_h = (h - lp_t - bottom_pad).clamp(s(90), s(240));
+        let lp_h = (h - lp_t - bottom_pad).clamp(s(108), s(260));
         let lyrics_preview_card = BoxRc { l: pad, t: lp_t, r: pad + inner, b: lp_t + lp_h };
+        let lyrics_badge_rc = BoxRc {
+            l: lyrics_preview_card.r - s(168),
+            t: lyrics_preview_card.t + s(7),
+            r: lyrics_preview_card.r - s(12),
+            b: lyrics_preview_card.t + s(27),
+        };
+        let retry_w = s(148);
+        let retry_h = s(28);
+        let retry_cx = (lyrics_preview_card.l + lyrics_preview_card.r) / 2;
+        let retry_y = (lyrics_preview_card.t + lyrics_preview_card.h() / 2 + s(22))
+            .min(lyrics_preview_card.b - s(26) - retry_h);
+        let lyrics_retry_btn = BoxRc {
+            l: retry_cx - retry_w / 2,
+            t: retry_y,
+            r: retry_cx + retry_w / 2,
+            b: retry_y + retry_h,
+        };
 
         // Tab 4: Window & Forms — 2-column Bento top + full-width spatial/EdgeAura bottom
         let col_gap = s(12);
@@ -745,7 +803,7 @@ impl TabLayout {
         let cp = s(10);
         let c0_in = c0_r - c0_l - cp * 2;
 
-        let source_card = BoxRc { l: c0_l, t: top, r: c0_r, b: top + s(212) };
+        let source_card = BoxRc { l: c0_l, t: top, r: c0_r, b: top + s(226) };
         let s0x = c0_l + cp;
         let s0r = c0_r - cp;
         let sg = s(6);
@@ -754,41 +812,65 @@ impl TabLayout {
         let source_presets = std::array::from_fn(|i| {
             let l = s0x + i as i32 * (s3w + sg);
             let r = if i == 2 { s0r } else { l + s3w };
-            BoxRc { l, t: spy_src, r, b: spy_src + s(28) }
+            BoxRc { l, t: spy_src, r, b: spy_src + s(26) }
         });
-        let source_box = BoxRc { l: s0x, t: source_presets[0].b + s(8), r: s0r, b: source_presets[0].b + s(38) };
-        let aw = s(28);
+        let source_box = BoxRc { l: s0x, t: source_presets[0].b + s(7), r: s0r, b: source_presets[0].b + s(35) };
+        let aw = s(26);
         let source_prev = BoxRc { l: source_box.l, t: source_box.t, r: source_box.l + aw, b: source_box.b };
         let source_next = BoxRc { l: source_box.r - aw, t: source_box.t, r: source_box.r, b: source_box.b };
-        let tog_media = BoxRc { l: s0x, t: source_box.b + s(8), r: s0r, b: source_box.b + s(32) };
-        let tog_media_ctrl = BoxRc { l: s0x, t: tog_media.b + s(4), r: s0r, b: tog_media.b + s(28) };
-        let bridge_status_rc = BoxRc { l: s0x, t: tog_media_ctrl.b + s(6), r: s0r, b: source_card.b - s(6) };
+        let tog_media = BoxRc { l: s0x, t: source_box.b + s(6), r: s0r, b: source_box.b + s(28) };
+        let tog_media_ctrl = BoxRc { l: s0x, t: tog_media.b + s(3), r: s0r, b: tog_media.b + s(25) };
+        let tog_bridge = BoxRc { l: s0x, t: tog_media_ctrl.b + s(3), r: s0r, b: tog_media_ctrl.b + s(25) };
+        let ext_w = s(86);
+        let br_y = tog_bridge.b + s(6);
+        let bridge_status_rc = BoxRc { l: s0x, t: br_y, r: s0r - ext_w - s(6), b: source_card.b - s(8) };
+        let bridge_ext_btn = BoxRc {
+            l: s0r - ext_w,
+            t: br_y + ((bridge_status_rc.h() - s(24)) / 2).max(0),
+            r: s0r,
+            b: (br_y + ((bridge_status_rc.h() - s(24)) / 2).max(0) + s(24)).min(source_card.b - s(6)),
+        };
 
         let win_card = BoxRc { l: c1_l, t: top, r: c1_r, b: source_card.b };
         let s1x = c1_l + cp;
         let s1r = c1_r - cp;
         let s1_in = s1r - s1x;
-        let wy = win_card.t + s(28);
-        let tog_mini = BoxRc { l: s1x, t: wy, r: s1r, b: wy + s(24) };
-        let tog_topmost = BoxRc { l: s1x, t: tog_mini.b + s(4), r: s1r, b: tog_mini.b + s(28) };
-        let tog_autohide = BoxRc { l: s1x, t: tog_topmost.b + s(4), r: s1r, b: tog_topmost.b + s(28) };
-        let uiaccess_btn = BoxRc { l: s1x, t: tog_autohide.b + s(6), r: s1r, b: tog_autohide.b + s(32) };
+        let wy = win_card.t + s(26);
+        let tog_mini = BoxRc { l: s1x, t: wy, r: s1r, b: wy + s(22) };
+        let tog_topmost = BoxRc { l: s1x, t: tog_mini.b + s(2), r: s1r, b: tog_mini.b + s(24) };
+        let tog_autohide = BoxRc { l: s1x, t: tog_topmost.b + s(2), r: s1r, b: tog_topmost.b + s(24) };
+        let tog_min_restore = BoxRc { l: s1x, t: tog_autohide.b + s(2), r: s1r, b: tog_autohide.b + s(24) };
+        let uiaccess_btn = BoxRc { l: s1x, t: tog_min_restore.b + s(5), r: s1r, b: tog_min_restore.b + s(30) };
         let fgap = s(3);
-        let fbw = ((s1_in - s(62) - fgap * 3) / 4).clamp(s(33), s(58));
-        let f_tot = fbw * 4 + fgap * 3;
+        let lbl_min_w = s(52);
+        let f_avail = (s1_in - lbl_min_w - s(4) - fgap * 3).max(s(120));
+        let num_w = ((f_avail as f32 * 0.215).round() as i32).clamp(s(26), s(44));
+        let max_w = (f_avail - num_w * 3).max(s(46));
+        let f_tot = num_w * 3 + max_w + fgap * 3;
         let fx0 = s1r - f_tot;
-        let dfy = uiaccess_btn.b + s(8);
+        let dfy = uiaccess_btn.b + s(6);
         let desk_fps_lbl = BoxRc { l: s1x, t: dfy, r: fx0 - s(4), b: dfy + s(22) };
-        let desk_fps_btns = std::array::from_fn(|i| {
-            let bl = fx0 + i as i32 * (fbw + fgap);
-            BoxRc { l: bl, t: dfy, r: bl + fbw, b: dfy + s(22) }
-        });
-        let ffy = dfy + s(28);
+        let fwidths = [num_w, num_w, num_w, max_w];
+        let desk_fps_btns = {
+            let mut cur_x = fx0;
+            std::array::from_fn(|i| {
+                let bl = cur_x;
+                let br = bl + fwidths[i];
+                cur_x = br + fgap;
+                BoxRc { l: bl, t: dfy, r: br, b: dfy + s(22) }
+            })
+        };
+        let ffy = dfy + s(26);
         let fs_fps_lbl = BoxRc { l: s1x, t: ffy, r: fx0 - s(4), b: ffy + s(22) };
-        let fs_fps_btns = std::array::from_fn(|i| {
-            let bl = fx0 + i as i32 * (fbw + fgap);
-            BoxRc { l: bl, t: ffy, r: bl + fbw, b: ffy + s(22) }
-        });
+        let fs_fps_btns = {
+            let mut cur_x = fx0;
+            std::array::from_fn(|i| {
+                let bl = cur_x;
+                let br = bl + fwidths[i];
+                cur_x = br + fgap;
+                BoxRc { l: bl, t: ffy, r: br, b: ffy + s(22) }
+            })
+        };
 
         let sp_t = source_card.b + s(12);
         let sp_h = (h - sp_t - bottom_pad).clamp(s(264), s(440));
@@ -852,25 +934,32 @@ impl TabLayout {
         let hk_reset_btn = BoxRc { l: pad, t: hk_list_card.b + s(10), r: pad + inner, b: hk_list_card.b + s(42) };
         let hk_hint_rc = BoxRc { l: pad, t: hk_reset_btn.b + s(6), r: pad + inner, b: hk_reset_btn.b + s(28) };
 
-        // Tab 6: Updates & Backup — release notes box expands to fill extra height
+        // Tab 6: Updates & Backup — recessed info panel fills the vertical space meaningfully
         let backup_h = s(124);
         let upd_fixed_after = s(36) + backup_h;
         let upd_card_h = (h - top - upd_fixed_after - bottom_pad).clamp(s(280), s(520));
         let update_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + upd_card_h };
-        let update_ver_rc = BoxRc { l: mx, t: update_card.t + s(30), r: mr - s(92), b: update_card.t + s(64) };
-        let update_status_rc = BoxRc { l: mx, t: update_ver_rc.b + s(6), r: mr, b: update_ver_rc.b + s(30) };
+        let update_ver_rc = BoxRc { l: mx, t: update_card.t + s(30), r: mr - s(96), b: update_card.t + s(64) };
         let upd_bottom_btns_h = s(112); // prog bar + check/install + open btn + gaps
-        let notes_h = (update_card.b - (update_status_rc.b + s(4)) - upd_bottom_btns_h).max(s(50));
-        let update_notes_rc = BoxRc {
-            l: mx,
-            t: update_status_rc.b + s(4),
-            r: mr,
-            b: update_status_rc.b + s(4) + notes_h,
+        let info_t = update_ver_rc.b + s(8);
+        let info_h = (update_card.b - info_t - upd_bottom_btns_h).max(s(92));
+        let update_info_box = BoxRc { l: mx, t: info_t, r: mr, b: info_t + info_h };
+        let update_status_rc = BoxRc {
+            l: update_info_box.l + s(12),
+            t: update_info_box.t + s(10),
+            r: update_info_box.r - s(12),
+            b: update_info_box.t + s(34),
         };
-        let update_prog_rc = BoxRc { l: mx, t: update_notes_rc.b + s(8), r: mr, b: update_notes_rc.b + s(16) };
-        let update_check_btn = BoxRc { l: mx, t: update_prog_rc.b + s(10), r: mx + hw, b: update_prog_rc.b + s(44) };
-        let update_install_btn = BoxRc { l: mx + hw + gap, t: update_prog_rc.b + s(10), r: mr, b: update_prog_rc.b + s(44) };
-        let update_open_btn = BoxRc { l: mx, t: update_check_btn.b + s(10), r: mr, b: update_check_btn.b + s(42) };
+        let update_notes_rc = BoxRc {
+            l: update_info_box.l + s(12),
+            t: update_status_rc.b + s(6),
+            r: update_info_box.r - s(12),
+            b: update_info_box.b - s(10),
+        };
+        let update_prog_rc = BoxRc { l: mx, t: update_info_box.b + s(10), r: mr, b: update_info_box.b + s(18) };
+        let update_check_btn = BoxRc { l: mx, t: update_prog_rc.b + s(8), r: mx + hw, b: update_prog_rc.b + s(42) };
+        let update_install_btn = BoxRc { l: mx + hw + gap, t: update_prog_rc.b + s(8), r: mr, b: update_prog_rc.b + s(42) };
+        let update_open_btn = BoxRc { l: mx, t: update_check_btn.b + s(8), r: mr, b: update_check_btn.b + s(40) };
         let update_hint_rc = BoxRc { l: pad, t: update_card.b + s(10), r: pad + inner, b: update_card.b + s(30) };
 
         let backup_card = BoxRc { l: pad, t: update_hint_rc.b + s(10), r: pad + inner, b: update_hint_rc.b + s(10) + backup_h };
@@ -895,6 +984,8 @@ impl TabLayout {
             mode_desc_rc,
             tog_adaptive,
             adaptive_sub_rc,
+            scene_preset_lbl_rc,
+            scene_presets,
             extras_card,
             opacity_card,
             atmosphere_hdr_rc,
@@ -938,6 +1029,8 @@ impl TabLayout {
             tog_edge_subtitles,
             edge_sub_desc_rc,
             lyrics_preview_card,
+            lyrics_badge_rc,
+            lyrics_retry_btn,
             source_card,
             source_presets,
             source_box,
@@ -945,11 +1038,14 @@ impl TabLayout {
             source_next,
             tog_media,
             tog_media_ctrl,
+            tog_bridge,
             bridge_status_rc,
+            bridge_ext_btn,
             win_card,
             tog_mini,
             tog_topmost,
             tog_autohide,
+            tog_min_restore,
             uiaccess_btn,
             desk_fps_lbl,
             desk_fps_btns,
@@ -980,6 +1076,7 @@ impl TabLayout {
             hk_hint_rc,
             update_card,
             update_ver_rc,
+            update_info_box,
             update_status_rc,
             update_notes_rc,
             update_prog_rc,
@@ -1027,10 +1124,10 @@ pub(super) fn compute_settings_dock(
 
 pub(super) fn hero_row_parts(rc: BoxRc, dpi: i32, is_custom: bool) -> (BoxRc, BoxRc, Option<BoxRc>) {
     if is_custom {
-        let del_h = (rc.h() - scale(2, dpi)).max(scale(22, dpi)).min(rc.h());
+        let del_h = (rc.h() - scale(2, dpi)).max(scale(24, dpi)).min(rc.h());
         let del_t = rc.t + (rc.h() - del_h) / 2;
         let del_rc = BoxRc {
-            l: rc.r - scale(26, dpi),
+            l: rc.r - scale(28, dpi),
             t: del_t,
             r: rc.r - scale(2, dpi),
             b: del_t + del_h,

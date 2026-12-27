@@ -1,4 +1,5 @@
 use crate::hotkeys::HotkeysConfig;
+use crate::scene_pack::ScenePreset;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -360,6 +361,14 @@ pub struct AppSettings {
     #[serde(default)]
     pub mode: VizMode,
     #[serde(default)]
+    pub scene_preset: ScenePreset,
+    #[serde(default = "default_true")]
+    pub bridge_enabled: bool,
+    #[serde(default)]
+    pub bridge_token: String,
+    #[serde(default = "default_true")]
+    pub minimize_temp_restore: bool,
+    #[serde(default)]
     pub window_form: WindowForm,
     #[serde(default)]
     pub edge_layout: EdgeLayoutPreset,
@@ -469,6 +478,10 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             mode: VizMode::Bars,
+            scene_preset: ScenePreset::Balanced,
+            bridge_enabled: true,
+            bridge_token: String::new(),
+            minimize_temp_restore: true,
             window_form: WindowForm::Card,
             edge_layout: EdgeLayoutPreset::Center,
             edge_intensity_pct: default_edge_intensity(),
@@ -589,16 +602,21 @@ impl AppSettings {
         self.joker_switch.cam_zoom_strength = self.joker_switch.cam_zoom_strength.clamp(0.0, 1.5);
     }
 
-    /// Exports settings JSON safely so files can be shared and backed up.
+    /// Exports settings JSON safely without local bridge secrets.
     pub fn to_export_json(&self) -> io::Result<String> {
-        serde_json::to_string_pretty(self)
+        let mut sanitized = self.clone();
+        sanitized.bridge_token.clear();
+        serde_json::to_string_pretty(&sanitized)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    /// Imports settings JSON and clamps numeric fields to valid ranges.
+    /// Imports settings JSON, preserving existing local bridge token if omitted, and clamps values.
     pub fn import_from_json(&self, raw: &str) -> Result<Self, String> {
         let mut imported: Self =
             serde_json::from_str(raw).map_err(|e| format!("неверный JSON: {e}"))?;
+        if imported.bridge_token.is_empty() && !self.bridge_token.is_empty() {
+            imported.bridge_token = self.bridge_token.clone();
+        }
         imported.sanitize();
         Ok(imported)
     }

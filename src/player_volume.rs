@@ -4,6 +4,7 @@ use crate::volume::clamp_volume;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::VARIANT;
@@ -28,6 +29,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_USER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
+
+static MINIMIZE_TEMP_RESTORE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_minimize_temp_restore(enabled: bool) {
+    MINIMIZE_TEMP_RESTORE.store(enabled, Ordering::Release);
+}
 
 const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 
@@ -673,7 +680,7 @@ impl DirectVolumeDriver {
                     .copied()
                     .unwrap_or(false);
                 if iconic_or_hidden && known_blocked {
-                    if taskbar_minimized {
+                    if taskbar_minimized && MINIMIZE_TEMP_RESTORE.load(Ordering::Acquire) {
                         let cooling = self
                             .restore_click_fail_until
                             .get(&app_key)
@@ -733,7 +740,9 @@ impl DirectVolumeDriver {
                         if !verified {
                             if iconic_or_hidden {
                                 self.minimized_click_blocked.insert(app_key.clone(), true);
-                                if taskbar_minimized {
+                                if taskbar_minimized
+                                    && MINIMIZE_TEMP_RESTORE.load(Ordering::Acquire)
+                                {
                                     if let Some(after) = set_minimized_direct_click(
                                         hwnd, &slider, &range, min_v, max_v, frac,
                                     ) {

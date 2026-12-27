@@ -236,19 +236,28 @@ fn collect_target_sessions(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sync_current(
-    handles: &AudioHandles,
-    direct: &mut DirectVolumeDriver,
+struct VolWorkerCtx<'a> {
+    handles: &'a AudioHandles,
+    direct: &'a mut DirectVolumeDriver,
     target_pid: Option<u32>,
-    target_app: &str,
-    name_cache: &mut HashMap<u32, String>,
-    level_bits: &AtomicU32,
-    muted: &AtomicBool,
-    backend: &AtomicU8,
-    cmd_seq: &AtomicU64,
-    seen_seq: u64,
-) -> bool {
+    target_app: &'a str,
+    name_cache: &'a mut HashMap<u32, String>,
+    level_bits: &'a AtomicU32,
+    muted: &'a AtomicBool,
+    backend: &'a AtomicU8,
+    cmd_seq: &'a AtomicU64,
+}
+
+fn sync_current(ctx: &mut VolWorkerCtx<'_>, seen_seq: u64) -> bool {
+    let handles = ctx.handles;
+    let direct = &mut *ctx.direct;
+    let target_pid = ctx.target_pid;
+    let target_app = ctx.target_app;
+    let name_cache = &mut *ctx.name_cache;
+    let level_bits = ctx.level_bits;
+    let muted = ctx.muted;
+    let backend = ctx.backend;
+    let cmd_seq = ctx.cmd_seq;
     match direct.read(target_pid, target_app) {
         DirectOutcome::Value(st) => {
             let b = match st.source {
@@ -316,20 +325,16 @@ fn sync_current(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_volume_cmd(
-    handles: &AudioHandles,
-    direct: &mut DirectVolumeDriver,
-    target_pid: Option<u32>,
-    target_app: &str,
-    name_cache: &mut HashMap<u32, String>,
-    cmd_set: Option<f32>,
-    applied_seq: u64,
-    cmd_seq: &AtomicU64,
-    backend: &AtomicU8,
-    level_bits: &AtomicU32,
-    muted_out: &AtomicBool,
-) -> bool {
+fn apply_volume_cmd(ctx: &mut VolWorkerCtx<'_>, cmd_set: Option<f32>, applied_seq: u64) -> bool {
+    let handles = ctx.handles;
+    let direct = &mut *ctx.direct;
+    let target_pid = ctx.target_pid;
+    let target_app = ctx.target_app;
+    let name_cache = &mut *ctx.name_cache;
+    let cmd_seq = ctx.cmd_seq;
+    let backend = ctx.backend;
+    let level_bits = ctx.level_bits;
+    let muted_out = ctx.muted;
     let direct_res = match cmd_set {
         Some(lvl) => direct.set_level(target_pid, target_app, lvl),
         None => direct.toggle_mute(target_pid, target_app),
@@ -459,18 +464,18 @@ fn worker_loop(
 
     if let Some(ref h) = handles {
         let seen = cmd_seq.load(Ordering::Acquire);
-        sync_current(
-            h,
-            &mut direct,
+        let mut ctx = VolWorkerCtx {
+            handles: h,
+            direct: &mut direct,
             target_pid,
-            &target_app,
-            &mut name_cache,
-            &level_bits,
-            &muted,
-            &backend,
-            &cmd_seq,
-            seen,
-        );
+            target_app: &target_app,
+            name_cache: &mut name_cache,
+            level_bits: &level_bits,
+            muted: &muted,
+            backend: &backend,
+            cmd_seq: &cmd_seq,
+        };
+        sync_current(&mut ctx, seen);
     }
 
     loop {
@@ -563,35 +568,34 @@ fn worker_loop(
                 if let Some(ref h) = handles {
                     if let Some((seq, cmd_opt)) = latest_vol {
                         last_cmd_at = Some(Instant::now());
-                        if !apply_volume_cmd(
-                            h,
-                            &mut direct,
+                        let mut ctx = VolWorkerCtx {
+                            handles: h,
+                            direct: &mut direct,
                             target_pid,
-                            &target_app,
-                            &mut name_cache,
-                            cmd_opt,
-                            seq,
-                            &cmd_seq,
-                            &backend,
-                            &level_bits,
-                            &muted,
-                        ) {
+                            target_app: &target_app,
+                            name_cache: &mut name_cache,
+                            level_bits: &level_bits,
+                            muted: &muted,
+                            backend: &backend,
+                            cmd_seq: &cmd_seq,
+                        };
+                        if !apply_volume_cmd(&mut ctx, cmd_opt, seq) {
                             handles = open_audio();
                         }
                     } else if target_changed {
                         let seen = cmd_seq.load(Ordering::Acquire);
-                        if !sync_current(
-                            h,
-                            &mut direct,
+                        let mut ctx = VolWorkerCtx {
+                            handles: h,
+                            direct: &mut direct,
                             target_pid,
-                            &target_app,
-                            &mut name_cache,
-                            &level_bits,
-                            &muted,
-                            &backend,
-                            &cmd_seq,
-                            seen,
-                        ) {
+                            target_app: &target_app,
+                            name_cache: &mut name_cache,
+                            level_bits: &level_bits,
+                            muted: &muted,
+                            backend: &backend,
+                            cmd_seq: &cmd_seq,
+                        };
+                        if !sync_current(&mut ctx, seen) {
                             handles = open_audio();
                         }
                     }
@@ -606,35 +610,35 @@ fn worker_loop(
                 }
                 let seen = cmd_seq.load(Ordering::Acquire);
                 if let Some(ref h) = handles {
-                    if !sync_current(
-                        h,
-                        &mut direct,
+                    let mut ctx = VolWorkerCtx {
+                        handles: h,
+                        direct: &mut direct,
                         target_pid,
-                        &target_app,
-                        &mut name_cache,
-                        &level_bits,
-                        &muted,
-                        &backend,
-                        &cmd_seq,
-                        seen,
-                    ) {
+                        target_app: &target_app,
+                        name_cache: &mut name_cache,
+                        level_bits: &level_bits,
+                        muted: &muted,
+                        backend: &backend,
+                        cmd_seq: &cmd_seq,
+                    };
+                    if !sync_current(&mut ctx, seen) {
                         handles = open_audio();
                     }
                 } else {
                     handles = open_audio();
                     if let Some(ref h) = handles {
-                        sync_current(
-                            h,
-                            &mut direct,
+                        let mut ctx = VolWorkerCtx {
+                            handles: h,
+                            direct: &mut direct,
                             target_pid,
-                            &target_app,
-                            &mut name_cache,
-                            &level_bits,
-                            &muted,
-                            &backend,
-                            &cmd_seq,
-                            seen,
-                        );
+                            target_app: &target_app,
+                            name_cache: &mut name_cache,
+                            level_bits: &level_bits,
+                            muted: &muted,
+                            backend: &backend,
+                            cmd_seq: &cmd_seq,
+                        };
+                        sync_current(&mut ctx, seen);
                     }
                 }
             }

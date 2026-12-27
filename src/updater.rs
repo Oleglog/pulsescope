@@ -443,11 +443,55 @@ pub fn is_allowed_download_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
-    matches!(
-        host.as_str(),
-        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
-    )
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => return false,
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return false;
+    }
+    let host = authority.to_ascii_lowercase();
+    let path_only = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match host.as_str() {
+        "github.com" => path_only.starts_with("/oleglog/pulsescope/releases/download/"),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => {
+            path_only.len() > 1 && !path_only.contains("..")
+        }
+        _ => false,
+    }
+}
+
+fn fetch_release_binary(agent: &ureq::Agent, initial_url: &str) -> Result<ureq::Response, String> {
+    let mut current = initial_url.to_string();
+    for _ in 0..5 {
+        if !is_allowed_download_url(&current) {
+            return Err("Отклонён небезопасный адрес загрузки".to_string());
+        }
+        match agent.get(&current).call() {
+            Ok(resp) => {
+                let code = resp.status();
+                if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                    let Some(loc) = resp.header("Location") else {
+                        return Err("Пустой редирект при загрузке".to_string());
+                    };
+                    current = loc.trim().to_string();
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(_) => return Err("Ошибка загрузки с GitHub".to_string()),
+        }
+    }
+    Err("Слишком много редиректов при загрузке".to_string())
 }
 
 fn summarize_notes(raw: &str) -> String {
@@ -573,6 +617,15 @@ pub fn check_for_updates() {
                     .map(|h| h.trim().to_ascii_lowercase())
                     .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             });
+            if expected_sha256.is_none() {
+                set_status(
+                    UpdateStatus::Error(
+                        "В релизе нет SHA256 — установка отклонена".to_string(),
+                    ),
+                    false,
+                );
+                return;
+            }
 
             set_status(
                 UpdateStatus::Available {
@@ -641,19 +694,26 @@ pub fn download_and_install() {
             let staged_path = std::env::temp_dir()
                 .join(format!("pulsescope_update_{}.exe", std::process::id()));
 
+            let Some(ref expected_sha_hex) = expected_sha else {
+                set_status(
+                    UpdateStatus::Error(
+                        "Отсутствует SHA256 для проверки целостности".to_string(),
+                    ),
+                    false,
+                );
+                return;
+            };
             let agent = ureq::AgentBuilder::new()
+                .redirects(0)
                 .timeout_connect(Duration::from_secs(10))
                 .timeout_read(Duration::from_secs(30))
                 .user_agent(concat!("PulseScope/", env!("CARGO_PKG_VERSION")))
                 .build();
 
-            let resp = match agent.get(&url).call() {
+            let resp = match fetch_release_binary(&agent, &url) {
                 Ok(r) => r,
-                Err(_) => {
-                    set_status(
-                        UpdateStatus::Error("Ошибка загрузки с GitHub".to_string()),
-                        false,
-                    );
+                Err(msg) => {
+                    set_status(UpdateStatus::Error(msg), false);
                     return;
                 }
             };
@@ -738,15 +798,13 @@ pub fn download_and_install() {
             }
 
             let actual_sha = hasher.finalize_hex();
-            if let Some(ref exp) = expected_sha {
-                if actual_sha != *exp {
-                    let _ = fs::remove_file(&staged_path);
-                    set_status(
-                        UpdateStatus::Error("Не совпала контрольная сумма SHA256".to_string()),
-                        false,
-                    );
-                    return;
-                }
+            if actual_sha != *expected_sha_hex {
+                let _ = fs::remove_file(&staged_path);
+                set_status(
+                    UpdateStatus::Error("Не совпала контрольная сумма SHA256".to_string()),
+                    false,
+                );
+                return;
             }
 
             set_status(
@@ -966,6 +1024,18 @@ mod tests {
         ));
         assert!(!is_allowed_download_url(
             "http://github.com/Oleglog/pulsescope/releases/download/v0.26.0/pulsescope.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/other/repo/releases/download/v1.0.0/pulsescope.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com:443/Oleglog/pulsescope/releases/download/v1.0.0/pulsescope.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com@evil.example/pulsescope.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://objects.githubusercontent.com/../evil.exe"
         ));
         assert!(!is_allowed_download_url("https://evil.example/pulsescope.exe"));
     }

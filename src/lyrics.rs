@@ -453,6 +453,22 @@ impl LyricsMonitor {
         removed
     }
 
+    pub fn retry_current_track(&self) {
+        let key_opt = self.state.lock().ok().and_then(|mut g| {
+            if !g.enabled || g.desired_cache_key.is_empty() {
+                return None;
+            }
+            let key = g.desired_cache_key.clone();
+            g.status = LyricsSourceStatus::Searching;
+            g.clear_cache_rev = g.clear_cache_rev.wrapping_add(1);
+            Some(key)
+        });
+        if let Some(key) = key_opt {
+            let path = lyrics_cache_dir().join(lyrics_cache_filename(&key));
+            let _ = fs::remove_file(&path);
+        }
+    }
+
     pub fn structure_if_changed(&self, last_rev: &mut u64) -> Option<LyricStructure> {
         let guard = self.state.lock().ok()?;
         if guard.structure_rev == *last_rev {

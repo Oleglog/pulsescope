@@ -15,17 +15,18 @@ use crate::render::{
     draw_edge_subtitle_scrim, draw_status_dot, draw_vertical_volume_popup,
     draw_volume_hud_pill, edge_aura_capsule_rect, edge_aura_gear_rect, edge_aura_media_rects,
     edge_aura_ribbon_max_h, edge_aura_title_row_y, edge_aura_top_row_y, edge_aura_volume_rect,
-    gear_button_rect, island_controls_shift_x,
-    media_next_rect, media_play_rect, media_prev_rect, media_repeat_rect, media_volume_rect,
-    mini_button_rect, render_frame_pixels_with_crossfade, sd_round_rect, shift_btn_rect_x,
-    show_edge_aura_time, vol_frac_from_y, vol_popup_size, vol_popup_track_y, BtnRect, FrameView,
-    FxState, HoverButton, VizAiFx,
+    gear_button_rect, island_controls_shift_x, media_next_rect, media_play_rect, media_prev_rect,
+    media_repeat_rect, media_volume_rect, mini_button_rect, render_frame_pixels_with_crossfade,
+    sd_round_rect, shift_btn_rect_x, show_edge_aura_time, vol_frac_from_y, vol_popup_size,
+    vol_popup_track_y, BtnRect, FrameView, FxState, HoverButton, KaraokeMaskSpec,
+    ScaledKaraokeMaskSpec, ScaledTextMaskSpec, SubtitleScrimSpec, TextMaskSpec, VizAiFx,
+    VolumeHudPillSpec, VolumePopupSpec,
 };
-use crate::scene_pack::SceneReactivity;
+use crate::scene_pack::ScenePreset;
 use crate::scenes::{
     blend_premul_px, blend_premul_px_q8, draw_edge_aura_progress_bar, draw_instrumental_bloom,
     draw_instrumental_bloom_ex, edge_aura_progress_rect, edge_aura_seek_ms, progress_bar_rect,
-    timeline_seek_ms,
+    timeline_seek_ms, BloomSpec, ProgressBarSpec,
 };
 use crate::settings_ui;
 use crate::theme::{
@@ -412,7 +413,12 @@ impl AppState {
             analyzer: SpectrumAnalyzer::new(),
             music_ai,
             volume,
-            bridge: MediaBridge::start(),
+            bridge: {
+                crate::bridge::set_enabled(settings.bridge_enabled);
+                crate::bridge::set_token(&settings.bridge_token);
+                crate::player_volume::set_minimize_temp_restore(settings.minimize_temp_restore);
+                MediaBridge::start()
+            },
             hotkey_mgr: HotkeyManager::new(),
             volume_level,
             volume_muted,
@@ -604,6 +610,55 @@ pub fn set_mode(mode: VizMode) {
         s.auto_timer_sec = 0.0;
         s.save();
     });
+}
+
+pub fn set_scene_preset(preset: ScenePreset) {
+    with_state(|s| {
+        s.settings.scene_preset = preset;
+        s.force_redraw = true;
+        s.save();
+    });
+}
+
+pub fn set_bridge_enabled(enabled: bool) {
+    crate::bridge::set_enabled(enabled);
+    with_state(|s| {
+        s.settings.bridge_enabled = enabled;
+        s.save();
+    });
+}
+
+pub fn set_minimize_temp_restore(enabled: bool) {
+    crate::player_volume::set_minimize_temp_restore(enabled);
+    with_state(|s| {
+        s.settings.minimize_temp_restore = enabled;
+        s.save();
+    });
+}
+
+pub fn retry_lyrics_search() {
+    with_state(|s| {
+        s.lyrics.retry_current_track();
+        s.force_redraw = true;
+    });
+}
+
+pub fn open_extension_folder() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let ext_dir = dir.join("browser-extension");
+            if ext_dir.is_dir() {
+                let _ = std::process::Command::new("explorer").arg(&ext_dir).spawn();
+                return;
+            }
+        }
+    }
+    let cwd_ext = std::path::PathBuf::from("browser-extension");
+    if cwd_ext.is_dir() {
+        let _ = std::process::Command::new("explorer").arg(&cwd_ext).spawn();
+        return;
+    }
+    crate::updater::open_releases_page();
 }
 
 
@@ -930,6 +985,9 @@ pub fn import_settings_from_path(path: &std::path::Path) -> Result<(), String> {
     let eff_topmost = with_state(|s| {
         let next = s.settings.import_from_json(&raw)?;
         s.settings = next;
+        crate::bridge::set_enabled(s.settings.bridge_enabled);
+        crate::bridge::set_token(&s.settings.bridge_token);
+        crate::player_volume::set_minimize_temp_restore(s.settings.minimize_temp_restore);
         s.cached_edge_monitor = None;
         let suspend = (!s.settings.show_in_fullscreen() && s.fs_active)
             || settings_ui::is_capturing_hotkey();
@@ -1789,12 +1847,14 @@ unsafe fn present_vol_popup(popup_hwnd: HWND) {
         let (top_cy, bot_cy) = draw_vertical_volume_popup(
             pixels,
             (pw as usize, ph as usize),
-            dpi,
-            state.volume_level,
-            state.volume_muted,
-            state.drag == DragAction::VolumePopup,
-            a,
-            pal,
+            VolumePopupSpec {
+                dpi,
+                level: state.volume_level,
+                muted: state.volume_muted,
+                dragging: state.drag == DragAction::VolumePopup,
+                anim: a,
+                pal,
+            },
         );
 
         let pct = (state.volume_level.clamp(0.0, 1.0) * 100.0).round() as i32;
@@ -1817,15 +1877,17 @@ unsafe fn present_vol_popup(popup_hwnd: HWND) {
                 pixels,
                 (pw as usize, ph as usize),
                 scratch,
-                state.font_mono,
-                txt,
-                0,
-                pw,
-                DT_CENTER,
-                dst_y0,
-                col,
-                a * alpha_mul,
-                false,
+                TextAlphaDraw {
+                    font: state.font_mono,
+                    text: txt,
+                    pad_x: 0,
+                    max_w: pw,
+                    align_flag: DT_CENTER,
+                    dst_y0,
+                    color: col,
+                    alpha: a * alpha_mul,
+                    shadow: false,
+                },
             );
         }
         let pt_dst = POINT { x: px, y: py };
@@ -1938,21 +2000,35 @@ unsafe extern "system" fn vol_popup_wnd_proc(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_volume_hud_overlay(
-    pixels: &mut [u32],
-    dims: (usize, usize),
-    scratch: &DibSurface,
+struct VolumeHudDraw<'a> {
     font_mono: HFONT,
     center: (f32, f32),
     level: f32,
     muted: bool,
-    source_label: Option<&str>,
+    source_label: Option<&'a str>,
     alpha: f32,
     pal: Palette,
     scale_f: f32,
     is_premul: bool,
+}
+
+unsafe fn draw_volume_hud_overlay(
+    pixels: &mut [u32],
+    dims: (usize, usize),
+    scratch: &DibSurface,
+    spec: VolumeHudDraw<'_>,
 ) {
+    let VolumeHudDraw {
+        font_mono,
+        center,
+        level,
+        muted,
+        source_label,
+        alpha,
+        pal,
+        scale_f,
+        is_premul,
+    } = spec;
     if alpha <= 0.02 {
         return;
     }
@@ -1981,14 +2057,16 @@ unsafe fn draw_volume_hud_overlay(
             let (text_left_x, pill_cy) = draw_volume_hud_pill(
                 pixels,
                 (uw, uh),
-                center,
-                entry.text_w as f32,
-                level,
-                muted,
-                alpha,
-                pal,
-                scale_f,
-                is_premul,
+                VolumeHudPillSpec {
+                    center,
+                    text_w: entry.text_w as f32,
+                    level,
+                    muted,
+                    alpha,
+                    pal,
+                    scale_f,
+                    is_premul,
+                },
             );
             let shift_x = text_left_x - entry.text_left;
             let dst_y0 = pill_cy - scratch.h / 2;
@@ -2016,8 +2094,7 @@ unsafe fn draw_volume_hud_overlay(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cursor_hover_state(
+struct CursorHoverInput {
     hwnd: HWND,
     hover_anim: f32,
     win_w: i32,
@@ -2026,7 +2103,19 @@ fn cursor_hover_state(
     show_repeat: bool,
     edge_cfg: (bool, EdgeLayoutPreset, u8),
     island_cfg: (bool, f32),
-) -> (bool, HoverButton) {
+}
+
+fn cursor_hover_state(inp: CursorHoverInput) -> (bool, HoverButton) {
+    let CursorHoverInput {
+        hwnd,
+        hover_anim,
+        win_w,
+        win_h,
+        show_media_controls,
+        show_repeat,
+        edge_cfg,
+        island_cfg,
+    } = inp;
     let (is_edge, edge_layout, edge_h_px) = edge_cfg;
     let (is_island, island_expand) = island_cfg;
     let mut pt = POINT { x: 0, y: 0 };
@@ -2140,17 +2229,21 @@ fn tooltip_label_for_btn(btn: HoverButton, is_playing: bool, mini_mode: bool, re
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TooltipDraw<'a> {
+    font_mono: HFONT,
+    anchor: BtnRect,
+    text: &'a str,
+    dpi: i32,
+    is_premul: bool,
+}
+
 unsafe fn draw_button_tooltip(
     pixels: &mut [u32],
     dims: (usize, usize),
     scratch: &DibSurface,
-    font_mono: HFONT,
-    anchor: BtnRect,
-    text: &str,
-    dpi: i32,
-    is_premul: bool,
+    spec: TooltipDraw<'_>,
 ) {
+    let TooltipDraw { font_mono, anchor, text, dpi, is_premul } = spec;
     let (uw, uh) = dims;
     let scale_f = dpi.max(72) as f32 / 96.0;
     with_cached_text_mask(
@@ -2469,13 +2562,9 @@ unsafe fn with_cached_text_mask<R>(
     res
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_cached_text_alpha(
-    pixels: &mut [u32],
-    dims: (usize, usize),
-    scratch: &DibSurface,
+struct TextAlphaDraw<'a> {
     font: HFONT,
-    text: &str,
+    text: &'a str,
     pad_x: i32,
     max_w: i32,
     align_flag: u32,
@@ -2483,26 +2572,37 @@ unsafe fn draw_cached_text_alpha(
     color: (u8, u8, u8),
     alpha: f32,
     shadow: bool,
+}
+
+unsafe fn draw_cached_text_alpha(
+    pixels: &mut [u32],
+    dims: (usize, usize),
+    scratch: &DibSurface,
+    spec: TextAlphaDraw<'_>,
 ) -> (i32, i32) {
-    let (w, h) = dims;
+    let TextAlphaDraw { font, text, pad_x, max_w, align_flag, dst_y0, color, alpha, shadow } = spec;
     let sa_q8 = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
     with_cached_text_mask(scratch, font, text, pad_x, max_w, align_flag, |entry| {
-        blit_cached_alpha(pixels, w, h, entry, dst_y0, color, sa_q8, shadow);
+        blit_cached_alpha(pixels, dims, entry, AlphaBlitSpec { dst_y0, color, sa_q8, shadow });
         (entry.text_left, entry.text_w)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn blit_cached_alpha(
-    pixels: &mut [u32],
-    w: usize,
-    h: usize,
-    entry: &CachedTextMask,
+struct AlphaBlitSpec {
     dst_y0: i32,
     color: (u8, u8, u8),
     sa_q8: u32,
     shadow: bool,
+}
+
+fn blit_cached_alpha(
+    pixels: &mut [u32],
+    dims: (usize, usize),
+    entry: &CachedTextMask,
+    spec: AlphaBlitSpec,
 ) {
+    let (w, h) = dims;
+    let AlphaBlitSpec { dst_y0, color, sa_q8, shadow } = spec;
     if sa_q8 == 0 || entry.crop_w == 0 || entry.crop_h == 0 {
         return;
     }
@@ -2649,7 +2749,7 @@ unsafe fn present_widget(hwnd: HWND) {
             show_progress_bar,
             timeline_hover: state.timeline_hover,
             timeline_hover_x: state.timeline_hover_x,
-            reactivity: SceneReactivity::default(),
+            reactivity: state.settings.scene_preset.reactivity(),
             island_expand: state.island_expand,
             ai_fx: state.viz_ai_fx,
             fx: &state.fx,
@@ -2784,15 +2884,17 @@ unsafe fn present_widget(hwnd: HWND) {
                                     pixels,
                                     (uw, uh),
                                     scratch,
-                                    state.font_title,
-                                    &media_text,
-                                    title_x,
-                                    title_max_w,
-                                    title_align,
-                                    title_cy - scratch.h / 2,
-                                    pal.text,
-                                    alpha,
-                                    true,
+                                    TextAlphaDraw {
+                                        font: state.font_title,
+                                        text: &media_text,
+                                        pad_x: title_x,
+                                        max_w: title_max_w,
+                                        align_flag: title_align,
+                                        dst_y0: title_cy - scratch.h / 2,
+                                        color: pal.text,
+                                        alpha,
+                                        shadow: true,
+                                    },
                                 );
                             }
                             if show_time {
@@ -2809,15 +2911,17 @@ unsafe fn present_widget(hwnd: HWND) {
                                         pixels,
                                         (uw, uh),
                                         scratch,
-                                        state.font_mono,
-                                        &time_label,
-                                        rx0,
-                                        (rx1 - rx0).max(40),
-                                        DT_RIGHT,
-                                        row_cy - scratch.h / 2,
-                                        pal.muted,
-                                        alpha * 0.94,
-                                        true,
+                                        TextAlphaDraw {
+                                            font: state.font_mono,
+                                            text: &time_label,
+                                            pad_x: rx0,
+                                            max_w: (rx1 - rx0).max(40),
+                                            align_flag: DT_RIGHT,
+                                            dst_y0: row_cy - scratch.h / 2,
+                                            color: pal.muted,
+                                            alpha: alpha * 0.94,
+                                            shadow: true,
+                                        },
                                     );
                                 }
                             }
@@ -2830,15 +2934,16 @@ unsafe fn present_widget(hwnd: HWND) {
                 if dur > 0 && state.edge_aura_h >= scale(48, dpi) as f32 {
                     draw_edge_aura_progress_bar(
                         pixels,
-                        uw,
-                        uh,
-                        dpi,
-                        state.media_info.estimated_position_ms(),
-                        dur,
-                        pal,
-                        alpha,
-                        state.timeline_hover,
-                        state.timeline_hover_x,
+                        (uw, uh),
+                        ProgressBarSpec {
+                            dpi,
+                            pos_ms: state.media_info.estimated_position_ms(),
+                            dur_ms: dur,
+                            pal,
+                            anim: alpha,
+                            hover_expand: state.timeline_hover,
+                            hover_x: state.timeline_hover_x,
+                        },
                     );
                     if state.timeline_hover > 0.35 {
                         if let Some(scratch) = state.text_scratch.as_ref() {
@@ -2985,12 +3090,14 @@ unsafe fn present_widget(hwnd: HWND) {
                         draw_edge_subtitle_scrim(
                             pixels,
                             (uw, uh),
-                            center_x,
-                            scrim_w,
-                            (scrim_top, scrim_bot),
-                            pal,
-                            0.46 + 0.18 * h_ease,
-                            scale_f,
+                            SubtitleScrimSpec {
+                                center_x,
+                                span_w: scrim_w,
+                                y_bounds: (scrim_top, scrim_bot),
+                                pal,
+                                alpha: 0.46 + 0.18 * h_ease,
+                                scale_f,
+                            },
                         );
                         edge_cur_dirty_top = edge_cur_dirty_top.min(scrim_top.max(0) as usize);
                     }
@@ -3002,13 +3109,15 @@ unsafe fn present_widget(hwnd: HWND) {
                         draw_instrumental_bloom_ex(
                             pixels,
                             (uw, uh),
-                            (center_x, center_y),
-                            scale_f * text_scale,
-                            state.analyzer.phase(),
-                            pal,
-                            state.instrumental_fade,
-                            active_op,
-                            true,
+                            BloomSpec {
+                                center: (center_x, center_y),
+                                scale_f: scale_f * text_scale,
+                                phase: state.analyzer.phase(),
+                                pal,
+                                open_factor: state.instrumental_fade,
+                                opacity: active_op,
+                                premul: true,
+                            },
                         );
                     }
 
@@ -3034,16 +3143,18 @@ unsafe fn present_widget(hwnd: HWND) {
                                             composite_text_mask_premul_scaled_u8(
                                                 pixels,
                                                 (uw, uh),
-                                                &e.alpha,
-                                                (e.x0, e.y0, e.crop_w, e.crop_h),
-                                                (src_cx, sh_half),
-                                                (center_x, py),
-                                                text_scale,
-                                                (stage_top, clip_y1),
-                                                (0, w),
-                                                pal.text,
-                                                alpha,
-                                                Some((shadow_col, 0.58)),
+                                                ScaledTextMaskSpec {
+                                                    mask: &e.alpha,
+                                                    crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                    pivot: (src_cx, sh_half),
+                                                    dst_center: (center_x, py),
+                                                    scale: text_scale,
+                                                    clip_y: (stage_top, clip_y1),
+                                                    dst_clip_x: (0, w),
+                                                    color: pal.text,
+                                                    alpha,
+                                                    shadow: Some((shadow_col, 0.58)),
+                                                },
                                             );
                                         },
                                     );
@@ -3069,16 +3180,18 @@ unsafe fn present_widget(hwnd: HWND) {
                                             composite_text_mask_premul_scaled_u8(
                                                 pixels,
                                                 (uw, uh),
-                                                &e.alpha,
-                                                (e.x0, e.y0, e.crop_w, e.crop_h),
-                                                (src_cx, sh_half),
-                                                (center_x, py),
-                                                text_scale,
-                                                (stage_top, clip_y1),
-                                                (0, w),
-                                                pal.text,
-                                                alpha,
-                                                Some((shadow_col, 0.58)),
+                                                ScaledTextMaskSpec {
+                                                    mask: &e.alpha,
+                                                    crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                    pivot: (src_cx, sh_half),
+                                                    dst_center: (center_x, py),
+                                                    scale: text_scale,
+                                                    clip_y: (stage_top, clip_y1),
+                                                    dst_clip_x: (0, w),
+                                                    color: pal.text,
+                                                    alpha,
+                                                    shadow: Some((shadow_col, 0.58)),
+                                                },
                                             );
                                         },
                                     );
@@ -3098,16 +3211,18 @@ unsafe fn present_widget(hwnd: HWND) {
                                         composite_text_mask_premul_scaled_u8(
                                             pixels,
                                             (uw, uh),
-                                            &e.alpha,
-                                            (e.x0, e.y0, e.crop_w, e.crop_h),
-                                            (src_cx, sh_half),
-                                            (center_x, py),
-                                            text_scale,
-                                            (stage_top, clip_y1),
-                                            (0, w),
-                                            pal.text,
-                                            alpha,
-                                            Some((shadow_col, 0.58)),
+                                            ScaledTextMaskSpec {
+                                                mask: &e.alpha,
+                                                crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                pivot: (src_cx, sh_half),
+                                                dst_center: (center_x, py),
+                                                scale: text_scale,
+                                                clip_y: (stage_top, clip_y1),
+                                                dst_clip_x: (0, w),
+                                                color: pal.text,
+                                                alpha,
+                                                shadow: Some((shadow_col, 0.58)),
+                                            },
                                         );
                                     },
                                 );
@@ -3220,35 +3335,39 @@ unsafe fn present_widget(hwnd: HWND) {
                                                 composite_text_mask_premul_scaled_u8(
                                                     pixels,
                                                     (uw, uh),
-                                                    &e.alpha,
-                                                    (e.x0, e.y0, e.crop_w, e.crop_h),
-                                                    (src_cx, sh_half),
-                                                    (center_x, cy + wy_off),
-                                                    text_scale,
-                                                    (stage_top, clip_y1),
-                                                    (dx0, dx1),
-                                                    col,
-                                                    (base_a * enter_gain * active_op)
-                                                        .clamp(0.0, 1.0),
-                                                    Some((shadow_col, 0.68)),
+                                                    ScaledTextMaskSpec {
+                                                        mask: &e.alpha,
+                                                        crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                        pivot: (src_cx, sh_half),
+                                                        dst_center: (center_x, cy + wy_off),
+                                                        scale: text_scale,
+                                                        clip_y: (stage_top, clip_y1),
+                                                        dst_clip_x: (dx0, dx1),
+                                                        color: col,
+                                                        alpha: (base_a * enter_gain * active_op)
+                                                            .clamp(0.0, 1.0),
+                                                        shadow: Some((shadow_col, 0.68)),
+                                                    },
                                                 );
                                             }
                                         } else {
                                             composite_karaoke_mask_premul_scaled_u8(
                                                 pixels,
                                                 (uw, uh),
-                                                &e.alpha,
-                                                (e.x0, e.y0, e.crop_w, e.crop_h),
-                                                (src_cx, sh_half),
-                                                (center_x, cy),
-                                                text_scale,
-                                                (stage_top, clip_y1),
-                                                e.text_w as f32,
-                                                state.lyric_window.progress,
-                                                enter_gain,
-                                                active_op,
-                                                scale_f,
-                                                pal,
+                                                ScaledKaraokeMaskSpec {
+                                                    mask: &e.alpha,
+                                                    crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                    pivot: (src_cx, sh_half),
+                                                    dst_center: (center_x, cy),
+                                                    scale: text_scale,
+                                                    clip_y: (stage_top, clip_y1),
+                                                    text_w: e.text_w as f32,
+                                                    progress: state.lyric_window.progress,
+                                                    enter: enter_gain,
+                                                    opacity: active_op,
+                                                    scale_f,
+                                                    pal,
+                                                },
                                             );
                                         }
                                     },
@@ -3270,16 +3389,18 @@ unsafe fn present_widget(hwnd: HWND) {
                                         composite_text_mask_premul_scaled_u8(
                                             pixels,
                                             (uw, uh),
-                                            &e.alpha,
-                                            (e.x0, e.y0, e.crop_w, e.crop_h),
-                                            (src_cx, sh_half),
-                                            (center_x, ny),
-                                            text_scale,
-                                            (stage_top, clip_y1),
-                                            (0, w),
-                                            pal.text,
-                                            alpha,
-                                            Some((shadow_col, 0.58)),
+                                            ScaledTextMaskSpec {
+                                                mask: &e.alpha,
+                                                crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                pivot: (src_cx, sh_half),
+                                                dst_center: (center_x, ny),
+                                                scale: text_scale,
+                                                clip_y: (stage_top, clip_y1),
+                                                dst_clip_x: (0, w),
+                                                color: pal.text,
+                                                alpha,
+                                                shadow: Some((shadow_col, 0.58)),
+                                            },
                                         );
                                     },
                                 );
@@ -3343,15 +3464,17 @@ unsafe fn present_widget(hwnd: HWND) {
                         pixels,
                         (uw, uh),
                         scratch,
-                        state.font_mono,
-                        hud_center,
-                        state.volume_level,
-                        state.volume_muted,
-                        hud_src,
-                        hud_a,
-                        pal,
-                        scale_f,
-                        true,
+                        VolumeHudDraw {
+                            font_mono: state.font_mono,
+                            center: hud_center,
+                            level: state.volume_level,
+                            muted: state.volume_muted,
+                            source_label: hud_src,
+                            alpha: hud_a,
+                            pal,
+                            scale_f,
+                            is_premul: true,
+                        },
                     );
                 }
             }
@@ -3394,7 +3517,12 @@ unsafe fn present_widget(hwnd: HWND) {
                         if anchor.2 > anchor.0 {
                             let tip_top = (anchor.1 - scale(28, dpi)).max(0) as usize;
                             edge_cur_dirty_top = edge_cur_dirty_top.min(tip_top);
-                            draw_button_tooltip(pixels, (uw, uh), scratch, state.font_mono, anchor, tip, dpi, true);
+                            draw_button_tooltip(
+                            pixels,
+                            (uw, uh),
+                            scratch,
+                            TooltipDraw { font_mono: state.font_mono, anchor, text: tip, dpi, is_premul: true },
+                        );
                         }
                     }
                 }
@@ -3508,17 +3636,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                     composite_text_mask_u8(
                                         pixels,
                                         (uw, uh),
-                                        &e.alpha,
-                                        (e.x0, e.y0, e.crop_w, e.crop_h),
-                                        oy,
-                                        (stage_top, clip_y1),
-                                        (
-                                            (e.text_left - 2).max(0) as usize,
-                                            (e.text_left + e.text_w + 2).max(0) as usize,
-                                        ),
-                                        pal.text,
-                                        (1.0 - ease) * 0.85,
-                                        Some(pal.bg),
+                                        TextMaskSpec {
+                                            mask: &e.alpha,
+                                            crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            dst_y0: oy,
+                                            clip_y: (stage_top, clip_y1),
+                                            scan_x: (
+                                                (e.text_left - 2).max(0) as usize,
+                                                (e.text_left + e.text_w + 2).max(0) as usize,
+                                            ),
+                                            color: pal.text,
+                                            alpha: (1.0 - ease) * 0.85,
+                                            shadow_col: Some(pal.bg),
+                                        },
                                     );
                                 },
                             );
@@ -3537,15 +3667,17 @@ unsafe fn present_widget(hwnd: HWND) {
                                     composite_karaoke_mask_u8(
                                         pixels,
                                         (uw, uh),
-                                        &e.alpha,
-                                        (e.x0, e.y0, e.crop_w, e.crop_h),
-                                        dst_y0,
-                                        (stage_top, clip_y1),
-                                        (e.text_left as f32, e.text_w as f32),
-                                        state.lyric_window.progress,
-                                        ease,
-                                        scale_f,
-                                        pal,
+                                        KaraokeMaskSpec {
+                                            mask: &e.alpha,
+                                            crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            dst_y0,
+                                            clip_y: (stage_top, clip_y1),
+                                            text_span: (e.text_left as f32, e.text_w as f32),
+                                            progress: state.lyric_window.progress,
+                                            enter: ease,
+                                            scale_f,
+                                            pal,
+                                        },
                                     );
                                 },
                             );
@@ -3561,17 +3693,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                     composite_text_mask_u8(
                                         pixels,
                                         (uw, uh),
-                                        &e.alpha,
-                                        (e.x0, e.y0, e.crop_w, e.crop_h),
-                                        dst_y0,
-                                        (stage_top, clip_y1),
-                                        (
-                                            (e.text_left - 2).max(0) as usize,
-                                            (e.text_left + e.text_w + 2).max(0) as usize,
-                                        ),
-                                        pal.text,
-                                        0.36 * ease,
-                                        Some(pal.bg),
+                                        TextMaskSpec {
+                                            mask: &e.alpha,
+                                            crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            dst_y0,
+                                            clip_y: (stage_top, clip_y1),
+                                            scan_x: (
+                                                (e.text_left - 2).max(0) as usize,
+                                                (e.text_left + e.text_w + 2).max(0) as usize,
+                                            ),
+                                            color: pal.text,
+                                            alpha: 0.36 * ease,
+                                            shadow_col: Some(pal.bg),
+                                        },
                                     );
                                 },
                             );
@@ -3595,17 +3729,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                         composite_text_mask_u8(
                                             pixels,
                                             (uw, uh),
-                                            &e.alpha,
-                                            (e.x0, e.y0, e.crop_w, e.crop_h),
-                                            py - scratch.h / 2,
-                                            (stage_top, clip_y1),
-                                            (
-                                                (e.text_left - 2).max(0) as usize,
-                                                (e.text_left + e.text_w + 2).max(0) as usize,
-                                            ),
-                                            pal.text,
-                                            (0.42 * (1.0 - ease)).clamp(0.0, 1.0),
-                                            Some(pal.bg),
+                                            TextMaskSpec {
+                                                mask: &e.alpha,
+                                                crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                dst_y0: py - scratch.h / 2,
+                                                clip_y: (stage_top, clip_y1),
+                                                scan_x: (
+                                                    (e.text_left - 2).max(0) as usize,
+                                                    (e.text_left + e.text_w + 2).max(0) as usize,
+                                                ),
+                                                color: pal.text,
+                                                alpha: (0.42 * (1.0 - ease)).clamp(0.0, 1.0),
+                                                shadow_col: Some(pal.bg),
+                                            },
                                         );
                                     },
                                 );
@@ -3625,17 +3761,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                         composite_text_mask_u8(
                                             pixels,
                                             (uw, uh),
-                                            &e.alpha,
-                                            (e.x0, e.y0, e.crop_w, e.crop_h),
-                                            py - scratch.h / 2,
-                                            (stage_top, clip_y1),
-                                            (
-                                                (e.text_left - 2).max(0) as usize,
-                                                (e.text_left + e.text_w + 2).max(0) as usize,
-                                            ),
-                                            pal.text,
-                                            alpha,
-                                            Some(pal.bg),
+                                            TextMaskSpec {
+                                                mask: &e.alpha,
+                                                crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                dst_y0: py - scratch.h / 2,
+                                                clip_y: (stage_top, clip_y1),
+                                                scan_x: (
+                                                    (e.text_left - 2).max(0) as usize,
+                                                    (e.text_left + e.text_w + 2).max(0) as usize,
+                                                ),
+                                                color: pal.text,
+                                                alpha,
+                                                shadow_col: Some(pal.bg),
+                                            },
                                         );
                                     },
                                 );
@@ -3653,17 +3791,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                     composite_text_mask_u8(
                                         pixels,
                                         (uw, uh),
-                                        &e.alpha,
-                                        (e.x0, e.y0, e.crop_w, e.crop_h),
-                                        py - scratch.h / 2,
-                                        (stage_top, clip_y1),
-                                        (
-                                            (e.text_left - 2).max(0) as usize,
-                                            (e.text_left + e.text_w + 2).max(0) as usize,
-                                        ),
-                                        pal.text,
-                                        0.42,
-                                        Some(pal.bg),
+                                        TextMaskSpec {
+                                            mask: &e.alpha,
+                                            crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            dst_y0: py - scratch.h / 2,
+                                            clip_y: (stage_top, clip_y1),
+                                            scan_x: (
+                                                (e.text_left - 2).max(0) as usize,
+                                                (e.text_left + e.text_w + 2).max(0) as usize,
+                                            ),
+                                            color: pal.text,
+                                            alpha: 0.42,
+                                            shadow_col: Some(pal.bg),
+                                        },
                                     );
                                 },
                             );
@@ -3755,29 +3895,33 @@ unsafe fn present_widget(hwnd: HWND) {
                                             composite_text_mask_u8(
                                                 pixels,
                                                 (uw, uh),
-                                                &e.alpha,
-                                                (e.x0, e.y0, e.crop_w, e.crop_h),
-                                                cy - scratch.h / 2 + wy_off,
-                                                (stage_top, clip_y1),
-                                                (x0.max(0) as usize, x1.max(0) as usize),
-                                                col,
-                                                (base_a * enter_gain).clamp(0.0, 1.0),
-                                                Some(pal.bg),
+                                                TextMaskSpec {
+                                                    mask: &e.alpha,
+                                                    crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                    dst_y0: cy - scratch.h / 2 + wy_off,
+                                                    clip_y: (stage_top, clip_y1),
+                                                    scan_x: (x0.max(0) as usize, x1.max(0) as usize),
+                                                    color: col,
+                                                    alpha: (base_a * enter_gain).clamp(0.0, 1.0),
+                                                    shadow_col: Some(pal.bg),
+                                                },
                                             );
                                         }
                                     } else {
                                         composite_karaoke_mask_u8(
                                             pixels,
                                             (uw, uh),
-                                            &e.alpha,
-                                            (e.x0, e.y0, e.crop_w, e.crop_h),
-                                            cy - scratch.h / 2,
-                                            (stage_top, clip_y1),
-                                            (tl as f32, tw as f32),
-                                            state.lyric_window.progress,
-                                            enter_gain,
-                                            scale_f,
-                                            pal,
+                                            KaraokeMaskSpec {
+                                                mask: &e.alpha,
+                                                crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                dst_y0: cy - scratch.h / 2,
+                                                clip_y: (stage_top, clip_y1),
+                                                text_span: (tl as f32, tw as f32),
+                                                progress: state.lyric_window.progress,
+                                                enter: enter_gain,
+                                                scale_f,
+                                                pal,
+                                            },
                                         );
                                     }
                                 },
@@ -3798,17 +3942,19 @@ unsafe fn present_widget(hwnd: HWND) {
                                     composite_text_mask_u8(
                                         pixels,
                                         (uw, uh),
-                                        &e.alpha,
-                                        (e.x0, e.y0, e.crop_w, e.crop_h),
-                                        ny - scratch.h / 2,
-                                        (stage_top, clip_y1),
-                                        (
-                                            (e.text_left - 2).max(0) as usize,
-                                            (e.text_left + e.text_w + 2).max(0) as usize,
-                                        ),
-                                        pal.text,
-                                        alpha,
-                                        Some(pal.bg),
+                                        TextMaskSpec {
+                                            mask: &e.alpha,
+                                            crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            dst_y0: ny - scratch.h / 2,
+                                            clip_y: (stage_top, clip_y1),
+                                            scan_x: (
+                                                (e.text_left - 2).max(0) as usize,
+                                                (e.text_left + e.text_w + 2).max(0) as usize,
+                                            ),
+                                            color: pal.text,
+                                            alpha,
+                                            shadow_col: Some(pal.bg),
+                                        },
                                     );
                                 },
                             );
@@ -3988,14 +4134,16 @@ unsafe fn present_widget(hwnd: HWND) {
                             composite_text_mask_u8(
                                 pixels,
                                 (uw, uh),
-                                &e.alpha,
-                                (e.x0, e.y0, e.crop_w, e.crop_h),
-                                dst_y0,
-                                (clip_t, clip_b),
-                                (pad_l.max(0) as usize, clip_r),
-                                pal.text,
-                                0.98,
-                                Some(pal.bg),
+                                TextMaskSpec {
+                                    mask: &e.alpha,
+                                    crop: (e.x0, e.y0, e.crop_w, e.crop_h),
+                                    dst_y0,
+                                    clip_y: (clip_t, clip_b),
+                                    scan_x: (pad_l.max(0) as usize, clip_r),
+                                    color: pal.text,
+                                    alpha: 0.98,
+                                    shadow_col: Some(pal.bg),
+                                },
                             );
                         },
                     );
@@ -4018,15 +4166,17 @@ unsafe fn present_widget(hwnd: HWND) {
                     pixels,
                     (uw, uh),
                     scratch,
-                    state.font_mono,
-                    (w as f32 * 0.5, hud_cy),
-                    state.volume_level,
-                    state.volume_muted,
-                    src_hud_opt,
-                    hud_a,
-                    pal,
-                    scale_f,
-                    false,
+                    VolumeHudDraw {
+                        font_mono: state.font_mono,
+                        center: (w as f32 * 0.5, hud_cy),
+                        level: state.volume_level,
+                        muted: state.volume_muted,
+                        source_label: src_hud_opt,
+                        alpha: hud_a,
+                        pal,
+                        scale_f,
+                        is_premul: false,
+                    },
                 );
             }
         }
@@ -4051,7 +4201,12 @@ unsafe fn present_widget(hwnd: HWND) {
                         _ => (0, 0, 0, 0),
                     };
                     if anchor.2 > anchor.0 {
-                        draw_button_tooltip(pixels, (uw, uh), scratch, state.font_mono, anchor, tip, dpi, false);
+                        draw_button_tooltip(
+                            pixels,
+                            (uw, uh),
+                            scratch,
+                            TooltipDraw { font_mono: state.font_mono, anchor, text: tip, dpi, is_premul: false },
+                        );
                     }
                 }
             }
@@ -4127,16 +4282,16 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
         run_hotkey_action(hwnd, action);
     }
 
-    let (hovered, hover_btn) = cursor_hover_state(
+    let (hovered, hover_btn) = cursor_hover_state(CursorHoverInput {
         hwnd,
-        prev_anim,
+        hover_anim: prev_anim,
         win_w,
         win_h,
-        show_mc,
-        show_rep,
-        (is_edge, edge_layout, edge_h_px),
-        (is_island, island_expand),
-    );
+        show_media_controls: show_mc,
+        show_repeat: show_rep,
+        edge_cfg: (is_edge, edge_layout, edge_h_px),
+        island_cfg: (is_island, island_expand),
+    });
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
 

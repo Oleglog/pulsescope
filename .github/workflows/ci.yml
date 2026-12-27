@@ -22,17 +22,35 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Verify Cargo.lock and assets hygiene
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Missing version in Cargo.toml" }
+          $tomlVer = $Matches[1]
+          $lock = Get-Content Cargo.lock -Raw
+          if ($lock -notmatch 'name = "pulsescope"\r?\nversion = "([^"]+)"') { throw "Missing pulsescope version in Cargo.lock" }
+          $lockVer = $Matches[1]
+          if ($tomlVer -ne $lockVer) { throw "Version mismatch: Cargo.toml=$tomlVer Cargo.lock=$lockVer" }
+          $unused = Get-ChildItem assets -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '_src\.' }
+          if ($unused) { throw "Unused source assets found: $($unused.Name -join ', ')" }
+          Write-Host "Hygiene OK: version=$tomlVer"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
+
+      - name: Check formatting (advisory)
+        continue-on-error: true
+        run: cargo fmt -- --check
 
       - name: Run unit tests
         run: cargo test
@@ -46,7 +64,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -74,7 +92,7 @@ jobs:
           Write-Host "SHA256=$hash"
 
       - name: Upload pulsescope.exe artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pulsescope-windows-x86_64
           path: target/release/pulsescope.exe

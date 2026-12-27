@@ -1394,7 +1394,7 @@ impl JokerState {
                     flip_x: self.flip_x,
                     desaturate: 0.0,
                 };
-                draw_sprite_deformed(buf, w, h, mask, rgb_b, rgb_b, 1.0, gp, false);
+                draw_sprite_deformed(buf, (w, h), SpriteSrc { mask, rgb_a: rgb_b, rgb_b, mix_b: 1.0 }, gp, false);
             }
         }
 
@@ -1414,7 +1414,7 @@ impl JokerState {
             flip_x: self.flip_x,
             desaturate,
         };
-        draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, main_params, false);
+        draw_sprite_deformed(buf, (w, h), SpriteSrc { mask, rgb_a, rgb_b, mix_b }, main_params, false);
     }
 
     /// Advances continuous EdgeAura patrol, bouncing off the hover control bar cleanly without teleporting.
@@ -1519,7 +1519,7 @@ impl JokerState {
                 0.0
             },
         };
-        draw_sprite_deformed(buf, w, h, mask, rgb_a, rgb_b, mix_b, params, true);
+        draw_sprite_deformed(buf, (w, h), SpriteSrc { mask, rgb_a, rgb_b, mix_b }, params, true);
         Some((min_y, h))
     }
 }
@@ -1551,18 +1551,22 @@ fn sample_bilinear_rgb_q8(rgb: &[u8], idx: [usize; 4], w: [u32; 4]) -> (u32, u32
     (rr, rg, rb)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SpriteSrc<'a> {
+    mask: &'a [u8],
+    rgb_a: &'a [u8],
+    rgb_b: &'a [u8],
+    mix_b: f32,
+}
+
 fn draw_sprite_deformed(
     buf: &mut [u32],
-    w: usize,
-    h: usize,
-    mask: &[u8],
-    rgb_a: &[u8],
-    rgb_b: &[u8],
-    mix_b: f32,
+    dims: (usize, usize),
+    src: SpriteSrc<'_>,
     p: DeformParams,
     premul: bool,
 ) {
+    let (w, h) = dims;
+    let SpriteSrc { mask, rgb_a, rgb_b, mix_b } = src;
     let dw = (p.base_w * p.sx).max(4.0);
     let dh = (p.base_h * p.sy).max(4.0);
     let hw = dw * 0.5;

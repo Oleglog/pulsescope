@@ -104,24 +104,7 @@ fn draw_line_aa(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_circle_outline_aa(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    center: (f32, f32),
-    r: f32,
-    thick: f32,
-    col: (u8, u8, u8),
-    alpha: f32,
-    additive: bool,
-) {
-    draw_circle_outline_aa_ex(buf, dims, center, r, thick, col, alpha, additive, false);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_circle_outline_aa_ex(
-    buf: &mut [u32],
-    dims: (usize, usize),
+struct CircleOutline {
     center: (f32, f32),
     r: f32,
     thick: f32,
@@ -129,7 +112,22 @@ fn draw_circle_outline_aa_ex(
     alpha: f32,
     additive: bool,
     premul: bool,
+}
+
+fn draw_circle_outline_aa(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    spec: CircleOutline,
 ) {
+    draw_circle_outline_aa_ex(buf, dims, spec);
+}
+
+fn draw_circle_outline_aa_ex(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    spec: CircleOutline,
+) {
+    let CircleOutline { center, r, thick, col, alpha, additive, premul } = spec;
     let (w, h) = dims;
     let (cx, cy) = center;
     let r_out = r + thick + 1.0;
@@ -311,12 +309,15 @@ pub fn draw_ferrofluid(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
         draw_circle_outline_aa(
             buf,
             (w, h),
-            (cx, cy),
-            rr,
-            0.75 * ctx.scale_f,
-            col,
-            (0.11 - i as f32 * 0.04 + ctx.ai.drop * 0.08).max(0.03),
-            true,
+            CircleOutline {
+                center: (cx, cy),
+                r: rr,
+                thick: 0.75 * ctx.scale_f,
+                col,
+                alpha: (0.11 - i as f32 * 0.04 + ctx.ai.drop * 0.08).max(0.03),
+                additive: true,
+                premul: false,
+            },
         );
     }
 
@@ -544,14 +545,27 @@ pub fn draw_atmosphere(buf: &mut [u32], w: usize, h: usize, ctx: &SceneDrawCtx<'
         draw_circle_outline_aa(
             buf,
             (w, h),
-            (wf * 0.5, (hf - ctx.timeline_reserve) * 0.52),
-            r,
-            1.1 * ctx.scale_f,
-            flash_col,
-            burst,
-            true,
+            CircleOutline {
+                center: (wf * 0.5, (hf - ctx.timeline_reserve) * 0.52),
+                r,
+                thick: 1.1 * ctx.scale_f,
+                col: flash_col,
+                alpha: burst,
+                additive: true,
+                premul: false,
+            },
         );
     }
+}
+
+pub struct BloomSpec {
+    pub center: (f32, f32),
+    pub scale_f: f32,
+    pub phase: f32,
+    pub pal: Palette,
+    pub open_factor: f32,
+    pub opacity: f32,
+    pub premul: bool,
 }
 
 /// Calm rotating geometric resonance ring during instrumental lyric gaps.
@@ -564,22 +578,24 @@ pub fn draw_instrumental_bloom(
     pal: Palette,
     open_factor: f32,
 ) {
-    draw_instrumental_bloom_ex(buf, dims, center, scale_f, phase, pal, open_factor, 1.0, false);
+    draw_instrumental_bloom_ex(
+        buf,
+        dims,
+        BloomSpec {
+            center,
+            scale_f,
+            phase,
+            pal,
+            open_factor,
+            opacity: 1.0,
+            premul: false,
+        },
+    );
 }
 
 /// Premultiplied-alpha and opacity-aware variant of `draw_instrumental_bloom` (for EdgeAura).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_instrumental_bloom_ex(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    center: (f32, f32),
-    scale_f: f32,
-    phase: f32,
-    pal: Palette,
-    open_factor: f32,
-    opacity: f32,
-    premul: bool,
-) {
+pub fn draw_instrumental_bloom_ex(buf: &mut [u32], dims: (usize, usize), spec: BloomSpec) {
+    let BloomSpec { center, scale_f, phase, pal, open_factor, opacity, premul } = spec;
     let (cx, cy) = center;
     let f = open_factor.clamp(0.0, 1.0);
     let op = opacity.clamp(0.0, 1.0);
@@ -596,30 +612,33 @@ pub fn draw_instrumental_bloom_ex(
         draw_circle_outline_aa_ex(
             buf,
             dims,
-            (px, py),
-            base_r * 0.45,
-            0.7 * scale_f,
-            col,
-            0.28 * f * op,
-            !premul,
-            premul,
+            CircleOutline {
+                center: (px, py),
+                r: base_r * 0.45,
+                thick: 0.7 * scale_f,
+                col,
+                alpha: 0.28 * f * op,
+                additive: !premul,
+                premul,
+            },
         );
     }
 }
 
 /// Minimal honest playback progress/seek bar: hairline at rest, gently expands on hover.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_progress_bar(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    dpi: i32,
-    pos_ms: u64,
-    dur_ms: u64,
-    pal: Palette,
-    hover_expand: f32,
-    hover_x: Option<i32>,
-) {
+pub struct ProgressBarSpec {
+    pub dpi: i32,
+    pub pos_ms: u64,
+    pub dur_ms: u64,
+    pub pal: Palette,
+    pub anim: f32,
+    pub hover_expand: f32,
+    pub hover_x: Option<i32>,
+}
+
+pub fn draw_progress_bar(buf: &mut [u32], dims: (usize, usize), spec: ProgressBarSpec) {
+    let (w, h) = dims;
+    let ProgressBarSpec { dpi, pos_ms, dur_ms, pal, hover_expand, hover_x, .. } = spec;
     if h < 110 || dur_ms == 0 {
         return;
     }
@@ -730,19 +749,13 @@ fn sample_cyclic_palette(pal: Palette, t: f32) -> (u8, u8, u8) {
 }
 
 /// Minimal premultiplied playback progress/seek bar along the bottom edge of expanded EdgeAura.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_edge_aura_progress_bar(
     buf: &mut [u32],
-    w: usize,
-    h: usize,
-    dpi: i32,
-    pos_ms: u64,
-    dur_ms: u64,
-    pal: Palette,
-    anim: f32,
-    hover_expand: f32,
-    hover_x: Option<i32>,
+    dims: (usize, usize),
+    spec: ProgressBarSpec,
 ) {
+    let (w, h) = dims;
+    let ProgressBarSpec { dpi, pos_ms, dur_ms, pal, anim, hover_expand, hover_x } = spec;
     if anim <= 0.02 || dur_ms == 0 {
         return;
     }
@@ -1275,8 +1288,32 @@ mod tests {
         draw_instrumental_bloom(&mut buf, (w, h), (260.0, 90.0), 1.0, 1.0, ctx.pal, 0.8);
         draw_default_frame_highlight(&mut buf, w, h, &ctx);
 
-        draw_progress_bar(&mut buf, w, h, 96, 45_000, 180_000, ctx.pal, 0.0, None);
-        draw_progress_bar(&mut buf, w, h, 96, 45_000, 180_000, ctx.pal, 1.0, Some(260));
+        draw_progress_bar(
+            &mut buf,
+            (w, h),
+            ProgressBarSpec {
+                dpi: 96,
+                pos_ms: 45_000,
+                dur_ms: 180_000,
+                pal: ctx.pal,
+                anim: 1.0,
+                hover_expand: 0.0,
+                hover_x: None,
+            },
+        );
+        draw_progress_bar(
+            &mut buf,
+            (w, h),
+            ProgressBarSpec {
+                dpi: 96,
+                pos_ms: 45_000,
+                dur_ms: 180_000,
+                pal: ctx.pal,
+                anim: 1.0,
+                hover_expand: 1.0,
+                hover_x: Some(260),
+            },
+        );
 
         let seek = timeline_seek_ms(260, h as i32 - 10, w as i32, h as i32, 96, 180_000);
         assert!(seek.is_some_and(|ms| (80_000..=100_000).contains(&ms)));
@@ -1296,13 +1333,15 @@ mod tests {
         draw_instrumental_bloom_ex(
             &mut premul_buf,
             (160, 120),
-            (80.0, 60.0),
-            1.0,
-            0.7,
-            ctx.pal,
-            0.9,
-            0.75,
-            true,
+            BloomSpec {
+                center: (80.0, 60.0),
+                scale_f: 1.0,
+                phase: 0.7,
+                pal: ctx.pal,
+                open_factor: 0.9,
+                opacity: 0.75,
+                premul: true,
+            },
         );
         let mut lit = 0usize;
         for &px in &premul_buf {
