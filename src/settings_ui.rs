@@ -689,29 +689,73 @@ fn draw_edge_preview(
             );
         }
     }
-    let cluster_w = scale(74, dpi);
+    let cap_w = scale(86, dpi);
+    let cap_h = scale(18, dpi);
     let cx0 = match layout {
         EdgeLayoutPreset::Left => rc.l + scale(14, dpi),
-        EdgeLayoutPreset::Center => rc.l + (rc.w() - cluster_w) / 2,
-        EdgeLayoutPreset::Right => rc.r - cluster_w - scale(14, dpi),
+        EdgeLayoutPreset::Center => rc.l + (rc.w() - cap_w) / 2,
+        EdgeLayoutPreset::Right => rc.r - cap_w - scale(14, dpi),
     };
-    let cy = (rib_t + rc.b - 1) / 2;
+    let cy = (rib_t + rc.b - 1 + scale(4, dpi)) / 2;
+    let cap_rc = BoxRc {
+        l: cx0,
+        t: cy - cap_h / 2,
+        r: cx0 + cap_w,
+        b: cy + cap_h / 2,
+    };
+    let title_w = (cap_w as f32 * 0.86).round() as i32;
+    let title_l = match layout {
+        EdgeLayoutPreset::Left => cap_rc.l,
+        EdgeLayoutPreset::Center => cap_rc.l + (cap_w - title_w) / 2,
+        EdgeLayoutPreset::Right => cap_rc.r - title_w,
+    };
+    if cap_rc.t - scale(7, dpi) >= rc.t + 2 {
+        fill_round(
+            buf,
+            w,
+            h,
+            BoxRc {
+                l: title_l,
+                t: cap_rc.t - scale(7, dpi),
+                r: title_l + title_w,
+                b: cap_rc.t - scale(4, dpi),
+            },
+            TEXT_PRI,
+            TEXT_PRI,
+            1.5,
+        );
+    }
+    fill_round(
+        buf,
+        w,
+        h,
+        cap_rc,
+        (14, 15, 20),
+        (58, 60, 68),
+        (cap_h / 2) as f32,
+    );
     let specs: [(i32, i32, (u8, u8, u8)); 5] = [
-        (0, 10, TEXT_MUTED),
-        (14, 14, ACCENT),
-        (32, 10, TEXT_MUTED),
-        (46, 10, TEXT_MUTED),
-        (60, 10, TEXT_MUTED),
+        (7, 10, TEXT_MUTED),
+        (21, 13, ACCENT),
+        (38, 10, TEXT_MUTED),
+        (55, 10, TEXT_MUTED),
+        (69, 10, TEXT_MUTED),
     ];
     for (ox, sw, col) in specs {
-        let sh = if col == ACCENT { scale(8, dpi) } else { scale(5, dpi) };
+        let sh = if col == ACCENT { scale(12, dpi) } else { scale(9, dpi) };
         let pill = BoxRc {
             l: cx0 + scale(ox, dpi),
             t: cy - sh / 2,
             r: cx0 + scale(ox + sw, dpi),
             b: cy + sh / 2,
         };
-        fill_round(buf, w, h, pill, col, col, 2.0);
+        let fill = if col == ACCENT { (68, 70, 78) } else { (32, 34, 42) };
+        let bord = if col == ACCENT { (120, 124, 136) } else { fill };
+        fill_round(buf, w, h, pill, fill, bord, (sh / 2) as f32);
+    }
+    let div_x = cx0 + scale(51, dpi);
+    for dy in -scale(4, dpi)..=scale(4, dpi) {
+        blend_px(buf, w, h, div_x, cy + dy, (255, 255, 255), 0.16);
     }
 }
 

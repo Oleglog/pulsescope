@@ -182,6 +182,7 @@ pub struct FrameView<'a> {
     pub mini_mode: bool,
     pub volume_level: f32,
     pub volume_muted: bool,
+    pub vol_popup_open: bool,
     pub atmosphere_fx: bool,
     pub show_progress_bar: bool,
     pub timeline_hover: f32,
@@ -294,27 +295,35 @@ pub fn show_edge_aura_time(w: i32, dpi: i32) -> bool {
     w >= (560.0 * scale_f).round() as i32
 }
 
-/// Height of the expanded bottom EdgeAura ribbon band (controls + seek bar).
+/// Height of the expanded bottom EdgeAura ribbon band (title + capsule controls + seek bar).
 pub fn edge_aura_ribbon_max_h(dpi: i32) -> i32 {
-    (68 * dpi + 48) / 96
+    (88 * dpi + 48) / 96
 }
 
-/// Top/bottom Y bounds for the main controls row inside expanded EdgeAura (above the seek bar).
+/// Top/bottom Y bounds for the circular buttons row inside the floating EdgeAura capsule.
 /// Anchors to the bottom ribbon band even when the layered window extends upward for subtitles.
 pub fn edge_aura_top_row_y(h: i32, dpi: i32) -> (i32, i32) {
     let scale_f = (dpi.max(72) as f32) / 96.0;
-    let size = (28.0 * scale_f).round() as i32;
-    let reserve_seek = (16.0 * scale_f).round() as i32;
-    let rib_h = edge_aura_ribbon_max_h(dpi).min(h);
-    let rib_top = (h - rib_h).max(0);
-    let usable_h = (rib_h - reserve_seek).max(size + 4);
-    let top = rib_top + ((usable_h - size) / 2).max(3);
-    (top, top + size)
+    let size = (30.0 * scale_f).round() as i32;
+    let bottom_pad = (23.0 * scale_f).round() as i32;
+    let bottom = (h - bottom_pad).max(size + 2);
+    (bottom - size, bottom)
+}
+
+/// Top/bottom Y bounds for the track title row floating directly above the EdgeAura capsule.
+pub fn edge_aura_title_row_y(h: i32, dpi: i32) -> (i32, i32) {
+    let scale_f = (dpi.max(72) as f32) / 96.0;
+    let (btn_t, _) = edge_aura_top_row_y(h, dpi);
+    let cap_pad_y = (5.0 * scale_f).round() as i32;
+    let gap = (6.0 * scale_f).round() as i32;
+    let title_h = (20.0 * scale_f).round() as i32;
+    let bottom = (btn_t - cap_pad_y - gap).max(title_h);
+    (bottom - title_h, bottom)
 }
 
 pub fn edge_aura_gear_rect(w: i32, h: i32, dpi: i32) -> BtnRect {
     let scale_f = (dpi.max(72) as f32) / 96.0;
-    let size = (28.0 * scale_f).round() as i32;
+    let size = (30.0 * scale_f).round() as i32;
     let pad_r = (24.0 * scale_f).round() as i32;
     let (top, bottom) = edge_aura_top_row_y(h, dpi);
     let right = w - pad_r;
@@ -330,7 +339,7 @@ pub struct EdgeAuraMediaRects {
     pub volume: BtnRect,
 }
 
-/// Returns `(prev, play_pause, next, [repeat], volume)` hit rects inside expanded EdgeAura.
+/// Returns `(prev, play_pause, next, [repeat], volume)` hit rects inside the EdgeAura capsule.
 pub fn edge_aura_media_rects(
     w: i32,
     h: i32,
@@ -339,32 +348,39 @@ pub fn edge_aura_media_rects(
     layout: EdgeLayoutPreset,
 ) -> EdgeAuraMediaRects {
     let scale_f = (dpi.max(72) as f32) / 96.0;
-    let size = (28.0 * scale_f).round() as i32;
-    let gap = (8.0 * scale_f).round() as i32;
+    let size = (30.0 * scale_f).round() as i32;
+    let gap = (5.0 * scale_f).round() as i32;
+    let div_gap = (13.0 * scale_f).round() as i32;
+    let pad_x = (8.0 * scale_f).round() as i32;
     let count = if show_repeat { 5 } else { 4 };
-    let total_w = size * count + gap * (count - 1);
+    let total_w = size * count + gap * (count - 2) + div_gap;
     let pad_l = (24.0 * scale_f).round() as i32;
+    let gr = edge_aura_gear_rect(w, h, dpi);
+    let max_vol_r = (gr.0 - (16.0 * scale_f).round() as i32 - pad_x).max(pad_l + pad_x + total_w);
     let prev_l = match layout {
-        EdgeLayoutPreset::Center => (w - total_w) / 2,
-        EdgeLayoutPreset::Left => pad_l,
+        EdgeLayoutPreset::Center => {
+            ((w - total_w) / 2)
+                .min(max_vol_r - total_w)
+                .max(pad_l + pad_x)
+        }
+        EdgeLayoutPreset::Left => pad_l + pad_x,
         EdgeLayoutPreset::Right => {
-            let gr = edge_aura_gear_rect(w, h, dpi);
             let reserve = if show_edge_aura_time(w, dpi) {
                 (124.0 * scale_f).round() as i32
             } else {
                 (16.0 * scale_f).round() as i32
             };
-            (gr.0 - reserve - total_w).max(pad_l)
+            (gr.0 - reserve - pad_x - total_w).max(pad_l + pad_x)
         }
     };
     let play_l = prev_l + size + gap;
     let next_l = play_l + size + gap;
     let (top, bottom) = edge_aura_top_row_y(h, dpi);
     let (repeat, vol_l) = if show_repeat {
-        let rep_l = next_l + size + gap;
+        let rep_l = next_l + size + div_gap;
         (Some((rep_l, top, rep_l + size, bottom)), rep_l + size + gap)
     } else {
-        (None, next_l + size + gap)
+        (None, next_l + size + div_gap)
     };
     EdgeAuraMediaRects {
         prev: (prev_l, top, prev_l + size, bottom),
@@ -375,7 +391,7 @@ pub fn edge_aura_media_rects(
     }
 }
 
-/// Returns the active speaker icon rect in EdgeAura (part of controls cluster or solo per preset).
+/// Returns the active speaker icon rect in EdgeAura (part of the capsule or solo per preset).
 pub fn edge_aura_volume_rect(
     w: i32,
     h: i32,
@@ -388,17 +404,45 @@ pub fn edge_aura_volume_rect(
     if show_media_controls && w >= (280.0 * scale_f).round() as i32 {
         edge_aura_media_rects(w, h, dpi, show_repeat, layout).volume
     } else {
-        let size = (28.0 * scale_f).round() as i32;
+        let size = (30.0 * scale_f).round() as i32;
+        let pad_x = (8.0 * scale_f).round() as i32;
+        let pad_l = (24.0 * scale_f).round() as i32;
         let (top, bottom) = edge_aura_top_row_y(h, dpi);
         let left = match layout {
             EdgeLayoutPreset::Center => (w - size) / 2,
-            EdgeLayoutPreset::Left => (24.0 * scale_f).round() as i32,
+            EdgeLayoutPreset::Left => pad_l + pad_x,
             EdgeLayoutPreset::Right => {
                 let gr = edge_aura_gear_rect(w, h, dpi);
-                (gr.0 - (16.0 * scale_f).round() as i32 - size).max((24.0 * scale_f).round() as i32)
+                let reserve = if show_edge_aura_time(w, dpi) {
+                    (124.0 * scale_f).round() as i32
+                } else {
+                    (16.0 * scale_f).round() as i32
+                };
+                (gr.0 - reserve - pad_x - size).max(pad_l + pad_x)
             }
         };
         (left, top, left + size, bottom)
+    }
+}
+
+/// Returns the outer floating glass capsule bounding box wrapping EdgeAura transport controls.
+pub fn edge_aura_capsule_rect(
+    w: i32,
+    h: i32,
+    dpi: i32,
+    show_media_controls: bool,
+    show_repeat: bool,
+    layout: EdgeLayoutPreset,
+) -> BtnRect {
+    let scale_f = (dpi.max(72) as f32) / 96.0;
+    let pad_x = (8.0 * scale_f).round() as i32;
+    let pad_y = (5.0 * scale_f).round() as i32;
+    if show_media_controls && w >= (280.0 * scale_f).round() as i32 {
+        let m = edge_aura_media_rects(w, h, dpi, show_repeat, layout);
+        (m.prev.0 - pad_x, m.prev.1 - pad_y, m.volume.2 + pad_x, m.volume.3 + pad_y)
+    } else {
+        let vr = edge_aura_volume_rect(w, h, dpi, false, show_repeat, layout);
+        (vr.0 - pad_x, vr.1 - pad_y, vr.2 + pad_x, vr.3 + pad_y)
     }
 }
 
@@ -552,7 +596,7 @@ pub fn draw_vertical_volume_popup(
     let cy = h as f32 * 0.5;
     let hw = (w as f32 * 0.5 - 1.5).max(8.0);
     let hh = (h as f32 * 0.5 - 1.5).max(16.0);
-    let radius = (12.0 * scale_f).min(hw);
+    let radius = hw;
 
     let border_w = 0.5 + 0.5 * scale_f.max(1.0);
     for y in 0..h {
@@ -561,7 +605,7 @@ pub fn draw_vertical_volume_popup(
             let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, radius);
             if d < 0.8 {
                 let cov = (0.8 - d).clamp(0.0, 1.0) * a;
-                blend_premul_px(buf, w, h, x as i32, y as i32, (15, 15, 19), cov * 0.94);
+                blend_premul_px(buf, w, h, x as i32, y as i32, (13, 14, 18), cov * 0.94);
             }
             if d.abs() < border_w {
                 blend_premul_px(
@@ -570,8 +614,8 @@ pub fn draw_vertical_volume_popup(
                     h,
                     x as i32,
                     y as i32,
-                    (78, 78, 90),
-                    (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * a * 0.92,
+                    (255, 255, 255),
+                    (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * a * 0.16,
                 );
             }
         }
@@ -867,71 +911,213 @@ fn draw_repeat_icon(
     }
 }
 
+fn draw_glass_capsule(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    rc: BtnRect,
+    anim: f32,
+    scale_f: f32,
+    is_premul: bool,
+) {
+    let (w, h) = dims;
+    let cx = (rc.0 + rc.2) as f32 * 0.5;
+    let cy = (rc.1 + rc.3) as f32 * 0.5;
+    let hw = (rc.2 - rc.0) as f32 * 0.5;
+    let hh = (rc.3 - rc.1) as f32 * 0.5;
+    let radius = hw.min(hh);
+    let sh_pad = (6.0 * scale_f).ceil() as i32;
+    let sh_off_y = 2.5 * scale_f;
+    let border_w = 0.5 + 0.45 * scale_f.max(1.0);
+    let y0 = (rc.1 - sh_pad).max(0);
+    let y1 = (rc.3 + sh_pad + (sh_off_y.ceil() as i32)).min(h as i32 - 1);
+    let x0 = (rc.0 - sh_pad).max(0);
+    let x1 = (rc.2 + sh_pad).min(w as i32 - 1);
+    let sh_span = (6.0 * scale_f).max(1.0);
+    for y in y0..=y1 {
+        let fy = y as f32 + 0.5;
+        for x in x0..=x1 {
+            let fx = x as f32 + 0.5;
+            let d_sh = sd_round_rect(fx, fy - sh_off_y, cx, cy, hw, hh, radius);
+            if d_sh < sh_span {
+                let fall = (1.0 - (d_sh.max(0.0) / sh_span)).clamp(0.0, 1.0);
+                put_ui_px(
+                    buf,
+                    (w, h),
+                    (x, y),
+                    (0, 0, 0),
+                    fall * fall * 0.34 * anim,
+                    is_premul,
+                );
+            }
+            let d = sd_round_rect(fx, fy, cx, cy, hw, hh, radius);
+            if d < 0.8 {
+                let cov = (0.8 - d).clamp(0.0, 1.0) * anim;
+                put_ui_px(buf, (w, h), (x, y), (14, 15, 20), cov * 0.86, is_premul);
+            }
+            if d.abs() < border_w {
+                put_ui_px(
+                    buf,
+                    (w, h),
+                    (x, y),
+                    (255, 255, 255),
+                    (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * anim * 0.14,
+                    is_premul,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_capsule_button_bg(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    rc: BtnRect,
+    hovered: bool,
+    primary: bool,
+    active: bool,
+    anim: f32,
+    scale_f: f32,
+    is_premul: bool,
+) -> (f32, f32, (u8, u8, u8)) {
+    let (w, h) = dims;
+    let cx = (rc.0 + rc.2) as f32 * 0.5;
+    let cy = (rc.1 + rc.3) as f32 * 0.5;
+    let r = ((rc.2 - rc.0).min(rc.3 - rc.1) as f32 * 0.5).max(1.0);
+    let border_w = 0.5 + 0.4 * scale_f.max(1.0);
+    let (fill, fill_a, rim_a, icon_col) = if primary {
+        (
+            (242, 243, 246),
+            if hovered { 0.30 } else { 0.20 },
+            if hovered { 0.24 } else { 0.12 },
+            (248, 249, 252),
+        )
+    } else if active {
+        (
+            (242, 243, 246),
+            if hovered { 0.28 } else { 0.21 },
+            if hovered { 0.28 } else { 0.18 },
+            (252, 252, 254),
+        )
+    } else if hovered {
+        ((255, 255, 255), 0.14, 0.14, (255, 255, 255))
+    } else {
+        ((255, 255, 255), 0.045, 0.0, (238, 240, 244))
+    };
+
+    let y0 = (rc.1 - 2).max(0);
+    let y1 = (rc.3 + 2).min(h as i32 - 1);
+    let x0 = (rc.0 - 2).max(0);
+    let x1 = (rc.2 + 2).min(w as i32 - 1);
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let d = (dx * dx + dy2).sqrt() - r;
+            if d < 0.8 {
+                let cov = (0.8 - d).clamp(0.0, 1.0) * anim;
+                put_ui_px(buf, (w, h), (x, y), fill, cov * fill_a, is_premul);
+            }
+            if rim_a > 0.0 && d.abs() < border_w {
+                put_ui_px(
+                    buf,
+                    (w, h),
+                    (x, y),
+                    (255, 255, 255),
+                    (1.0 - d.abs() / border_w).clamp(0.0, 1.0) * anim * rim_a,
+                    is_premul,
+                );
+            }
+        }
+    }
+    (cx, cy, icon_col)
+}
+
 pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &FrameView<'_>) {
     let anim = ((view.hover_anim - 0.18) / 0.82).clamp(0.0, 1.0);
     if anim <= 0.02 {
         return;
     }
     let scale_f = (view.dpi.max(72) as f32) / 96.0;
-    let pal = view.palette.colors_with_custom(view.custom_colors);
-    if view.show_media_controls && w >= (280.0 * scale_f).round() as usize {
-        let m = edge_aura_media_rects(
-            w as i32,
-            h as i32,
+    let wi = w as i32;
+    let hi = h as i32;
+    let has_media = view.show_media_controls && w >= (280.0 * scale_f).round() as usize;
+    let has_vol = w >= (260.0 * scale_f).round() as usize;
+
+    if has_media || has_vol {
+        let cap = edge_aura_capsule_rect(
+            wi,
+            hi,
             view.dpi,
+            view.show_media_controls,
             view.show_repeat,
             view.edge_layout,
         );
+        draw_glass_capsule(buf, (w, h), cap, anim, scale_f, true);
+    }
 
-        let (vcx, vcy, vcol) = draw_hover_button_bg(
+    if has_media {
+        let m = edge_aura_media_rects(wi, hi, view.dpi, view.show_repeat, view.edge_layout);
+
+        let (vcx, vcy, vcol) = draw_capsule_button_bg(
             buf,
             (w, h),
             m.prev,
             view.hover_btn == HoverButton::MediaPrev,
             false,
+            false,
             anim,
-            pal,
             scale_f,
             true,
         );
         draw_skip_icon(buf, (w, h), (vcx, vcy), -1.0, scale_f, vcol, anim, true);
 
-        let (pcx, pcy, pcol) = draw_hover_button_bg(
+        let (pcx, pcy, pcol) = draw_capsule_button_bg(
             buf,
             (w, h),
             m.play,
             view.hover_btn == HoverButton::MediaPlay,
+            true,
             false,
             anim,
-            pal,
             scale_f,
             true,
         );
         draw_play_pause_icon(buf, (w, h), (pcx, pcy), view.is_playing, scale_f, pcol, anim, true);
 
-        let (ncx, ncy, ncol) = draw_hover_button_bg(
+        let (ncx, ncy, ncol) = draw_capsule_button_bg(
             buf,
             (w, h),
             m.next,
             view.hover_btn == HoverButton::MediaNext,
             false,
+            false,
             anim,
-            pal,
             scale_f,
             true,
         );
         draw_skip_icon(buf, (w, h), (ncx, ncy), 1.0, scale_f, ncol, anim, true);
 
+        // Subtle hairline vertical divider separating transport from Repeat / Volume
+        let after_next_l = m.repeat.map(|r| r.0).unwrap_or(m.volume.0);
+        let div_x = (m.next.2 + after_next_l) / 2;
+        let div_hh = (8.0 * scale_f).round() as i32;
+        let div_cy = (m.next.1 + m.next.3) / 2;
+        for yy in (div_cy - div_hh).max(0)..=(div_cy + div_hh).min(hi - 1) {
+            put_ui_px(buf, (w, h), (div_x, yy), (255, 255, 255), anim * 0.14, true);
+        }
+
         if let Some(rep_r) = m.repeat {
             let rep_on = view.repeat_mode != RepeatMode::Off;
-            let (rcx, rcy, rcol) = draw_hover_button_bg(
+            let (rcx, rcy, rcol) = draw_capsule_button_bg(
                 buf,
                 (w, h),
                 rep_r,
                 view.hover_btn == HoverButton::MediaRepeat,
+                false,
                 rep_on,
                 anim,
-                pal,
                 scale_f,
                 true,
             );
@@ -939,23 +1125,23 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
         }
     }
 
-    if w >= (260.0 * scale_f).round() as usize {
+    if has_vol {
         let vr = edge_aura_volume_rect(
-            w as i32,
-            h as i32,
+            wi,
+            hi,
             view.dpi,
             view.show_media_controls,
             view.show_repeat,
             view.edge_layout,
         );
-        let (icx, icy, icol) = draw_hover_button_bg(
+        let (icx, icy, icol) = draw_capsule_button_bg(
             buf,
             (w, h),
             vr,
             view.hover_btn == HoverButton::VolumeMute,
             false,
+            view.vol_popup_open,
             anim,
-            pal,
             scale_f,
             true,
         );
@@ -973,15 +1159,18 @@ pub fn draw_edge_aura_controls(buf: &mut [u32], w: usize, h: usize, view: &Frame
     }
 
     if w >= (260.0 * scale_f).round() as usize {
-        let gr = edge_aura_gear_rect(w as i32, h as i32, view.dpi);
-        let (gcx, gcy, gcol) = draw_hover_button_bg(
+        let gr = edge_aura_gear_rect(wi, hi, view.dpi);
+        let gpad = (4.0 * scale_f).round() as i32;
+        let gcap = (gr.0 - gpad, gr.1 - gpad, gr.2 + gpad, gr.3 + gpad);
+        draw_glass_capsule(buf, (w, h), gcap, anim, scale_f, true);
+        let (gcx, gcy, gcol) = draw_capsule_button_bg(
             buf,
             (w, h),
             gr,
             view.hover_btn == HoverButton::EdgeGear,
             false,
+            false,
             anim,
-            pal,
             scale_f,
             true,
         );
@@ -3060,6 +3249,7 @@ mod tests {
                     mini_mode: false,
                     volume_level: 0.65,
                     volume_muted: false,
+                    vol_popup_open: false,
                     atmosphere_fx: false,
                     show_progress_bar: false,
                     timeline_hover: 0.0,
@@ -3124,6 +3314,7 @@ mod tests {
                 mini_mode: false,
                 volume_level: 0.5,
                 volume_muted: true,
+                vol_popup_open: false,
                 atmosphere_fx: true,
                 show_progress_bar: true,
                 timeline_hover: 0.7,
@@ -3193,6 +3384,7 @@ mod tests {
             mini_mode: false,
             volume_level: 0.8,
             volume_muted: false,
+            vol_popup_open: false,
             atmosphere_fx: false,
             show_progress_bar: false,
             timeline_hover: 0.0,
@@ -3244,7 +3436,8 @@ mod tests {
             }
             for base_ew in [560, 780, 1280, 1920] {
                 let ew = (base_ew * dpi + 48) / 96;
-                let eh = (68 * dpi + 48) / 96;
+                let eh = edge_aura_ribbon_max_h(dpi);
+                let (tt, tb) = edge_aura_title_row_y(eh, dpi);
                 for layout in [
                     EdgeLayoutPreset::Center,
                     EdgeLayoutPreset::Left,
@@ -3252,26 +3445,29 @@ mod tests {
                 ] {
                     for show_rep in [true, false] {
                         let m = edge_aura_media_rects(ew, eh, dpi, show_rep, layout);
+                        let cap = edge_aura_capsule_rect(ew, eh, dpi, true, show_rep, layout);
+                        assert!(tt >= 0 && tb <= cap.1, "title row {tt}..{tb} must sit above capsule {cap:?}");
                         let mut erects = vec![m.prev, m.play, m.next];
                         if let Some(rr) = m.repeat {
                             erects.push(rr);
                         }
                         erects.push(m.volume);
                         for &(l, t, r, b) in &erects {
-                            assert!(l >= 0 && t >= 0 && r <= ew && b <= eh && l < r && t < b);
+                            assert!(l >= cap.0 && t >= cap.1 && r <= cap.2 && b <= cap.3 && l < r && t < b);
+                            assert!(l >= 0 && t >= 0 && r <= ew && b <= eh);
                         }
                         for pair in erects.windows(2) {
                             assert!(pair[0].2 <= pair[1].0, "EdgeAura overlap between {pair:?} ({layout:?})");
                         }
                         if layout == EdgeLayoutPreset::Center {
-                            let center_x = (m.prev.0 + m.volume.2) / 2;
-                            assert!((center_x - ew / 2).abs() <= 2, "EdgeAura center preset must be centered");
+                            let center_x = (cap.0 + cap.2) / 2;
+                            assert!((center_x - ew / 2).abs() <= 2, "EdgeAura center capsule must be centered");
                         }
                         let eg = edge_aura_gear_rect(ew, eh, dpi);
-                        assert!(m.volume.2 <= eg.0 && eg.2 <= ew, "EdgeAura gear overlap on {base_ew}@{dpi} ({layout:?})");
+                        assert!(cap.2 <= eg.0 && eg.2 <= ew, "EdgeAura gear overlap on {base_ew}@{dpi} ({layout:?})");
                         if show_edge_aura_time(ew, dpi) {
                             let time_left = eg.0 - (116.0 * dpi as f32 / 96.0).round() as i32;
-                            assert!(time_left >= m.volume.2, "EdgeAura time overlap on {base_ew}@{dpi} ({layout:?}): vol={:?} time_left={time_left}", m.volume);
+                            assert!(time_left >= cap.2, "EdgeAura time overlap on {base_ew}@{dpi} ({layout:?}): cap={cap:?} time_left={time_left}");
                         }
                     }
                 }
