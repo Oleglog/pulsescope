@@ -62,7 +62,6 @@ pub(super) struct FormMorph {
     pub from_rect: FormRect,
     pub to_rect: FormRect,
     pub from_is_edge: bool,
-    pub to_is_edge: bool,
     /// Bounding box in virtual screen pixels `(left, top, width, height)` for the morph canvas.
     pub union_rc: (i32, i32, i32, i32),
     pub elapsed: f32,

@@ -786,10 +786,14 @@ fn target_form_geometry(
     }
 }
 
-fn current_visual_snapshot(
-    s: &AppState,
-    dpi: i32,
-) -> Option<(FormRect, Vec<u32>, (usize, usize), bool)> {
+struct FormSnapshot {
+    rect: FormRect,
+    pixels: Vec<u32>,
+    size: (usize, usize),
+    is_edge: bool,
+}
+
+fn current_visual_snapshot(s: &AppState, dpi: i32) -> Option<FormSnapshot> {
     let scale_f = dpi.max(72) as f32 / 96.0;
     if let (Some(morph), Some(canvas)) = (s.form_morph.as_ref(), s.morph_canvas.as_ref()) {
         if canvas.w > 0 && canvas.h > 0 && !canvas.bits.is_null() {
@@ -805,7 +809,12 @@ fn current_visual_snapshot(
                 cur_rect,
             );
             if !px.is_empty() {
-                return Some((cur_rect, px, (pw, ph), false));
+                return Some(FormSnapshot {
+                    rect: cur_rect,
+                    pixels: px,
+                    size: (pw, ph),
+                    is_edge: false,
+                });
             }
         }
     }
@@ -831,7 +840,12 @@ fn current_visual_snapshot(
                 rib_h as i32,
                 0.0,
             );
-            Some((rect, px, (pw, ph), true))
+            Some(FormSnapshot {
+                rect,
+                pixels: px,
+                size: (pw, ph),
+                is_edge: true,
+            })
         }
         WindowForm::DynamicIsland => {
             let (px, pw, ph) = capture_from_pixels(slice, sw, sh, 0, sh);
@@ -840,7 +854,12 @@ fn current_visual_snapshot(
             }
             let rad = (s.win_h as f32 * 0.48).min(24.0 * scale_f);
             let rect = FormRect::from_i32(s.win_x, s.win_y, s.win_w, s.win_h, rad);
-            Some((rect, px, (pw, ph), false))
+            Some(FormSnapshot {
+                rect,
+                pixels: px,
+                size: (pw, ph),
+                is_edge: false,
+            })
         }
         WindowForm::Card => {
             let (px, pw, ph) = capture_from_pixels(slice, sw, sh, 0, sh);
@@ -849,7 +868,12 @@ fn current_visual_snapshot(
             }
             let rad = (18.0 * scale_f).min((s.win_w.min(s.win_h) as f32) * 0.45);
             let rect = FormRect::from_i32(s.win_x, s.win_y, s.win_w, s.win_h, rad);
-            Some((rect, px, (pw, ph), false))
+            Some(FormSnapshot {
+                rect,
+                pixels: px,
+                size: (pw, ph),
+                is_edge: false,
+            })
         }
     }
 }
@@ -921,20 +945,19 @@ pub fn set_window_form(form: WindowForm) {
             unsafe { old.destroy() };
         }
         s.morph_canvas_clean = false;
-        s.form_morph = if let Some((from_rect, from_pixels, from_size, from_is_edge)) = snap {
-            compute_morph_union(from_rect, to_rect, glow_pad).map(|union_rc| FormMorph {
+        s.form_morph = if let Some(from) = snap {
+            compute_morph_union(from.rect, to_rect, glow_pad).map(|union_rc| FormMorph {
                 from_form: prev_form,
                 to_form: form,
-                from_rect,
+                from_rect: from.rect,
                 to_rect,
-                from_is_edge,
-                to_is_edge: form == WindowForm::EdgeAura,
+                from_is_edge: from.is_edge,
                 union_rc,
                 elapsed: 0.0,
                 duration: morph_duration(prev_form, form),
                 glow_pad,
-                from_pixels,
-                from_size,
+                from_pixels: from.pixels,
+                from_size: from.size,
                 prev_dirty: None,
             })
         } else {
