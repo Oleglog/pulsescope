@@ -22,8 +22,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
     GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, LWA_ALPHA,
+    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, LWA_ALPHA,
     SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_USER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
@@ -950,6 +950,7 @@ pub fn click_matches_target(want: f32, after: f32) -> bool {
 /// and restores its original extended style, layered alpha, and DWM transition setting.
 struct TempHiddenRestore {
     hwnd: HWND,
+    orig_fg: HWND,
     orig_wp: WINDOWPLACEMENT,
     orig_ex: isize,
     had_layered: bool,
@@ -965,13 +966,17 @@ impl Drop for TempHiddenRestore {
             if IsWindow(self.hwnd) == 0 {
                 return;
             }
-            if self.did_restore
-                && IsIconic(self.hwnd) == 0
-                && GetForegroundWindow() != self.hwnd
-            {
+            if self.did_restore && IsIconic(self.hwnd) == 0 {
                 let mut restore_wp = self.orig_wp;
                 restore_wp.showCmd = SW_SHOWMINNOACTIVE as u32;
                 let _ = SetWindowPlacement(self.hwnd, &restore_wp);
+                if !self.orig_fg.is_null()
+                    && self.orig_fg != self.hwnd
+                    && IsWindow(self.orig_fg) != 0
+                    && GetForegroundWindow() == self.hwnd
+                {
+                    let _ = SetForegroundWindow(self.orig_fg);
+                }
                 thread::sleep(Duration::from_millis(16));
             }
             if self.ex_modified {
@@ -1040,8 +1045,10 @@ fn set_minimized_direct_click(
             std::mem::size_of::<i32>() as u32,
         ) == 0;
 
+        let orig_fg = GetForegroundWindow();
         let mut guard = TempHiddenRestore {
             hwnd,
+            orig_fg,
             orig_wp,
             orig_ex,
             had_layered,
@@ -1061,6 +1068,8 @@ fn set_minimized_direct_click(
         if SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) == 0 {
             return None;
         }
+        // Let DWM latch alpha=0 before un-minimizing so zero frames ever flash
+        thread::sleep(Duration::from_millis(16));
 
         let target_frac = minimized_click_target_frac(frac);
         guard.did_restore = true;
