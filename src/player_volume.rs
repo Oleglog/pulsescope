@@ -51,7 +51,7 @@ const UIA_CACHE_TTL: Duration = Duration::from_secs(120);
 const UIA_MISS_COOLDOWN: Duration = Duration::from_millis(2_000);
 const UIA_STALE_COOLDOWN: Duration = Duration::from_millis(400);
 const RANGE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
-const ARM_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+const RESTORE_CLICK_COOLDOWN: Duration = Duration::from_secs(5);
 const WAKE_COOLDOWN: Duration = Duration::from_secs(30);
 const ZERO_DEBOUNCE_NEEDED: u8 = 2;
 
@@ -102,7 +102,7 @@ pub struct DirectVolumeDriver {
     range_fail_until: HashMap<String, Instant>,
     click_confirmed: HashMap<String, bool>,
     minimized_click_blocked: HashMap<String, bool>,
-    arm_fail_until: HashMap<String, Instant>,
+    restore_click_fail_until: HashMap<String, Instant>,
     last_known: HashMap<String, DirectState>,
     pending_zero_streak: HashMap<String, u8>,
     last_wake: HashMap<isize, Instant>,
@@ -121,7 +121,7 @@ impl DirectVolumeDriver {
             range_fail_until: HashMap::new(),
             click_confirmed: HashMap::new(),
             minimized_click_blocked: HashMap::new(),
-            arm_fail_until: HashMap::new(),
+            restore_click_fail_until: HashMap::new(),
             last_known: HashMap::new(),
             pending_zero_streak: HashMap::new(),
             last_wake: HashMap::new(),
@@ -152,89 +152,23 @@ impl DirectVolumeDriver {
             .is_some_and(|&s| s > 0)
     }
 
-    pub fn is_cached_minimized(&self, app_name: &str) -> bool {
-        self.cached.as_ref().is_some_and(|c| {
-            c.app_name.eq_ignore_ascii_case(app_name) && is_hwnd_iconic_or_hidden(c.hwnd)
-        })
-    }
-
-    /// Briefly restores a taskbar-minimized player behind all windows (no focus steal),
-    /// raises its internal slider to max, and immediately re-minimizes it preserving placement.
-    /// Callers MUST attenuate per-app WASAPI mixer FIRST so audio never spikes.
-    pub fn arm_minimized_to_max(
-        &mut self,
-        target_pid: Option<u32>,
-        app_name: &str,
-    ) -> Option<DirectState> {
+    pub fn needs_minimized_restore_click(&self, app_name: &str) -> bool {
         let app_key = app_name.trim().to_ascii_lowercase();
-        if self
-            .arm_fail_until
+        if self.range_works_ok.get(&app_key).copied().unwrap_or(false) {
+            return false;
+        }
+        if !self
+            .minimized_click_blocked
             .get(&app_key)
-            .is_some_and(|t| t.elapsed() < ARM_RETRY_COOLDOWN)
+            .copied()
+            .unwrap_or(false)
         {
-            return None;
+            return false;
         }
-        let (hwnd, min_v, max_v, range, slider) = self
-            .ensure_target(target_pid, app_name, true)
-            .map(|t| (t.hwnd, t.min, t.max, t.range.clone(), t.slider.clone()))?;
-        unsafe {
-            // Only temporarily un-minimize taskbar-minimized windows; never force-show tray-hidden apps
-            if IsWindow(hwnd) == 0 || IsIconic(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
-                return None;
-            }
-            let mut orig_wp: WINDOWPLACEMENT = std::mem::zeroed();
-            orig_wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-            if GetWindowPlacement(hwnd, &mut orig_wp) == 0 {
-                return None;
-            }
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            thread::sleep(Duration::from_millis(80));
-            let mut final_lvl: Option<f32> = None;
-            for frac in [0.99f32, 0.96f32] {
-                if click_slider_background(hwnd, &slider, frac) {
-                    for _ in 0..8 {
-                        thread::sleep(Duration::from_millis(30));
-                        if let Some(after) = read_range_norm(&range, min_v, max_v) {
-                            if after >= 0.90 {
-                                final_lvl = Some(after);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if final_lvl.is_some() {
-                    break;
-                }
-            }
-            let mut restore_wp = orig_wp;
-            restore_wp.showCmd = SW_SHOWMINNOACTIVE as u32;
-            let _ = SetWindowPlacement(hwnd, &restore_wp);
-
-            if let Some(lvl) = final_lvl {
-                let st = DirectState {
-                    level: lvl,
-                    muted: false,
-                    source: DirectSource::Ui,
-                };
-                self.last_nonzero.insert(hwnd as isize, lvl);
-                self.last_known.insert(app_key.clone(), st);
-                self.pending_zero_streak.remove(&app_key);
-                self.arm_fail_until.remove(&app_key);
-                Some(st)
-            } else {
-                self.arm_fail_until.insert(app_key, Instant::now());
-                None
-            }
-        }
+        self.cached.as_ref().is_some_and(|c| {
+            c.app_name.eq_ignore_ascii_case(app_name)
+                && unsafe { IsWindow(c.hwnd) != 0 && IsIconic(c.hwnd) != 0 && IsWindowVisible(c.hwnd) != 0 }
+        })
     }
 
     pub fn read(&mut self, target_pid: Option<u32>, app_name: &str) -> DirectOutcome {
@@ -726,62 +660,98 @@ impl DirectVolumeDriver {
 
             let mut final_level = frac;
             if !applied_via_range {
-                if iconic_or_hidden
-                    && self
-                        .minimized_click_blocked
-                        .get(&app_key)
-                        .copied()
-                        .unwrap_or(false)
-                {
-                    return DirectOutcome::MinimizedBlocked { last };
-                }
-                let click_before = read_range_norm(&range, min_v, max_v);
-                if !click_slider_background(hwnd, &slider, frac) {
-                    self.cached = None;
-                    if iconic_or_hidden {
-                        saw_minimized_block = true;
-                    }
-                    if attempt == 0 {
-                        continue;
-                    }
-                    break;
-                }
-                let click_ok = !iconic_or_hidden
-                    && self.click_confirmed.get(&app_key).copied().unwrap_or(false);
-                if !click_ok {
-                    // Verify that background PostMessage actually moved the slider (minimized Chromium drops clicks)
-                    let mut verified = false;
-                    let already_close =
-                        click_before.is_some_and(|b| (frac - b).abs() < 0.015);
-                    if already_close {
-                        verified = true;
-                    } else {
-                        for _ in 0..5 {
-                            thread::sleep(Duration::from_millis(30));
-                            if let Some(after) = read_range_norm(&range, min_v, max_v) {
-                                let moved =
-                                    click_before.is_none_or(|b| (after - b).abs() >= 0.005);
-                                if moved {
-                                    final_level = after;
-                                    verified = true;
-                                    break;
-                                }
+                let taskbar_minimized =
+                    unsafe { IsIconic(hwnd) != 0 && IsWindowVisible(hwnd) != 0 };
+                let known_blocked = self
+                    .minimized_click_blocked
+                    .get(&app_key)
+                    .copied()
+                    .unwrap_or(false);
+                if iconic_or_hidden && known_blocked {
+                    if taskbar_minimized {
+                        let cooling = self
+                            .restore_click_fail_until
+                            .get(&app_key)
+                            .is_some_and(|t| t.elapsed() < RESTORE_CLICK_COOLDOWN);
+                        if !cooling {
+                            if let Some(after) = set_minimized_direct_click(
+                                hwnd, &slider, &range, min_v, max_v, frac,
+                            ) {
+                                final_level = after;
+                                self.restore_click_fail_until.remove(&app_key);
+                            } else {
+                                self.restore_click_fail_until
+                                    .insert(app_key.clone(), Instant::now());
+                                return DirectOutcome::MinimizedBlocked { last };
                             }
-                        }
-                    }
-                    if !verified {
-                        if iconic_or_hidden {
-                            self.minimized_click_blocked.insert(app_key.clone(), true);
+                        } else {
                             return DirectOutcome::MinimizedBlocked { last };
                         }
+                    } else {
+                        return DirectOutcome::MinimizedBlocked { last };
+                    }
+                } else {
+                    let click_before = read_range_norm(&range, min_v, max_v);
+                    if !click_slider_background(hwnd, &slider, frac) {
                         self.cached = None;
+                        if iconic_or_hidden {
+                            saw_minimized_block = true;
+                        }
                         if attempt == 0 {
                             continue;
                         }
                         break;
                     }
-                    if !iconic_or_hidden && !already_close {
-                        self.click_confirmed.insert(app_key.clone(), true);
+                    let click_ok = !iconic_or_hidden
+                        && self.click_confirmed.get(&app_key).copied().unwrap_or(false);
+                    if !click_ok {
+                        // Verify that background PostMessage actually moved the slider (minimized Chromium drops clicks)
+                        let mut verified = false;
+                        let already_close =
+                            click_before.is_some_and(|b| (frac - b).abs() < 0.015);
+                        if already_close {
+                            verified = true;
+                        } else {
+                            for _ in 0..5 {
+                                thread::sleep(Duration::from_millis(30));
+                                if let Some(after) = read_range_norm(&range, min_v, max_v) {
+                                    let moved =
+                                        click_before.is_none_or(|b| (after - b).abs() >= 0.005);
+                                    if moved {
+                                        final_level = after;
+                                        verified = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !verified {
+                            if iconic_or_hidden {
+                                self.minimized_click_blocked.insert(app_key.clone(), true);
+                                if taskbar_minimized {
+                                    if let Some(after) = set_minimized_direct_click(
+                                        hwnd, &slider, &range, min_v, max_v, frac,
+                                    ) {
+                                        final_level = after;
+                                        self.restore_click_fail_until.remove(&app_key);
+                                    } else {
+                                        self.restore_click_fail_until
+                                            .insert(app_key.clone(), Instant::now());
+                                        return DirectOutcome::MinimizedBlocked { last };
+                                    }
+                                } else {
+                                    return DirectOutcome::MinimizedBlocked { last };
+                                }
+                            } else {
+                                self.cached = None;
+                                if attempt == 0 {
+                                    continue;
+                                }
+                                break;
+                            }
+                        } else if !iconic_or_hidden && !already_close {
+                            self.click_confirmed.insert(app_key.clone(), true);
+                        }
                     }
                 }
             }
@@ -948,8 +918,87 @@ pub fn is_direct_only_player(app_name: &str) -> bool {
         || is_winamp_ipc_candidate(app_name)
 }
 
-pub fn should_arm_minimized(want: f32, base_internal: f32) -> bool {
-    clamp_volume(want) > clamp_volume(base_internal) + 0.005 && clamp_volume(base_internal) < 0.96
+pub fn minimized_click_target_frac(frac: f32) -> f32 {
+    let f = clamp_volume(frac);
+    if f <= 0.001 {
+        0.005
+    } else if f >= 0.999 {
+        0.99
+    } else {
+        f
+    }
+}
+
+pub fn click_matches_target(want: f32, after: f32) -> bool {
+    let w = clamp_volume(want);
+    let a = clamp_volume(after);
+    if w <= 0.001 {
+        a <= 0.03
+    } else if w >= 0.999 {
+        a >= 0.90
+    } else {
+        (a - w).abs() <= 0.06
+    }
+}
+
+/// Briefly restores a taskbar-minimized player behind all windows (no focus steal),
+/// clicks its OWN internal volume slider at `frac`, verifies the move, and immediately
+/// re-minimizes preserving `WINDOWPLACEMENT` (including `WPF_RESTORETOMAXIMIZED`).
+/// Never touches Windows Volume Mixer (`ISimpleAudioVolume`).
+fn set_minimized_direct_click(
+    hwnd: HWND,
+    slider: &IUIAutomationElement,
+    range: &IUIAutomationRangeValuePattern,
+    min_v: f64,
+    max_v: f64,
+    frac: f32,
+) -> Option<f32> {
+    unsafe {
+        if IsWindow(hwnd) == 0 || IsIconic(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+            return None;
+        }
+        let mut orig_wp: WINDOWPLACEMENT = std::mem::zeroed();
+        orig_wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut orig_wp) == 0 {
+            return None;
+        }
+        let target_frac = minimized_click_target_frac(frac);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        thread::sleep(Duration::from_millis(80));
+        let mut landed: Option<f32> = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(40));
+            }
+            if click_slider_background(hwnd, slider, target_frac) {
+                for _ in 0..8 {
+                    thread::sleep(Duration::from_millis(30));
+                    if let Some(after) = read_range_norm(range, min_v, max_v) {
+                        if click_matches_target(frac, after) {
+                            landed = Some(after);
+                            break;
+                        }
+                    }
+                }
+            }
+            if landed.is_some() {
+                break;
+            }
+        }
+        let mut restore_wp = orig_wp;
+        restore_wp.showCmd = SW_SHOWMINNOACTIVE as u32;
+        let _ = SetWindowPlacement(hwnd, &restore_wp);
+        landed
+    }
 }
 
 pub fn should_debounce_zero_drop(
@@ -1531,11 +1580,15 @@ mod tests {
             None
         );
 
-        assert!(should_arm_minimized(0.30, 0.26));
-        assert!(should_arm_minimized(0.20, 0.0));
-        assert!(!should_arm_minimized(0.20, 0.26));
-        assert!(!should_arm_minimized(0.26, 0.26));
-        assert!(!should_arm_minimized(1.0, 0.98));
+        assert!((minimized_click_target_frac(0.0) - 0.005).abs() < 1e-6);
+        assert!((minimized_click_target_frac(1.0) - 0.99).abs() < 1e-6);
+        assert!((minimized_click_target_frac(0.45) - 0.45).abs() < 1e-6);
+        assert!(click_matches_target(0.0, 0.01));
+        assert!(!click_matches_target(0.0, 0.10));
+        assert!(click_matches_target(1.0, 0.96));
+        assert!(!click_matches_target(1.0, 0.80));
+        assert!(click_matches_target(0.50, 0.53));
+        assert!(!click_matches_target(0.50, 0.70));
     }
 
     #[test]

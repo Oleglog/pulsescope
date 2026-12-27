@@ -2698,12 +2698,6 @@ unsafe fn present_widget(hwnd: HWND) {
                 VolumeBackend::PlayerMinimized if !state.media_info.app_name.is_empty() => {
                     Some(format!("{} · Свёрнут", state.media_info.app_name))
                 }
-                VolumeBackend::PlayerMinimizedMixer if !state.media_info.app_name.is_empty() => {
-                    Some(format!("{} · Микшер", state.media_info.app_name))
-                }
-                VolumeBackend::PlayerMinimizedCap if !state.media_info.app_name.is_empty() => {
-                    Some(format!("{} · Макс. свёрн.", state.media_info.app_name))
-                }
                 VolumeBackend::Mixer if !state.media_info.app_name.is_empty() => {
                     Some(format!("{} · Микшер", state.media_info.app_name))
                 }
