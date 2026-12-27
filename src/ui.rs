@@ -85,7 +85,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONUP,
-    WM_SETCURSOR, WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WHEEL_DELTA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
@@ -272,6 +272,9 @@ struct AppState {
     adaptive_mode_override: Option<VizMode>,
     adaptive_crossfade: Option<(VizMode, f32)>,
     crossfade_buf: Vec<u32>,
+    form_morph: Option<FormMorph>,
+    morph_canvas: Option<DibSurface>,
+    morph_canvas_clean: bool,
     auto_timer_sec: f32,
     collision_cd: f32,
     samples: [f32; FFT_SIZE],
@@ -486,6 +489,9 @@ impl AppState {
             adaptive_mode_override: None,
             adaptive_crossfade: None,
             crossfade_buf: Vec::new(),
+            form_morph: None,
+            morph_canvas: None,
+            morph_canvas_clean: false,
             auto_timer_sec: 0.0,
             collision_cd: 0.0,
             samples: [0.0; FFT_SIZE],
@@ -579,6 +585,8 @@ fn main_hwnd() -> HWND {
 
 mod geometry;
 use geometry::*;
+mod morph;
+use morph::*;
 
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -680,17 +688,89 @@ fn monitor_work_and_width(hwnd: HWND) -> (RECT, i32) {
     }
 }
 
-pub fn set_window_form(form: WindowForm) {
-    let hwnd = main_hwnd();
-    let dpi = DPI_CELL.with(Cell::get);
-    let (work, mon_w) = monitor_work_and_width(hwnd);
-    with_state(|s| {
-        if s.settings.window_form == WindowForm::Card && form != WindowForm::Card {
-            if !is_stretched_card_size(s.win_w, s.win_h, mon_w, dpi) {
-                let (sx, sy) = s.card_clamped_from.unwrap_or((s.win_x, s.win_y));
-                s.settings.card_geom = Some((sx, sy, s.win_w, s.win_h));
+fn cancel_form_morph(s: &mut AppState) {
+    let had_morph = s.form_morph.take().is_some();
+    if let Some(old) = s.morph_canvas.take() {
+        old.destroy();
+    }
+    s.morph_canvas_clean = false;
+    if had_morph {
+        s.edge_surface_clean = false;
+        s.prev_edge_dirty_top = 0;
+        s.edge_presented_geom = (0, 0, 0, 0);
+        s.force_redraw = true;
+        s.idle_settled = false;
+    }
+}
+
+fn resolve_form_monitors(hwnd: HWND, s: &AppState) -> ((RECT, RECT), (RECT, RECT)) {
+    let fallback = s.cached_monitor.unwrap_or_else(|| unsafe {
+        if !hwnd.is_null() {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !mon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(mon, &mut mi) != 0 {
+                    return (mi.rcWork, mi.rcMonitor);
+                }
             }
-        } else if form == WindowForm::Card {
+        }
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(320);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(240);
+        let rc = RECT { left: 0, top: 0, right: sw, bottom: sh };
+        (rc, rc)
+    });
+    let edge = s.cached_edge_monitor.unwrap_or_else(|| {
+        if s.settings.edge_monitor_index.is_some() {
+            let mons = enumerate_monitors();
+            resolve_edge_monitor(&mons, s.settings.edge_monitor_index, fallback)
+        } else {
+            fallback
+        }
+    });
+    (fallback, edge)
+}
+
+fn target_form_geometry(
+    s: &AppState,
+    form: WindowForm,
+    fallback_mon: (RECT, RECT),
+    edge_mon: (RECT, RECT),
+    dpi: i32,
+) -> (FormRect, (i32, i32, i32, i32)) {
+    let (work, mon_rc) = fallback_mon;
+    let mon_w = (mon_rc.right - mon_rc.left).max(320);
+    let scale_f = dpi.max(72) as f32 / 96.0;
+    match form {
+        WindowForm::EdgeAura => {
+            let (ework, emon_rc) = edge_mon;
+            let edge_bounds = if s.fs_active { emon_rc } else { ework };
+            let base_h = s.settings.edge_height_px as i32;
+            let rib_h = scale(base_h, dpi);
+            let subs_active = s.settings.edge_show_subtitles && s.settings.show_lyrics;
+            let total_h = edge_aura_total_height(base_h, subs_active, dpi);
+            let win_w = (edge_bounds.right - edge_bounds.left).max(200);
+            let win_x = edge_bounds.left;
+            let win_y = edge_bounds.bottom - total_h;
+            let vis = FormRect::from_i32(win_x, edge_bounds.bottom - rib_h, win_w, rib_h, 0.0);
+            (vis, (win_x, win_y, win_w, total_h))
+        }
+        WindowForm::DynamicIsland => {
+            let bounds = if s.fs_active { mon_rc } else { work };
+            let coll_w = scale(268, dpi);
+            let coll_h = scale(42, dpi);
+            let default_cx = bounds.left + (bounds.right - bounds.left) / 2;
+            let default_y = bounds.top + scale(10, dpi);
+            let (cx, ay) = s.settings.island_pos.unwrap_or((default_cx, default_y));
+            let win_x = (cx - coll_w / 2)
+                .clamp(bounds.left + 8, (bounds.right - coll_w - 8).max(bounds.left + 8));
+            let win_y =
+                ay.clamp(bounds.top + 8, (bounds.bottom - coll_h - 8).max(bounds.top + 8));
+            let rad = (coll_h as f32 * 0.48).min(24.0 * scale_f);
+            let vis = FormRect::from_i32(win_x, win_y, coll_w, coll_h, rad);
+            (vis, (win_x, win_y, coll_w, coll_h))
+        }
+        WindowForm::Card => {
             let def_sz = (scale(BASE_WIDTH, dpi), scale(BASE_HEIGHT, dpi));
             let base_sz = if is_stretched_card_size(s.normal_size.0, s.normal_size.1, mon_w, dpi) {
                 def_sz
@@ -699,16 +779,169 @@ pub fn set_window_form(form: WindowForm) {
             };
             let (gx, gy, gw, gh) =
                 sanitize_card_geom(s.settings.card_geom, work, mon_w, dpi, base_sz);
-            s.win_x = gx;
-            s.win_y = gy;
-            s.win_w = gw;
-            s.win_h = gh;
-            if !s.settings.mini_mode {
-                s.normal_size = (gw, gh);
+            let rad = (18.0 * scale_f).min((gw.min(gh) as f32) * 0.45);
+            let vis = FormRect::from_i32(gx, gy, gw, gh, rad);
+            (vis, (gx, gy, gw, gh))
+        }
+    }
+}
+
+fn current_visual_snapshot(
+    s: &AppState,
+    dpi: i32,
+) -> Option<(FormRect, Vec<u32>, (usize, usize), bool)> {
+    let scale_f = dpi.max(72) as f32 / 96.0;
+    if let (Some(morph), Some(canvas)) = (s.form_morph.as_ref(), s.morph_canvas.as_ref()) {
+        if canvas.w > 0 && canvas.h > 0 && !canvas.bits.is_null() {
+            let cur_rect = morph.sample_rect();
+            let cw = canvas.w as usize;
+            let ch = canvas.h as usize;
+            let slice = unsafe { std::slice::from_raw_parts(canvas.bits, cw * ch) };
+            let (px, pw, ph) = capture_subrect_from_canvas(
+                slice,
+                cw,
+                ch,
+                (morph.union_rc.0, morph.union_rc.1),
+                cur_rect,
+            );
+            if !px.is_empty() {
+                return Some((cur_rect, px, (pw, ph), false));
             }
+        }
+    }
+    let surf = s.surface.as_ref()?;
+    if surf.w <= 0 || surf.h <= 0 || surf.bits.is_null() {
+        return None;
+    }
+    let sw = surf.w as usize;
+    let sh = surf.h as usize;
+    let slice = unsafe { std::slice::from_raw_parts(surf.bits, sw * sh) };
+    match s.settings.window_form {
+        WindowForm::EdgeAura => {
+            let rib_h = (s.edge_aura_h.round() as usize).clamp(12, sh);
+            let crop_y0 = sh - rib_h;
+            let (px, pw, ph) = capture_from_pixels(slice, sw, sh, crop_y0, rib_h);
+            if px.is_empty() {
+                return None;
+            }
+            let rect = FormRect::from_i32(
+                s.win_x,
+                s.win_y + crop_y0 as i32,
+                s.win_w,
+                rib_h as i32,
+                0.0,
+            );
+            Some((rect, px, (pw, ph), true))
+        }
+        WindowForm::DynamicIsland => {
+            let (px, pw, ph) = capture_from_pixels(slice, sw, sh, 0, sh);
+            if px.is_empty() {
+                return None;
+            }
+            let rad = (s.win_h as f32 * 0.48).min(24.0 * scale_f);
+            let rect = FormRect::from_i32(s.win_x, s.win_y, s.win_w, s.win_h, rad);
+            Some((rect, px, (pw, ph), false))
+        }
+        WindowForm::Card => {
+            let (px, pw, ph) = capture_from_pixels(slice, sw, sh, 0, sh);
+            if px.is_empty() {
+                return None;
+            }
+            let rad = (18.0 * scale_f).min((s.win_w.min(s.win_h) as f32) * 0.45);
+            let rect = FormRect::from_i32(s.win_x, s.win_y, s.win_w, s.win_h, rad);
+            Some((rect, px, (pw, ph), false))
+        }
+    }
+}
+
+pub fn set_window_form(form: WindowForm) {
+    let hwnd = main_hwnd();
+    let dpi = DPI_CELL.with(Cell::get);
+    let scale_f = dpi.max(72) as f32 / 96.0;
+    let glow_pad = (14.0 * scale_f).ceil() as i32;
+    let (_, mon_w) = monitor_work_and_width(hwnd);
+    with_state(|s| {
+        let prev_form = s.settings.window_form;
+        if prev_form == form && s.form_morph.is_none() {
+            return;
+        }
+        let want_morph =
+            s.visible && !s.fs_hidden && !crate::settings_ui::is_reduced_motion();
+        let snap = if want_morph {
+            current_visual_snapshot(s, dpi)
+        } else {
+            None
+        };
+
+        if prev_form == WindowForm::Card
+            && form != WindowForm::Card
+            && !is_stretched_card_size(s.win_w, s.win_h, mon_w, dpi)
+        {
+            let (sx, sy) = s.card_clamped_from.unwrap_or((s.win_x, s.win_y));
+            s.settings.card_geom = Some((sx, sy, s.win_w, s.win_h));
+        }
+        let (fallback_mon, edge_mon) = resolve_form_monitors(hwnd, s);
+        let (to_rect, (tx, ty, tw, th)) =
+            target_form_geometry(s, form, fallback_mon, edge_mon, dpi);
+
+        s.win_x = tx;
+        s.win_y = ty;
+        s.win_w = tw;
+        s.win_h = th;
+        if form == WindowForm::Card && !s.settings.mini_mode {
+            s.normal_size = (tw, th);
         }
         s.card_clamped_from = None;
         s.settings.window_form = form;
+        s.edge_surface_clean = false;
+        s.prev_edge_dirty_top = 0;
+        s.edge_presented_geom = (0, 0, 0, 0);
+        match form {
+            WindowForm::EdgeAura => {
+                s.edge_aura_h = scale(s.settings.edge_height_px as i32, dpi) as f32;
+            }
+            WindowForm::DynamicIsland => {
+                s.island_expand = 0.0;
+                s.island_hover_delay = 0.0;
+            }
+            WindowForm::Card => {
+                s.island_expand = 1.0;
+            }
+        }
+        s.drag = DragAction::None;
+        s.hovered = false;
+        s.hover_anim = 0.0;
+        s.hover_btn = HoverButton::None;
+        s.tooltip_hover_btn = HoverButton::None;
+        s.tooltip_timer = 0.0;
+        s.vol_popup_anim = 0.0;
+        s.vol_popup_grace = 0.0;
+
+        if let Some(old) = s.morph_canvas.take() {
+            old.destroy();
+        }
+        s.morph_canvas_clean = false;
+        s.form_morph = if let Some((from_rect, from_pixels, from_size, from_is_edge)) = snap {
+            compute_morph_union(from_rect, to_rect, glow_pad).map(|union_rc| FormMorph {
+                from_form: prev_form,
+                to_form: form,
+                from_rect,
+                to_rect,
+                from_is_edge,
+                to_is_edge: form == WindowForm::EdgeAura,
+                union_rc,
+                elapsed: 0.0,
+                duration: morph_duration(prev_form, form),
+                glow_pad,
+                from_pixels,
+                from_size,
+                prev_dirty: None,
+            })
+        } else {
+            None
+        };
+        s.force_redraw = true;
+        s.idle_settled = false;
         sync_mir_state(s);
         s.save();
     });
@@ -966,6 +1199,7 @@ pub fn cycle_edge_monitor(delta: isize) {
             Some((next - 1) as usize)
         };
         s.cached_edge_monitor = None;
+        cancel_form_morph(s);
         s.force_redraw = true;
         s.idle_settled = false;
         s.save();
@@ -989,6 +1223,7 @@ pub fn import_settings_from_path(path: &std::path::Path) -> Result<(), String> {
         crate::bridge::set_token(&s.settings.bridge_token);
         crate::player_volume::set_minimize_temp_restore(s.settings.minimize_temp_restore);
         s.cached_edge_monitor = None;
+        cancel_form_morph(s);
         let suspend = (!s.settings.show_in_fullscreen() && s.fs_active)
             || settings_ui::is_capturing_hotkey();
         s.hotkey_mgr.sync(hwnd, &s.settings.hotkeys, suspend);
@@ -1354,6 +1589,7 @@ pub fn set_show_in_fullscreen(enabled: bool) {
             show = true;
         } else if !enabled && s.fs_active && s.visible && !s.fs_hidden {
             s.fs_hidden = true;
+            cancel_form_morph(s);
             unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
             hide = true;
         }
@@ -1646,6 +1882,7 @@ fn sync_fullscreen_and_zorder(hwnd: HWND, schedule_followup: bool) {
                 None
             } else if !show_in_fs && is_fs && !s.fs_hidden {
                 s.fs_hidden = true;
+                cancel_form_morph(s);
                 unsafe { sync_raw_wheel(hwnd, false, &mut s.raw_wheel_registered) };
                 sync_mir_state(s);
                 Some(false)
@@ -2702,7 +2939,7 @@ unsafe fn present_widget(hwnd: HWND) {
             }
             state.text_scratch = DibSurface::new(screen_dc, w, scratch_h);
         }
-        let Some(surf) = state.surface.as_ref() else {
+        let Some((surf_dc, surf_bits)) = state.surface.as_ref().map(|s| (s.dc, s.bits)) else {
             return;
         };
 
@@ -2721,7 +2958,7 @@ unsafe fn present_widget(hwnd: HWND) {
             state.settings.window_form == WindowForm::DynamicIsland && state.island_expand < 0.35;
         let show_progress_bar =
             !is_edge && !is_collapsed_island && state.media_info.duration_ms > 0 && h >= scale(110, dpi);
-        let pixels = std::slice::from_raw_parts_mut(surf.bits, (w as usize) * (h as usize));
+        let pixels = std::slice::from_raw_parts_mut(surf_bits, (w as usize) * (h as usize));
         let view = FrameView {
             bands: &state.analyzer.bands,
             peaks: &state.analyzer.peaks,
@@ -3534,6 +3771,22 @@ unsafe fn present_widget(hwnd: HWND) {
             } else {
                 0
             };
+            if state.form_morph.is_some() {
+                let rib_h = (state.edge_aura_h.round() as usize).clamp(12, uh);
+                let rib_top = uh - rib_h;
+                let dpi_f = dpi.max(72) as f32 / 96.0;
+                if present_morph_composite(
+                    hwnd,
+                    screen_dc,
+                    state,
+                    (rib_top, rib_h),
+                    true,
+                    pal,
+                    dpi_f,
+                ) {
+                    return;
+                }
+            }
             state.prev_edge_dirty_top = edge_cur_dirty_top;
             state.edge_surface_clean = true;
             state.edge_presented_geom = cur_geom;
@@ -3559,7 +3812,7 @@ unsafe fn present_widget(hwnd: HWND) {
                     hdcDst: screen_dc,
                     pptDst: &pt_dst,
                     psize: &size,
-                    hdcSrc: surf.dc,
+                    hdcSrc: surf_dc,
                     pptSrc: &pt_src,
                     crKey: 0,
                     pblend: &blend,
@@ -3573,7 +3826,7 @@ unsafe fn present_widget(hwnd: HWND) {
                     screen_dc,
                     &pt_dst,
                     &size,
-                    surf.dc,
+                    surf_dc,
                     &pt_src,
                     0,
                     &blend,
@@ -4220,6 +4473,20 @@ unsafe fn present_widget(hwnd: HWND) {
         };
         apply_rounded_alpha_premul_with_text_rows(pixels, uw, uh, radius, 0);
 
+        if state.form_morph.is_some()
+            && present_morph_composite(
+                hwnd,
+                screen_dc,
+                state,
+                (0, uh),
+                false,
+                pal,
+                scale_f,
+            )
+        {
+            return;
+        }
+
         let pt_dst = POINT { x: state.win_x, y: state.win_y };
         let size = SIZE { cx: w, cy: h };
         let pt_src = POINT { x: 0, y: 0 };
@@ -4234,7 +4501,7 @@ unsafe fn present_widget(hwnd: HWND) {
             screen_dc,
             &pt_dst,
             &size,
-            surf.dc,
+            surf_dc,
             &pt_src,
             0,
             &blend,
@@ -4243,6 +4510,126 @@ unsafe fn present_widget(hwnd: HWND) {
     });
 
     ReleaseDC(ptr::null_mut(), screen_dc);
+}
+
+/// Composites the outgoing snapshot and live `state.surface` target onto the single fixed
+/// `morph_canvas` DIB and commits only the dirty union via `UpdateLayeredWindowIndirect`.
+unsafe fn present_morph_composite(
+    hwnd: HWND,
+    screen_dc: HDC,
+    state: &mut AppState,
+    src_crop: (usize, usize),
+    to_is_edge: bool,
+    pal: Palette,
+    scale_f: f32,
+) -> bool {
+    let Some(morph) = state.form_morph.as_ref() else {
+        return false;
+    };
+    let (ux, uy, uw_i, uh_i) = morph.union_rc;
+    if uw_i <= 0 || uh_i <= 0 {
+        cancel_form_morph(state);
+        return false;
+    }
+    let need_canvas = state
+        .morph_canvas
+        .as_ref()
+        .map(|c| c.w != uw_i || c.h != uh_i)
+        .unwrap_or(true);
+    if need_canvas {
+        if let Some(old) = state.morph_canvas.take() {
+            old.destroy();
+        }
+        state.morph_canvas = DibSurface::new(screen_dc, uw_i, uh_i);
+        state.morph_canvas_clean = false;
+    }
+    let (Some(canvas), Some(src), Some(morph)) = (
+        state.morph_canvas.as_ref(),
+        state.surface.as_ref(),
+        state.form_morph.as_mut(),
+    ) else {
+        cancel_form_morph(state);
+        return false;
+    };
+    if canvas.bits.is_null() || src.bits.is_null() || src.w <= 0 || src.h <= 0 {
+        cancel_form_morph(state);
+        return false;
+    }
+    let sw = src.w as usize;
+    let sh = src.h as usize;
+    let (crop_y0, crop_h) = src_crop;
+    let crop_h = crop_h.min(sh.saturating_sub(crop_y0));
+    if crop_h == 0 {
+        cancel_form_morph(state);
+        return false;
+    }
+    let cw = uw_i as usize;
+    let ch = uh_i as usize;
+    let dst_slice = std::slice::from_raw_parts_mut(canvas.bits, cw * ch);
+    let src_full = std::slice::from_raw_parts(src.bits, sw * sh);
+    let to_pixels = &src_full[crop_y0 * sw..(crop_y0 + crop_h) * sw];
+    let rect = morph.sample_rect();
+    let args = MorphCompositeArgs {
+        canvas_origin: (ux, uy),
+        canvas_size: (cw, ch),
+        rect,
+        t: morph.progress(),
+        glow_pad: morph.glow_pad,
+        from_pixels: &morph.from_pixels,
+        from_size: morph.from_size,
+        from_is_edge: morph.from_is_edge,
+        to_pixels,
+        to_size: (sw, crop_h),
+        to_is_edge,
+        accent: pal.accent,
+        accent2: pal.accent2,
+        scale_f,
+    };
+    let dirty = composite_morph_frame(dst_slice, &mut morph.prev_dirty, &args);
+    let pt_dst = POINT { x: ux, y: uy };
+    let size = SIZE { cx: uw_i, cy: uh_i };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: state.settings.alpha_byte(),
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    if state.morph_canvas_clean && dirty.2 > dirty.0 && dirty.3 > dirty.1 {
+        let dirty_rc = RECT {
+            left: dirty.0 as i32,
+            top: dirty.1 as i32,
+            right: dirty.2 as i32,
+            bottom: dirty.3 as i32,
+        };
+        let ulwi = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: screen_dc,
+            pptDst: &pt_dst,
+            psize: &size,
+            hdcSrc: canvas.dc,
+            pptSrc: &pt_src,
+            crKey: 0,
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: &dirty_rc,
+        };
+        let _ = UpdateLayeredWindowIndirect(hwnd, &ulwi);
+    } else {
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            screen_dc,
+            &pt_dst,
+            &size,
+            canvas.dc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+    }
+    state.morph_canvas_clean = true;
+    true
 }
 
 fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
@@ -4299,6 +4686,7 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
     let run_sim = frame_due
         || with_state(|s| {
             s.force_redraw
+                || s.form_morph.is_some()
                 || s.drag != DragAction::None
                 || hovered != s.hovered
                 || hover_btn != s.hover_btn
@@ -4315,17 +4703,28 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
         state.last_tick = now;
 
         if !state.visible || state.fs_hidden {
+            cancel_form_morph(state);
             unsafe { sync_raw_wheel(hwnd, false, &mut state.raw_wheel_registered) };
             return (dt, false);
         }
 
-        state.hovered = hovered;
-        state.hover_btn = hover_btn;
-        if hover_btn != HoverButton::None && state.drag == DragAction::None {
-            if hover_btn == state.tooltip_hover_btn {
+        if state.morph_canvas_clean {
+            if let Some(m) = state.form_morph.as_mut() {
+                m.advance(dt);
+                if m.is_done() {
+                    cancel_form_morph(state);
+                }
+            }
+        }
+        let morph_active = state.form_morph.is_some();
+
+        state.hovered = if morph_active { false } else { hovered };
+        state.hover_btn = if morph_active { HoverButton::None } else { hover_btn };
+        if state.hover_btn != HoverButton::None && state.drag == DragAction::None {
+            if state.hover_btn == state.tooltip_hover_btn {
                 state.tooltip_timer = (state.tooltip_timer + dt).min(1.0);
             } else {
-                state.tooltip_hover_btn = hover_btn;
+                state.tooltip_hover_btn = state.hover_btn;
                 state.tooltip_timer = 0.0;
             }
         } else {
@@ -4497,28 +4896,31 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             }
         }
         // Per-control click-through on EdgeAura (including fullscreen so clicks pass through empty ribbon areas).
+        // During an active form morph the transient canvas covers the union area, so keep it click-through.
         // In fullscreen, passive Raw Input (RIDEV_INPUTSINK) reads wheel ticks ONLY while hovering the ribbon.
-        let want_ct = edge_aura_wants_click_through(
-            is_edge_now,
-            state.drag != DragAction::None,
-            hover_btn,
-            on_edge_seek || on_edge_capsule,
-        );
+        let want_ct = morph_active
+            || edge_aura_wants_click_through(
+                is_edge_now,
+                state.drag != DragAction::None,
+                state.hover_btn,
+                on_edge_seek || on_edge_capsule,
+            );
         apply_ex_style(hwnd, WS_EX_TRANSPARENT, want_ct, &mut state.last_click_through);
         // Never steal focus from fullscreen/borderless games when clicking controls in any form.
         apply_ex_style(
             hwnd,
             WS_EX_NOACTIVATE,
-            is_edge_now || state.fs_active,
+            morph_active || is_edge_now || state.fs_active,
             &mut state.last_no_activate,
         );
-        let want_raw_wheel = edge_aura_wants_raw_wheel(
-            is_edge_now,
-            state.fs_active,
-            state.hovered,
-            state.visible,
-            state.fs_hidden,
-        );
+        let want_raw_wheel = !morph_active
+            && edge_aura_wants_raw_wheel(
+                is_edge_now,
+                state.fs_active,
+                state.hovered,
+                state.visible,
+                state.fs_hidden,
+            );
         unsafe { sync_raw_wheel(hwnd, want_raw_wheel, &mut state.raw_wheel_registered) };
 
         state.timeline_hover += (tl_hov_target - state.timeline_hover) * (1.0 - (-11.0 * dt).exp());
@@ -4886,7 +5288,7 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
         let mut target_edge_h = state.edge_aura_h;
         let mut target_island_exp = state.island_expand;
         // Spatial window geometry sync using cached monitor bounds (zero per-frame Win32 monitor queries)
-        if state.drag == DragAction::None {
+        if state.drag == DragAction::None && !morph_active {
             if let Some((work, mon_rc)) = state.cached_monitor {
                 match state.settings.window_form {
                     WindowForm::EdgeAura => {
@@ -5090,7 +5492,8 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                 || (state.settings.joker_mode && !state.joker.is_settled())
                 || (state.settings.dancer_mode && state.dancers.iter().any(|d| !d.is_settled())));
         let audio_moving = active || state.analyzer.energy > 0.004 || state.analyzer.bass > 0.004;
-        let animating = audio_moving
+        let animating = morph_active
+            || audio_moving
             || (target_anim - state.hover_anim).abs() > 0.005
             || (target_vp - state.vol_popup_anim).abs() > 0.005
             || state.volume_hud_timer > 0.01
@@ -5145,7 +5548,7 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
     let popup_hwnd = VOL_POPUP_HWND.with(Cell::get);
     if !popup_hwnd.is_null() {
         let sync = with_state(|s| {
-            let show = s.visible && !s.fs_hidden && s.vol_popup_anim > 0.02;
+            let show = s.visible && !s.fs_hidden && s.form_morph.is_none() && s.vol_popup_anim > 0.02;
             let changed = show != s.vol_popup_visible;
             s.vol_popup_visible = show;
             (show, changed, s.fs_active && s.settings.show_in_fullscreen())
@@ -5335,7 +5738,11 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_MOUSEACTIVATE => {
-            if with_state(|s| s.settings.window_form == WindowForm::EdgeAura || s.fs_active)
+            if with_state(|s| {
+                s.form_morph.is_some()
+                    || s.settings.window_form == WindowForm::EdgeAura
+                    || s.fs_active
+            })
                 .unwrap_or(false)
             {
                 MA_NOACTIVATE as isize
@@ -5343,10 +5750,15 @@ unsafe extern "system" fn wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
         }
+        WM_SETTINGCHANGE => {
+            settings_ui::invalidate_reduced_motion();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DISPLAYCHANGE => {
             with_state(|s| {
                 s.cached_monitor = None;
                 s.cached_edge_monitor = None;
+                cancel_form_morph(s);
                 s.force_redraw = true;
                 s.idle_settled = false;
             });
@@ -5399,6 +5811,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(sc) = s.vol_popup_scratch.take() {
                     sc.destroy();
                 }
+                cancel_form_morph(s);
                 s.normal_size = (
                     rescale_dpi_size(s.normal_size.0, old_dpi, new_dpi, scale(MIN_WIDTH, new_dpi)),
                     rescale_dpi_size(s.normal_size.1, old_dpi, new_dpi, scale(MIN_HEIGHT, new_dpi)),
@@ -5433,6 +5846,10 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_SETCURSOR => {
+            if with_state(|s| s.form_morph.is_some()).unwrap_or(false) {
+                SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW));
+                return 1;
+            }
             let (mini, anim, w, h, show_mc, show_rep, j_on, d_on, form, edge_layout, has_dur, edge_aura_h, island_exp) = with_state(|s| {
                 (
                     s.settings.mini_mode,
@@ -5540,6 +5957,9 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
+            if with_state(|s| s.form_morph.is_some()).unwrap_or(false) {
+                return 0;
+            }
             let (mini, anim, w, h, wx, wy, show_mc, show_rep, is_edge, edge_layout) = with_state(|s| {
                 (
                     s.settings.mini_mode,
@@ -6133,6 +6553,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let allow_wheel = with_state(|s| {
+                if s.form_morph.is_some() {
+                    return false;
+                }
                 if s.settings.window_form == WindowForm::EdgeAura {
                     if s.fs_active {
                         !s.raw_wheel_registered
@@ -6166,6 +6589,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             let block = with_state(|s| {
+                if s.form_morph.is_some() {
+                    return true;
+                }
                 let mut cpt = POINT { x: 0, y: 0 };
                 let has_pt = GetCursorPos(&mut cpt) != 0 && ScreenToClient(hwnd, &mut cpt) != 0;
                 let dpi = DPI_CELL.with(Cell::get);
@@ -6289,6 +6715,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(scratch) = s.vol_popup_scratch.take() {
                     scratch.destroy();
                 }
+                cancel_form_morph(s);
                 let icon = s.tray_icon;
                 let fonts = [
                     s.font_title,
@@ -6532,17 +6959,23 @@ pub fn run() {
                 let fs_fast = s.fs_hidden
                     && s.settings.hotkeys.global_enabled
                     && show_fs;
-                let interacting = s.hovered || s.volume_hud_timer > 0.01 || s.vol_popup_anim > 0.01;
+                let morphing = s.form_morph.is_some();
+                let interacting = s.hovered || s.volume_hud_timer > 0.01 || s.vol_popup_anim > 0.01 || morphing;
                 let cap = if s.fs_active && !interacting {
                     s.settings.fs_fps_cap
                 } else {
                     s.settings.desktop_fps_cap
                 };
+                let cap_us = if morphing {
+                    cap.frame_duration_us().map(|u| u.min(16_666))
+                } else {
+                    cap.frame_duration_us()
+                };
                 (
                     s.visible,
                     s.fs_hidden,
                     s.idle_settled,
-                    cap.frame_duration_us(),
+                    cap_us,
                     needs_poll || fs_fast,
                 )
             })

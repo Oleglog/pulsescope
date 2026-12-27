@@ -14,14 +14,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GET
 static REDUCED_MOTION_INIT: AtomicBool = AtomicBool::new(false);
 static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn is_reduced_motion() -> bool {
+pub(crate) fn is_reduced_motion() -> bool {
     if !REDUCED_MOTION_INIT.load(Ordering::Acquire) {
         invalidate_reduced_motion();
     }
     REDUCED_MOTION.load(Ordering::Acquire)
 }
 
-pub(super) fn invalidate_reduced_motion() {
+pub(crate) fn invalidate_reduced_motion() {
     let mut anim_on: i32 = 1;
     let ok = unsafe {
         SystemParametersInfoW(

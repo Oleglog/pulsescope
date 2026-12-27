@@ -52,6 +52,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const SETTINGS_CLASS: &str = "PulseScopeSettingsClass";
 mod a11y;
+pub(crate) use a11y::{invalidate_reduced_motion, is_reduced_motion};
 mod draw;
 mod icons;
 mod layout;
