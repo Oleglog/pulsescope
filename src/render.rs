@@ -3037,6 +3037,7 @@ pub fn composite_karaoke_mask_u8(
     }
 }
 
+#[cfg(test)]
 pub struct KaraokeMaskU32Spec<'a> {
     pub mask: &'a [u32],
     pub mw: usize,
