@@ -691,7 +691,7 @@ fn monitor_work_and_width(hwnd: HWND) -> (RECT, i32) {
 fn cancel_form_morph(s: &mut AppState) {
     let had_morph = s.form_morph.take().is_some();
     if let Some(old) = s.morph_canvas.take() {
-        old.destroy();
+        unsafe { old.destroy() };
     }
     s.morph_canvas_clean = false;
     if had_morph {
@@ -918,7 +918,7 @@ pub fn set_window_form(form: WindowForm) {
         s.vol_popup_grace = 0.0;
 
         if let Some(old) = s.morph_canvas.take() {
-            old.destroy();
+            unsafe { old.destroy() };
         }
         s.morph_canvas_clean = false;
         s.form_morph = if let Some((from_rect, from_pixels, from_size, from_is_edge)) = snap {
@@ -4581,8 +4581,8 @@ unsafe fn present_morph_composite(
         to_pixels,
         to_size: (sw, crop_h),
         to_is_edge,
-        accent: pal.accent,
-        accent2: pal.accent2,
+        accent: pal.stop_a,
+        accent2: pal.stop_c,
         scale_f,
     };
     let dirty = composite_morph_frame(dst_slice, &mut morph.prev_dirty, &args);
