@@ -1,6 +1,6 @@
 use crate::dancer;
 use crate::hotkeys::{is_pure_modifier_vk, HotkeyAction, HotkeyBind, RegStatus};
-use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px};
+use crate::render::{apply_rounded_alpha_premul, blend_px, pack_px, sd_round_rect};
 use crate::scene_pack::ScenePreset;
 use crate::theme::{
     lerp_rgb, rgb, CustomColors, DancerKind, DancerSide, EdgeLayoutPreset, FpsCap, PaletteKind,

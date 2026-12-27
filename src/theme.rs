@@ -870,6 +870,10 @@ mod tests {
         let path = env::temp_dir().join(format!("pulsescope_settings_{}.json", std::process::id()));
         let s = AppSettings {
             mode: VizMode::Particles,
+            scene_preset: ScenePreset::Drive,
+            bridge_enabled: false,
+            bridge_token: "local-secret-123".to_string(),
+            minimize_temp_restore: false,
             window_form: WindowForm::DynamicIsland,
             edge_layout: EdgeLayoutPreset::Left,
             edge_intensity_pct: 120,
@@ -922,6 +926,13 @@ mod tests {
         };
         s.save_to_path(&path).unwrap();
         let loaded = AppSettings::load_from_path(&path);
+        let exported = s.to_export_json().unwrap();
+        assert!(!exported.contains("local-secret-123"));
+        let reimported = s.import_from_json(&exported).unwrap();
+        assert_eq!(reimported.bridge_token, "local-secret-123");
+        assert_eq!(reimported.scene_preset, ScenePreset::Drive);
+        assert!(!reimported.bridge_enabled);
+        assert!(!reimported.minimize_temp_restore);
         let _ = fs::remove_file(&path);
         assert_eq!(loaded, s);
 
