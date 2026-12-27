@@ -18,8 +18,9 @@ use windows::Win32::UI::Accessibility::{
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETOBJECT,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WINDOWPLACEMENT, WM_GETOBJECT,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_USER,
 };
 
@@ -45,9 +46,11 @@ const WINAMP_IPC_SETVOLUME: isize = 122;
 const WINAMP_GET_VOLUME_QUERY: usize = (-666isize) as usize;
 
 const UIA_CACHE_TTL: Duration = Duration::from_secs(120);
-const UIA_MISS_COOLDOWN: Duration = Duration::from_secs(8);
-const UIA_STALE_COOLDOWN: Duration = Duration::from_millis(500);
+const UIA_MISS_COOLDOWN: Duration = Duration::from_millis(2_000);
+const UIA_STALE_COOLDOWN: Duration = Duration::from_millis(400);
+const RANGE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const WAKE_COOLDOWN: Duration = Duration::from_secs(30);
+const ZERO_DEBOUNCE_NEEDED: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectSource {
@@ -60,6 +63,19 @@ pub struct DirectState {
     pub level: f32,
     pub muted: bool,
     pub source: DirectSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DirectOutcome {
+    Value(DirectState),
+    /// Direct-only player temporarily transitioning (e.g. fullscreen lyrics toggle 'F').
+    /// Never fall back to Windows Mixer or Master; preserve last known player state.
+    Pending { last: Option<DirectState> },
+    /// Minimized player dropped background click input (custom React/Radix slider).
+    /// Never fall back to Windows Mixer or Master; inform the user honestly.
+    MinimizedBlocked { last: Option<DirectState> },
+    /// Not a direct-only player (browser handled by bridge or generic app/game).
+    Unsupported,
 }
 
 struct CachedUiaTarget {
@@ -79,7 +95,12 @@ pub struct DirectVolumeDriver {
     slider_cond: Option<IUIAutomationCondition>,
     button_cond: Option<IUIAutomationCondition>,
     cached: Option<CachedUiaTarget>,
-    range_works_by_app: HashMap<String, bool>,
+    range_works_ok: HashMap<String, bool>,
+    range_fail_until: HashMap<String, Instant>,
+    click_confirmed: HashMap<String, bool>,
+    minimized_click_blocked: HashMap<String, bool>,
+    last_known: HashMap<String, DirectState>,
+    pending_zero_streak: HashMap<String, u8>,
     last_wake: HashMap<isize, Instant>,
     last_miss: Option<(String, Instant)>,
     last_nonzero: HashMap<isize, f32>,
@@ -92,7 +113,12 @@ impl DirectVolumeDriver {
             slider_cond: None,
             button_cond: None,
             cached: None,
-            range_works_by_app: HashMap::new(),
+            range_works_ok: HashMap::new(),
+            range_fail_until: HashMap::new(),
+            click_confirmed: HashMap::new(),
+            minimized_click_blocked: HashMap::new(),
+            last_known: HashMap::new(),
+            pending_zero_streak: HashMap::new(),
             last_wake: HashMap::new(),
             last_miss: None,
             last_nonzero: HashMap::new(),
@@ -110,17 +136,35 @@ impl DirectVolumeDriver {
                 self.last_miss = None;
             }
         }
+        let app_key = app_name.trim().to_ascii_lowercase();
+        self.pending_zero_streak.remove(&app_key);
     }
 
-    pub fn read(&mut self, target_pid: Option<u32>, app_name: &str) -> Option<DirectState> {
+    pub fn wants_fast_recheck(&self, app_name: &str) -> bool {
+        let app_key = app_name.trim().to_ascii_lowercase();
+        self.pending_zero_streak
+            .get(&app_key)
+            .is_some_and(|&s| s > 0)
+    }
+
+    pub fn read(&mut self, target_pid: Option<u32>, app_name: &str) -> DirectOutcome {
         if app_name.is_empty() || is_browser_app(app_name) {
-            return None;
+            return DirectOutcome::Unsupported;
         }
         if let Some(st) = self.read_native_api(app_name) {
-            return Some(st);
+            let app_key = app_name.trim().to_ascii_lowercase();
+            self.last_known.insert(app_key.clone(), st);
+            self.pending_zero_streak.remove(&app_key);
+            return DirectOutcome::Value(st);
         }
         if !is_uia_eligible_app(app_name) {
-            return None;
+            if is_direct_only_player(app_name) {
+                let app_key = app_name.trim().to_ascii_lowercase();
+                return DirectOutcome::Pending {
+                    last: self.last_known.get(&app_key).copied(),
+                };
+            }
+            return DirectOutcome::Unsupported;
         }
         self.read_uia(target_pid, app_name)
     }
@@ -130,33 +174,47 @@ impl DirectVolumeDriver {
         target_pid: Option<u32>,
         app_name: &str,
         level: f32,
-    ) -> Option<DirectState> {
+    ) -> DirectOutcome {
         if app_name.is_empty() || is_browser_app(app_name) {
-            return None;
+            return DirectOutcome::Unsupported;
         }
         let c = clamp_volume(level);
         if let Some(st) = self.set_native_api(app_name, c) {
-            return Some(st);
+            let app_key = app_name.trim().to_ascii_lowercase();
+            self.last_known.insert(app_key.clone(), st);
+            self.pending_zero_streak.remove(&app_key);
+            return DirectOutcome::Value(st);
         }
         if !is_uia_eligible_app(app_name) {
-            return None;
+            if is_direct_only_player(app_name) {
+                let app_key = app_name.trim().to_ascii_lowercase();
+                return DirectOutcome::Pending {
+                    last: self.last_known.get(&app_key).copied(),
+                };
+            }
+            return DirectOutcome::Unsupported;
         }
         self.set_uia_level(target_pid, app_name, c)
     }
 
-    pub fn toggle_mute(
-        &mut self,
-        target_pid: Option<u32>,
-        app_name: &str,
-    ) -> Option<DirectState> {
+    pub fn toggle_mute(&mut self, target_pid: Option<u32>, app_name: &str) -> DirectOutcome {
         if app_name.is_empty() || is_browser_app(app_name) {
-            return None;
+            return DirectOutcome::Unsupported;
         }
         if let Some(st) = self.toggle_mute_native_api(app_name) {
-            return Some(st);
+            let app_key = app_name.trim().to_ascii_lowercase();
+            self.last_known.insert(app_key.clone(), st);
+            self.pending_zero_streak.remove(&app_key);
+            return DirectOutcome::Value(st);
         }
         if !is_uia_eligible_app(app_name) {
-            return None;
+            if is_direct_only_player(app_name) {
+                let app_key = app_name.trim().to_ascii_lowercase();
+                return DirectOutcome::Pending {
+                    last: self.last_known.get(&app_key).copied(),
+                };
+            }
+            return DirectOutcome::Unsupported;
         }
         self.toggle_mute_uia(target_pid, app_name)
     }
@@ -399,7 +457,7 @@ impl DirectVolumeDriver {
             c.app_name.eq_ignore_ascii_case(app_name)
                 && c.cached_at.elapsed() < UIA_CACHE_TTL
                 && target_pid.is_none_or(|p| p == 0 || p == c.pid)
-                && unsafe { IsWindow(c.hwnd) != 0 && IsWindowVisible(c.hwnd) != 0 && IsIconic(c.hwnd) == 0 }
+                && unsafe { IsWindow(c.hwnd) != 0 }
         });
         if cache_valid {
             return self.cached.as_mut();
@@ -438,12 +496,22 @@ impl DirectVolumeDriver {
         }
     }
 
-    fn read_uia(&mut self, target_pid: Option<u32>, app_name: &str) -> Option<DirectState> {
-        let (hwnd, read_res) = {
-            let target = self.ensure_target(target_pid, app_name, false)?;
-            (target.hwnd, read_cached_state(target))
+    fn read_uia(&mut self, target_pid: Option<u32>, app_name: &str) -> DirectOutcome {
+        let app_key = app_name.trim().to_ascii_lowercase();
+        let last = self.last_known.get(&app_key).copied();
+        let Some((hwnd, iconic_or_hidden, read_res)) = self
+            .ensure_target(target_pid, app_name, false)
+            .map(|target| {
+                let ih = is_hwnd_iconic_or_hidden(target.hwnd);
+                (target.hwnd, ih, read_cached_state(target, ih))
+            })
+        else {
+            return DirectOutcome::Pending { last };
         };
-        if read_res.is_none() {
+        if !iconic_or_hidden {
+            self.minimized_click_blocked.remove(&app_key);
+        }
+        let Some((lvl, muted)) = read_res else {
             // Delay re-scan slightly so fullscreen/page transitions (e.g. Liner 'F') never stutter
             self.cached = None;
             self.last_miss = Some((
@@ -452,17 +520,28 @@ impl DirectVolumeDriver {
                     .checked_sub(UIA_MISS_COOLDOWN.saturating_sub(UIA_STALE_COOLDOWN))
                     .unwrap_or_else(Instant::now),
             ));
-            return None;
-        }
-        let (lvl, muted) = read_res?;
-        if lvl > 0.01 {
-            self.last_nonzero.insert(hwnd as isize, lvl);
-        }
-        Some(DirectState {
+            return DirectOutcome::Pending { last };
+        };
+        let next = DirectState {
             level: lvl,
             muted,
             source: DirectSource::Ui,
-        })
+        };
+        let prev_streak = self.pending_zero_streak.get(&app_key).copied().unwrap_or(0);
+        let (hold, next_streak) = should_debounce_zero_drop(last, next, prev_streak);
+        if next_streak > 0 {
+            self.pending_zero_streak.insert(app_key.clone(), next_streak);
+        } else {
+            self.pending_zero_streak.remove(&app_key);
+        }
+        if hold {
+            return DirectOutcome::Pending { last };
+        }
+        if lvl > 0.01 {
+            self.last_nonzero.insert(hwnd as isize, lvl);
+        }
+        self.last_known.insert(app_key, next);
+        DirectOutcome::Value(next)
     }
 
     fn set_uia_level(
@@ -470,23 +549,38 @@ impl DirectVolumeDriver {
         target_pid: Option<u32>,
         app_name: &str,
         level: f32,
-    ) -> Option<DirectState> {
+    ) -> DirectOutcome {
         let frac = clamp_volume(level);
         let app_key = app_name.trim().to_ascii_lowercase();
+        let last = self.last_known.get(&app_key).copied();
+        let mut saw_minimized_block = false;
         for attempt in 0..2 {
             let force_now = attempt == 0;
-            let (hwnd, min_v, max_v, range, slider) = {
-                let target = self.ensure_target(target_pid, app_name, force_now)?;
-                (
-                    target.hwnd,
-                    target.min,
-                    target.max,
-                    target.range.clone(),
-                    target.slider.clone(),
-                )
+            let Some((hwnd, min_v, max_v, range, slider)) = self
+                .ensure_target(target_pid, app_name, force_now)
+                .map(|target| {
+                    (
+                        target.hwnd,
+                        target.min,
+                        target.max,
+                        target.range.clone(),
+                        target.slider.clone(),
+                    )
+                })
+            else {
+                break;
             };
-            let range_works = self.range_works_by_app.get(&app_key).copied();
-            let before = if range_works == Some(false) {
+            let iconic_or_hidden = is_hwnd_iconic_or_hidden(hwnd);
+            if !iconic_or_hidden {
+                self.minimized_click_blocked.remove(&app_key);
+            }
+            let range_ok = self.range_works_ok.get(&app_key).copied().unwrap_or(false);
+            let skip_range = !range_ok
+                && self
+                    .range_fail_until
+                    .get(&app_key)
+                    .is_some_and(|t| t.elapsed() < RANGE_RETRY_COOLDOWN);
+            let before = if skip_range {
                 None
             } else {
                 read_range_norm(&range, min_v, max_v)
@@ -494,64 +588,139 @@ impl DirectVolumeDriver {
 
             let target_val = min_v + (max_v - min_v) * (frac as f64);
             let mut applied_via_range = false;
-            if range_works != Some(false) {
+            if !skip_range {
                 let ok = unsafe { range.SetValue(target_val).is_ok() };
                 if ok {
-                    if range_works == Some(true) {
+                    if range_ok {
                         applied_via_range = true;
                     } else {
-                        thread::sleep(Duration::from_millis(45));
-                        if let Some(after) = read_range_norm(&range, min_v, max_v) {
-                            let moved = before.is_some_and(|b| (after - b).abs() >= 0.005);
-                            if moved && (after - frac).abs() <= 0.035 {
-                                applied_via_range = true;
-                                self.range_works_by_app.insert(app_key.clone(), true);
-                            } else if before.is_some_and(|b| (frac - b).abs() >= 0.02) {
-                                // Custom React/Radix slider ignores UIA SetValue; remember per app
-                                self.range_works_by_app.insert(app_key.clone(), false);
+                        // Poll up to 180 ms so throttled unfocused/minimized Chromium can process SetValue
+                        for _ in 0..6 {
+                            thread::sleep(Duration::from_millis(30));
+                            if let Some(after) = read_range_norm(&range, min_v, max_v) {
+                                let moved = before.is_some_and(|b| (after - b).abs() >= 0.005);
+                                let close = (after - frac).abs() <= 0.04;
+                                if (moved && close) || (before.is_none() && close) {
+                                    applied_via_range = true;
+                                    self.range_works_ok.insert(app_key.clone(), true);
+                                    self.range_fail_until.remove(&app_key);
+                                    break;
+                                }
+                                if before.is_some_and(|b| (frac - b).abs() < 0.015) && close {
+                                    applied_via_range = true;
+                                    break;
+                                }
                             }
+                        }
+                        if !applied_via_range
+                            && before.is_some_and(|b| (frac - b).abs() >= 0.02)
+                        {
+                            // Temporarily skip SetValue for custom React/Radix sliders; retry later
+                            self.range_fail_until.insert(app_key.clone(), Instant::now());
                         }
                     }
                 } else {
-                    // Element may have been unmounted during view transition (e.g. Liner 'F'); retry discovery once
                     self.cached = None;
                     if attempt == 0 {
                         continue;
                     }
-                    self.range_works_by_app.insert(app_key.clone(), false);
+                    self.range_fail_until.insert(app_key.clone(), Instant::now());
                 }
             }
 
-            if !applied_via_range && !click_slider_background(hwnd, &slider, frac) {
-                self.cached = None;
-                if attempt == 0 {
-                    // Element likely unmounted during view switch (e.g. Liner 'F'); re-acquire once
-                    continue;
+            let mut final_level = frac;
+            if !applied_via_range {
+                if iconic_or_hidden
+                    && self
+                        .minimized_click_blocked
+                        .get(&app_key)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    return DirectOutcome::MinimizedBlocked { last };
                 }
-                return None;
+                let click_before = read_range_norm(&range, min_v, max_v);
+                if !click_slider_background(hwnd, &slider, frac) {
+                    self.cached = None;
+                    if iconic_or_hidden {
+                        saw_minimized_block = true;
+                    }
+                    if attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
+                let click_ok = !iconic_or_hidden
+                    && self.click_confirmed.get(&app_key).copied().unwrap_or(false);
+                if !click_ok {
+                    // Verify that background PostMessage actually moved the slider (minimized Chromium drops clicks)
+                    let mut verified = false;
+                    let already_close =
+                        click_before.is_some_and(|b| (frac - b).abs() < 0.015);
+                    if already_close {
+                        verified = true;
+                    } else {
+                        for _ in 0..5 {
+                            thread::sleep(Duration::from_millis(30));
+                            if let Some(after) = read_range_norm(&range, min_v, max_v) {
+                                let moved =
+                                    click_before.is_none_or(|b| (after - b).abs() >= 0.005);
+                                if moved {
+                                    final_level = after;
+                                    verified = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !verified {
+                        if iconic_or_hidden {
+                            self.minimized_click_blocked.insert(app_key.clone(), true);
+                            return DirectOutcome::MinimizedBlocked { last };
+                        }
+                        self.cached = None;
+                        if attempt == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                    if !iconic_or_hidden && !already_close {
+                        self.click_confirmed.insert(app_key.clone(), true);
+                    }
+                }
             }
 
-            if frac > 0.01 {
-                self.last_nonzero.insert(hwnd as isize, frac);
+            if final_level > 0.01 {
+                self.last_nonzero.insert(hwnd as isize, final_level);
             }
-            return Some(DirectState {
-                level: frac,
-                muted: frac <= 0.001,
+            let st = DirectState {
+                level: final_level,
+                muted: final_level <= 0.001,
                 source: DirectSource::Ui,
-            });
+            };
+            self.last_known.insert(app_key.clone(), st);
+            self.pending_zero_streak.remove(&app_key);
+            return DirectOutcome::Value(st);
         }
-        None
+        if saw_minimized_block {
+            DirectOutcome::MinimizedBlocked { last }
+        } else {
+            DirectOutcome::Pending { last }
+        }
     }
 
-    fn toggle_mute_uia(
-        &mut self,
-        target_pid: Option<u32>,
-        app_name: &str,
-    ) -> Option<DirectState> {
-        let (hwnd, cur_lvl, cur_muted, mute_btn_opt) = {
-            let target = self.ensure_target(target_pid, app_name, true)?;
-            let (lvl, muted) = read_cached_state(target)?;
-            (target.hwnd, lvl, muted, target.mute_btn.clone())
+    fn toggle_mute_uia(&mut self, target_pid: Option<u32>, app_name: &str) -> DirectOutcome {
+        let app_key = app_name.trim().to_ascii_lowercase();
+        let last = self.last_known.get(&app_key).copied();
+        let Some((hwnd, cur_lvl, cur_muted, mute_btn_opt, iconic_or_hidden)) = self
+            .ensure_target(target_pid, app_name, true)
+            .and_then(|target| {
+                let ih = is_hwnd_iconic_or_hidden(target.hwnd);
+                let (lvl, muted) = read_cached_state(target, ih)?;
+                Some((target.hwnd, lvl, muted, target.mute_btn.clone(), ih))
+            })
+        else {
+            return DirectOutcome::Pending { last };
         };
 
         if let Some(btn) = mute_btn_opt {
@@ -559,17 +728,20 @@ impl DirectVolumeDriver {
                 unsafe { btn.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
             {
                 if unsafe { inv.Invoke().is_ok() } {
-                    thread::sleep(Duration::from_millis(45));
+                    thread::sleep(Duration::from_millis(60));
                     let next = self
                         .cached
                         .as_ref()
-                        .and_then(read_cached_state)
+                        .and_then(|t| read_cached_state(t, iconic_or_hidden))
                         .unwrap_or((cur_lvl, !cur_muted));
-                    return Some(DirectState {
+                    let st = DirectState {
                         level: next.0,
                         muted: next.1,
                         source: DirectSource::Ui,
-                    });
+                    };
+                    self.last_known.insert(app_key.clone(), st);
+                    self.pending_zero_streak.remove(&app_key);
+                    return DirectOutcome::Value(st);
                 }
             }
         }
@@ -659,11 +831,71 @@ pub fn is_mute_button_label(name: &str, automation_id: &str) -> bool {
 
 pub fn is_unmute_label(name: &str) -> bool {
     let low = name.to_lowercase();
+    if low.contains("unmuted") {
+        return false;
+    }
     low.contains("unmute")
         || low.contains("включить звук")
         || low.contains("вернуть звук")
         || low.contains("звук выключ")
         || low.contains("muted")
+}
+
+pub fn is_direct_only_player(app_name: &str) -> bool {
+    let low = app_name.trim().to_ascii_lowercase();
+    if low.is_empty() || is_browser_app(&low) {
+        return false;
+    }
+    is_uia_eligible_app(app_name)
+        || low == "aimp"
+        || low.contains("potplayer")
+        || is_winamp_ipc_candidate(app_name)
+}
+
+pub fn should_debounce_zero_drop(
+    prev: Option<DirectState>,
+    next: DirectState,
+    streak: u8,
+) -> (bool, u8) {
+    if let Some(p) = prev {
+        if p.level > 0.02 && !p.muted && (next.level <= 0.001 || next.muted) {
+            let s = streak.saturating_add(1);
+            return (s < ZERO_DEBOUNCE_NEEDED, s);
+        }
+    }
+    (false, 0)
+}
+
+pub fn resolve_iconic_client_point(
+    sx: i32,
+    sy: i32,
+    child_wh: (i32, i32),
+    child_origin: (i32, i32),
+    normal_origin: (i32, i32),
+) -> Option<(i32, i32)> {
+    let (cw, ch) = child_wh;
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    // Chromium reports layout-relative (0,0) coordinates while minimized
+    if sx >= 0 && sx < cw && sy >= 0 && sy < ch {
+        return Some((sx, sy));
+    }
+    let nx = sx - normal_origin.0;
+    let ny = sy - normal_origin.1;
+    if nx >= 0 && nx < cw && ny >= 0 && ny < ch {
+        return Some((nx, ny));
+    }
+    let ox = sx - child_origin.0;
+    let oy = sy - child_origin.1;
+    if ox >= 0 && ox < cw && oy >= 0 && oy < ch {
+        return Some((ox, oy));
+    }
+    None
+}
+
+fn is_hwnd_iconic_or_hidden(hwnd: HWND) -> bool {
+    unsafe { IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 }
 }
 
 pub fn slider_click_point(rect: (i32, i32, i32, i32), frac: f32) -> Option<(i32, i32)> {
@@ -701,19 +933,56 @@ fn read_range_norm(range: &IUIAutomationRangeValuePattern, min_v: f64, max_v: f6
     Some(clamp_volume(((val - min_v) / (max_v - min_v)) as f32))
 }
 
-fn read_cached_state(target: &CachedUiaTarget) -> Option<(f32, bool)> {
+fn read_cached_state(target: &CachedUiaTarget, iconic_or_hidden: bool) -> Option<(f32, bool)> {
+    unsafe {
+        if target
+            .slider
+            .CurrentIsEnabled()
+            .is_ok_and(|b| !b.as_bool())
+        {
+            return None;
+        }
+        if !iconic_or_hidden {
+            if target
+                .slider
+                .CurrentIsOffscreen()
+                .is_ok_and(|b| b.as_bool())
+            {
+                return None;
+            }
+            if let Ok(rc) = target.slider.CurrentBoundingRectangle() {
+                if (rc.right - rc.left) < 4 && (rc.bottom - rc.top) < 4 {
+                    return None;
+                }
+            }
+        }
+        if target
+            .range
+            .CurrentIsReadOnly()
+            .is_ok_and(|b| b.as_bool())
+        {
+            return None;
+        }
+    }
     let lvl = read_range_norm(&target.range, target.min, target.max)?;
     let mut muted = lvl <= 0.001;
     if let Some(ref btn) = target.mute_btn {
-        if let Ok(tog) =
-            unsafe { btn.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
-        {
-            if let Ok(st) = unsafe { tog.CurrentToggleState() } {
-                muted = muted || st == ToggleState_On;
-            }
-        } else if let Ok(nm) = unsafe { btn.CurrentName() } {
-            if is_unmute_label(&nm.to_string()) {
-                muted = true;
+        let btn_usable = unsafe {
+            btn.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true)
+                && (iconic_or_hidden
+                    || !btn.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()))
+        };
+        if btn_usable {
+            if let Ok(tog) =
+                unsafe { btn.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+            {
+                if let Ok(st) = unsafe { tog.CurrentToggleState() } {
+                    muted = muted || st == ToggleState_On;
+                }
+            } else if let Ok(nm) = unsafe { btn.CurrentName() } {
+                if is_unmute_label(&nm.to_string()) {
+                    muted = true;
+                }
             }
         }
     }
@@ -722,7 +991,7 @@ fn read_cached_state(target: &CachedUiaTarget) -> Option<(f32, bool)> {
 
 fn click_slider_background(hwnd: HWND, slider: &IUIAutomationElement, frac: f32) -> bool {
     unsafe {
-        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        if IsWindow(hwnd) == 0 {
             return false;
         }
         let Ok(rc) = slider.CurrentBoundingRectangle() else {
@@ -735,11 +1004,37 @@ fn click_slider_background(hwnd: HWND, slider: &IUIAutomationElement, frac: f32)
         let render_cls = to_wide("Chrome_RenderWidgetHostHWND");
         let child = FindWindowExW(hwnd, ptr::null_mut(), render_cls.as_ptr(), ptr::null());
         let msg_hwnd = if child.is_null() { hwnd } else { child };
-        let mut pt = POINT { x: sx, y: sy };
-        if ScreenToClient(msg_hwnd, &mut pt) == 0 {
-            return false;
-        }
-        let lparam = ((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize);
+        let iconic_or_hidden = is_hwnd_iconic_or_hidden(hwnd);
+        let (cx, cy) = if iconic_or_hidden {
+            let mut ch_rc: RECT = std::mem::zeroed();
+            if GetWindowRect(msg_hwnd, &mut ch_rc) == 0 {
+                return false;
+            }
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let norm_origin = if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                (wp.rcNormalPosition.left, wp.rcNormalPosition.top)
+            } else {
+                (0, 0)
+            };
+            let Some(pt) = resolve_iconic_client_point(
+                sx,
+                sy,
+                (ch_rc.right - ch_rc.left, ch_rc.bottom - ch_rc.top),
+                (ch_rc.left, ch_rc.top),
+                norm_origin,
+            ) else {
+                return false;
+            };
+            pt
+        } else {
+            let mut pt = POINT { x: sx, y: sy };
+            if ScreenToClient(msg_hwnd, &mut pt) == 0 {
+                return false;
+            }
+            (pt.x, pt.y)
+        };
+        let lparam = ((cy as u16 as isize) << 16) | (cx as u16 as isize);
         let _ = PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, lparam);
         let ok1 = PostMessageW(msg_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam) != 0;
         thread::sleep(Duration::from_millis(8));
@@ -788,9 +1083,18 @@ fn discover_uia_controls(
             }
         }
 
+        struct SliderCandidate {
+            score: u8,
+            el: IUIAutomationElement,
+            range: IUIAutomationRangeValuePattern,
+            min_v: f64,
+            max_v: f64,
+            center: (i32, i32),
+        }
+
         // Filtered Slider query returns only player sliders even on 2000+ node browse/playlist pages
-        let mut found_slider: Option<(IUIAutomationElement, IUIAutomationRangeValuePattern, f64, f64)> =
-            None;
+        let iconic_or_hidden = is_hwnd_iconic_or_hidden(hwnd);
+        let mut best_slider: Option<SliderCandidate> = None;
         for i in 0..sl_count {
             let Ok(el) = sliders.GetElement(i) else {
                 continue;
@@ -801,6 +1105,9 @@ fn discover_uia_controls(
                 .map(|b| b.to_string())
                 .unwrap_or_default();
             if !is_volume_slider_label(&name, &aid) {
+                continue;
+            }
+            if el.CurrentIsEnabled().is_ok_and(|b| !b.as_bool()) {
                 continue;
             }
             let Ok(range) =
@@ -817,22 +1124,44 @@ fn discover_uia_controls(
             if ro || max_v <= min_v {
                 continue;
             }
-            let has_rect = el
-                .CurrentBoundingRectangle()
-                .is_ok_and(|rc| (rc.right - rc.left) >= 20 || (rc.bottom - rc.top) >= 20);
-            if has_rect {
-                found_slider = Some((el, range, min_v, max_v));
-                break;
+            let rect_opt = el.CurrentBoundingRectangle().ok();
+            let has_rect = rect_opt
+                .is_some_and(|rc| (rc.right - rc.left) >= 16 || (rc.bottom - rc.top) >= 16);
+            let is_offscreen = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
+            // When visible, skip hidden/offscreen/collapsed sliders so view transitions never cache a stale 0% node
+            if !iconic_or_hidden && (!has_rect || is_offscreen) {
+                continue;
             }
-            if found_slider.is_none() {
-                found_slider = Some((el, range, min_v, max_v));
+            let cur_val = range.CurrentValue().unwrap_or(min_v);
+            let score = (if has_rect { 4 } else { 0 })
+                + (if !is_offscreen { 2 } else { 0 })
+                + (if cur_val > min_v + 0.001 { 1 } else { 0 });
+            let center = rect_opt
+                .map(|rc| ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2))
+                .unwrap_or((0, 0));
+            if best_slider.as_ref().is_none_or(|b| score > b.score) {
+                best_slider = Some(SliderCandidate {
+                    score,
+                    el,
+                    range,
+                    min_v,
+                    max_v,
+                    center,
+                });
             }
         }
 
-        let (slider, range, min, max) = found_slider?;
+        let SliderCandidate {
+            el: slider,
+            range,
+            min_v: min,
+            max_v: max,
+            center: slider_center,
+            ..
+        } = best_slider?;
 
-        // Filtered Button query finds the mute button without ever pulling Text/Group/Image nodes
-        let mut found_mute: Option<IUIAutomationElement> = None;
+        // Filtered Button query finds the enabled mute button closest to the chosen slider
+        let mut best_mute: Option<(u8, i64, IUIAutomationElement)> = None;
         if let Ok(buttons) = root.FindAll(TreeScope_Descendants, button_cond) {
             let btn_count = buttons.Length().unwrap_or(0);
             for i in 0..btn_count {
@@ -844,12 +1173,36 @@ fn discover_uia_controls(
                     .CurrentAutomationId()
                     .map(|b| b.to_string())
                     .unwrap_or_default();
-                if is_mute_button_label(&name, &aid) {
-                    found_mute = Some(el);
-                    break;
+                if !is_mute_button_label(&name, &aid) {
+                    continue;
+                }
+                if el.CurrentIsEnabled().is_ok_and(|b| !b.as_bool()) {
+                    continue;
+                }
+                let rect_opt = el.CurrentBoundingRectangle().ok();
+                let has_rect = rect_opt
+                    .is_some_and(|rc| (rc.right - rc.left) >= 8 && (rc.bottom - rc.top) >= 8);
+                let is_offscreen = el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
+                if !iconic_or_hidden && (!has_rect || is_offscreen) {
+                    continue;
+                }
+                let score = (if has_rect { 2 } else { 0 }) + (if !is_offscreen { 1 } else { 0 });
+                let dist = rect_opt
+                    .map(|rc| {
+                        let cx = (rc.left + rc.right) / 2;
+                        let cy = (rc.top + rc.bottom) / 2;
+                        ((cx - slider_center.0).abs() + (cy - slider_center.1).abs()) as i64
+                    })
+                    .unwrap_or(i64::MAX / 2);
+                if best_mute
+                    .as_ref()
+                    .is_none_or(|(bs, bd, _)| (score > *bs) || (score == *bs && dist < *bd))
+                {
+                    best_mute = Some((score, dist, el));
                 }
             }
         }
+        let found_mute = best_mute.map(|(_, _, el)| el);
 
         Some(CachedUiaTarget {
             hwnd,
@@ -905,13 +1258,20 @@ struct WinSearch<'a> {
     app_name: &'a str,
     best_hwnd: HWND,
     best_pid: u32,
+    best_tier: u8,
     best_area: i64,
 }
 
-unsafe extern "system" fn enum_player_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-        return 1;
+unsafe fn window_class_is_chrome_main(hwnd: HWND) -> bool {
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+    if len <= 0 {
+        return false;
     }
+    String::from_utf16_lossy(&cls[..len as usize]) == "Chrome_WidgetWin_1"
+}
+
+unsafe extern "system" fn enum_player_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     if pid == 0 {
@@ -928,22 +1288,38 @@ unsafe extern "system" fn enum_player_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL
     if !name_ok {
         return 1;
     }
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
+    let visible = IsWindowVisible(hwnd) != 0;
+    let iconic = IsIconic(hwnd) != 0;
+    let (tier, area) = if visible && !iconic {
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return 1;
+        }
+        let w = (rc.right - rc.left) as i64;
+        let h = (rc.bottom - rc.top) as i64;
+        if w < 180 || h < 80 {
+            return 1;
+        }
+        (3u8, w * h)
+    } else {
+        if !visible && !window_class_is_chrome_main(hwnd) && GetWindowTextLengthW(hwnd) <= 0 {
+            return 1;
+        }
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut wp) == 0 {
+            return 1;
+        }
+        let rc = wp.rcNormalPosition;
+        let w = (rc.right - rc.left) as i64;
+        let h = (rc.bottom - rc.top) as i64;
+        if w < 180 || h < 80 {
+            return 1;
+        }
+        (if visible { 2u8 } else { 1u8 }, w * h)
     };
-    if GetWindowRect(hwnd, &mut rc) == 0 {
-        return 1;
-    }
-    let w = (rc.right - rc.left) as i64;
-    let h = (rc.bottom - rc.top) as i64;
-    if w < 180 || h < 80 {
-        return 1;
-    }
-    let area = w * h;
-    if area > ctx.best_area {
+    if (tier, area) > (ctx.best_tier, ctx.best_area) {
+        ctx.best_tier = tier;
         ctx.best_area = area;
         ctx.best_hwnd = hwnd;
         ctx.best_pid = pid;
@@ -957,6 +1333,7 @@ fn find_player_window(target_pid: Option<u32>, app_name: &str) -> Option<(HWND, 
         app_name,
         best_hwnd: ptr::null_mut(),
         best_pid: 0,
+        best_tier: 0,
         best_area: 0,
     };
     unsafe {
@@ -997,8 +1374,62 @@ mod tests {
 
         assert!(is_unmute_label("Unmute"));
         assert!(is_unmute_label("Включить звук"));
+        assert!(!is_unmute_label("Unmuted"));
+        assert!(!is_unmute_label("Audio unmuted"));
         assert!(!is_unmute_label("Mute"));
         assert!(!is_unmute_label("Выключить звук"));
+    }
+
+    #[test]
+    fn direct_only_debounce_and_iconic_client_coords() {
+        assert!(is_direct_only_player("Liner"));
+        assert!(is_direct_only_player("Яндекс Музыка"));
+        assert!(is_direct_only_player("Spotify"));
+        assert!(is_direct_only_player("AIMP"));
+        assert!(is_direct_only_player("PotPlayer"));
+        assert!(is_direct_only_player("foobar2000"));
+        assert!(!is_direct_only_player("Chrome"));
+        assert!(!is_direct_only_player("cs2"));
+
+        let prev = Some(DirectState {
+            level: 0.45,
+            muted: false,
+            source: DirectSource::Ui,
+        });
+        let zero = DirectState {
+            level: 0.0,
+            muted: true,
+            source: DirectSource::Ui,
+        };
+        let half = DirectState {
+            level: 0.5,
+            muted: false,
+            source: DirectSource::Ui,
+        };
+        assert_eq!(should_debounce_zero_drop(prev, zero, 0), (true, 1));
+        assert_eq!(should_debounce_zero_drop(prev, zero, 1), (false, 2));
+        assert_eq!(should_debounce_zero_drop(prev, half, 1), (false, 0));
+        assert_eq!(should_debounce_zero_drop(None, zero, 0), (false, 0));
+
+        // Liner minimized layout-relative coords (inside 1100x705 child area)
+        assert_eq!(
+            resolve_iconic_client_point(968, 656, (1100, 705), (-32000, -32000), (451, 91)),
+            Some((968, 656))
+        );
+        // Screen coords mapped via rcNormalPosition
+        assert_eq!(
+            resolve_iconic_client_point(1419, 747, (1100, 705), (-32000, -32000), (451, 91)),
+            Some((968, 656))
+        );
+        // Shifted child origin coords
+        assert_eq!(
+            resolve_iconic_client_point(-31032, -31344, (1100, 705), (-32000, -32000), (451, 91)),
+            Some((968, 656))
+        );
+        assert_eq!(
+            resolve_iconic_client_point(5000, 5000, (1100, 705), (-32000, -32000), (451, 91)),
+            None
+        );
     }
 
     #[test]

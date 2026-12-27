@@ -2688,10 +2688,15 @@ unsafe fn present_widget(hwnd: HWND) {
             Some(label)
         } else {
             match state.volume.backend() {
-                VolumeBackend::PlayerApi | VolumeBackend::PlayerUi
+                VolumeBackend::PlayerApi
+                | VolumeBackend::PlayerUi
+                | VolumeBackend::PlayerPending
                     if !state.media_info.app_name.is_empty() =>
                 {
                     Some(format!("{} · Плеер", state.media_info.app_name))
+                }
+                VolumeBackend::PlayerMinimized if !state.media_info.app_name.is_empty() => {
+                    Some(format!("{} · Свёрнут", state.media_info.app_name))
                 }
                 VolumeBackend::Mixer if !state.media_info.app_name.is_empty() => {
                     Some(format!("{} · Микшер", state.media_info.app_name))

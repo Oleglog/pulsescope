@@ -1,5 +1,5 @@
 use crate::media::process_friendly_app;
-use crate::player_volume::{DirectSource, DirectVolumeDriver};
+use crate::player_volume::{DirectOutcome, DirectSource, DirectVolumeDriver};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
@@ -22,6 +22,8 @@ pub enum VolumeBackend {
     Mixer = 1,
     PlayerApi = 2,
     PlayerUi = 3,
+    PlayerPending = 4,
+    PlayerMinimized = 5,
 }
 
 impl VolumeBackend {
@@ -30,6 +32,8 @@ impl VolumeBackend {
             1 => Self::Mixer,
             2 => Self::PlayerApi,
             3 => Self::PlayerUi,
+            4 => Self::PlayerPending,
+            5 => Self::PlayerMinimized,
             _ => Self::Master,
         }
     }
@@ -245,17 +249,40 @@ fn sync_current(
     cmd_seq: &AtomicU64,
     seen_seq: u64,
 ) -> bool {
-    if let Some(st) = direct.read(target_pid, target_app) {
-        let b = match st.source {
-            DirectSource::Api => VolumeBackend::PlayerApi,
-            DirectSource::Ui => VolumeBackend::PlayerUi,
-        };
-        backend.store(b as u8, Ordering::Release);
-        if cmd_seq.load(Ordering::Acquire) == seen_seq {
-            level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
-            muted.store(st.muted, Ordering::Release);
+    match direct.read(target_pid, target_app) {
+        DirectOutcome::Value(st) => {
+            let b = match st.source {
+                DirectSource::Api => VolumeBackend::PlayerApi,
+                DirectSource::Ui => VolumeBackend::PlayerUi,
+            };
+            backend.store(b as u8, Ordering::Release);
+            if cmd_seq.load(Ordering::Acquire) == seen_seq {
+                level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+                muted.store(st.muted, Ordering::Release);
+            }
+            return true;
         }
-        return true;
+        DirectOutcome::Pending { last } => {
+            backend.store(VolumeBackend::PlayerPending as u8, Ordering::Release);
+            if cmd_seq.load(Ordering::Acquire) == seen_seq {
+                if let Some(st) = last {
+                    level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+                    muted.store(st.muted, Ordering::Release);
+                }
+            }
+            return true;
+        }
+        DirectOutcome::MinimizedBlocked { last } => {
+            backend.store(VolumeBackend::PlayerMinimized as u8, Ordering::Release);
+            if cmd_seq.load(Ordering::Acquire) == seen_seq {
+                if let Some(st) = last {
+                    level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+                    muted.store(st.muted, Ordering::Release);
+                }
+            }
+            return true;
+        }
+        DirectOutcome::Unsupported => {}
     }
     if let Some(ref mgr) = handles.sessions {
         if let Some(list) = collect_target_sessions(mgr, target_pid, target_app, name_cache) {
@@ -307,18 +334,43 @@ fn apply_volume_cmd(
         Some(lvl) => direct.set_level(target_pid, target_app, lvl),
         None => direct.toggle_mute(target_pid, target_app),
     };
-    if let Some(st) = direct_res {
-        let b = match st.source {
-            DirectSource::Api => VolumeBackend::PlayerApi,
-            DirectSource::Ui => VolumeBackend::PlayerUi,
-        };
-        backend.store(b as u8, Ordering::Release);
-        // Never overwrite a newer optimistic drag/scroll value queued while this command was executing
-        if cmd_seq.load(Ordering::Acquire) == applied_seq {
-            level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
-            muted_out.store(st.muted, Ordering::Release);
+    match direct_res {
+        DirectOutcome::Value(st) => {
+            let b = match st.source {
+                DirectSource::Api => VolumeBackend::PlayerApi,
+                DirectSource::Ui => VolumeBackend::PlayerUi,
+            };
+            backend.store(b as u8, Ordering::Release);
+            // Never overwrite a newer optimistic drag/scroll value queued while this command was executing
+            if cmd_seq.load(Ordering::Acquire) == applied_seq {
+                level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+                muted_out.store(st.muted, Ordering::Release);
+            }
+            return true;
         }
-        return true;
+        DirectOutcome::Pending { last } => {
+            // Never fall back to Windows Mixer/Master for direct-only music players
+            backend.store(VolumeBackend::PlayerPending as u8, Ordering::Release);
+            if cmd_seq.load(Ordering::Acquire) == applied_seq {
+                if let Some(st) = last {
+                    level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+                    muted_out.store(st.muted, Ordering::Release);
+                }
+            }
+            return true;
+        }
+        DirectOutcome::MinimizedBlocked { last } => {
+            // Minimized custom slider dropped background input; keep player volume untouched & report honestly
+            backend.store(VolumeBackend::PlayerMinimized as u8, Ordering::Release);
+            if cmd_seq.load(Ordering::Acquire) == applied_seq {
+                if let Some(st) = last {
+                    level_bits.store(clamp_volume(st.level).to_bits(), Ordering::Release);
+                    muted_out.store(st.muted, Ordering::Release);
+                }
+            }
+            return true;
+        }
+        DirectOutcome::Unsupported => {}
     }
     if let Some(ref mgr) = handles.sessions {
         if let Some(list) = collect_target_sessions(mgr, target_pid, target_app, name_cache) {
@@ -426,7 +478,12 @@ fn worker_loop(
             name_cache.clear();
             last_cache_clear = Instant::now();
         }
-        match rx.recv_timeout(Duration::from_millis(1_500)) {
+        let wait_ms = if direct.wants_fast_recheck(&target_app) {
+            400
+        } else {
+            1_500
+        };
+        match rx.recv_timeout(Duration::from_millis(wait_ms)) {
             Ok(first_cmd) => {
                 let mut latest_vol: Option<(u64, Option<f32>)> = None;
                 let mut target_changed = false;
@@ -556,6 +613,8 @@ mod tests {
         assert_eq!(VolumeBackend::from_u8(1), VolumeBackend::Mixer);
         assert_eq!(VolumeBackend::from_u8(2), VolumeBackend::PlayerApi);
         assert_eq!(VolumeBackend::from_u8(3), VolumeBackend::PlayerUi);
+        assert_eq!(VolumeBackend::from_u8(4), VolumeBackend::PlayerPending);
+        assert_eq!(VolumeBackend::from_u8(5), VolumeBackend::PlayerMinimized);
         assert_eq!(VolumeBackend::from_u8(99), VolumeBackend::Master);
 
         let seq = AtomicU64::new(5);
