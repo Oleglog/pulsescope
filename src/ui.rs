@@ -2120,7 +2120,7 @@ fn tooltip_label_for_btn(btn: HoverButton, is_playing: bool, mini_mode: bool, re
         HoverButton::MediaNext => Some("Следующий"),
         HoverButton::MediaRepeat => Some(match repeat {
             RepeatMode::Off => "Повтор: выкл",
-            RepeatMode::List => "Повтор: список",
+            RepeatMode::All => "Повтор: список",
             RepeatMode::One => "Повтор: трек",
         }),
         HoverButton::None => None,
@@ -5870,32 +5870,7 @@ unsafe extern "system" fn wnd_proc(
                 let uw = s.win_w.max(1) as usize;
                 let uh = s.win_h.max(1) as usize;
                 match prev {
-                    DragAction::Seek { is_edge } => {
-                        let mut cpt = POINT { x: 0, y: 0 };
-                        unsafe {
-                            if GetCursorPos(&mut cpt) != 0 && ScreenToClient(hwnd, &mut cpt) != 0 && s.media_info.duration_ms > 0 {
-                                let (tl_l, tl_t, tl_r, tl_b) = if is_edge {
-                                    edge_aura_progress_rect(s.win_w, s.win_h, dpi)
-                                } else {
-                                    progress_bar_rect(s.win_w, s.win_h, dpi)
-                                };
-                                let cx = cpt.x.clamp(tl_l, tl_r);
-                                let ms = if is_edge {
-                                    edge_aura_seek_ms(cx, (tl_t + tl_b) / 2, s.win_w, s.win_h, dpi, s.media_info.duration_ms)
-                                } else {
-                                    timeline_seek_ms(cx, (tl_t + tl_b) / 2, s.win_w, s.win_h, dpi, s.media_info.duration_ms)
-                                };
-                                if let Some(target_ms) = ms {
-                                    let app = if s.media_info.app_name.is_empty() {
-                                        None
-                                    } else {
-                                        Some(s.media_info.app_name.clone())
-                                    };
-                                    s.media_monitor.send_command(MediaCommand::Seek(target_ms), app);
-                                }
-                            }
-                        }
-                    }
+                    DragAction::Seek { .. } => false,
                     DragAction::GrabJoker => {
                         s.joker.end_grab(uw, uh, scale_f);
                         false
