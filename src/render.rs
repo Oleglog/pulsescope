@@ -2,7 +2,7 @@ use crate::media::RepeatMode;
 use crate::dsp::NUM_BANDS;
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
-    blend_premul_px, draw_atmosphere, draw_default_frame_highlight,
+    blend_premul_px, blend_premul_px_q8, draw_atmosphere, draw_default_frame_highlight,
     draw_edge_aura, draw_ferrofluid, draw_island_pill_bars, draw_progress_bar, SceneDrawCtx,
 };
 use crate::theme::{
@@ -2135,6 +2135,399 @@ fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, radius
     }
 }
 
+#[inline(always)]
+fn sample_mask_bilinear_q8(mask: &[u8], cw: usize, ch: usize, sx: f32, sy: f32) -> u32 {
+    if sx <= -1.0 || sy <= -1.0 || sx >= cw as f32 || sy >= ch as f32 {
+        return 0;
+    }
+    let ix0 = sx.floor() as i32;
+    let iy0 = sy.floor() as i32;
+    let fx = ((sx - ix0 as f32) * 16.0).clamp(0.0, 16.0) as u32;
+    let fy = ((sy - iy0 as f32) * 16.0).clamp(0.0, 16.0) as u32;
+    let ifx = 16 - fx;
+    let ify = 16 - fy;
+    let get = |x: i32, y: i32| -> u32 {
+        if x >= 0 && y >= 0 && (x as usize) < cw && (y as usize) < ch {
+            mask[y as usize * cw + x as usize] as u32
+        } else {
+            0
+        }
+    };
+    let c00 = get(ix0, iy0);
+    let c10 = get(ix0 + 1, iy0);
+    let c01 = get(ix0, iy0 + 1);
+    let c11 = get(ix0 + 1, iy0 + 1);
+    (c00 * ifx * ify + c10 * fx * ify + c01 * ifx * fy + c11 * fx * fy + 128) >> 8
+}
+
+/// Soft feathered premultiplied backdrop behind hovered EdgeAura subtitles for crisp legibility.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_edge_subtitle_scrim(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    center_x: f32,
+    span_w: f32,
+    y_bounds: (i32, i32),
+    pal: Palette,
+    alpha: f32,
+    scale_f: f32,
+) {
+    let (w, h) = dims;
+    let a = alpha.clamp(0.0, 0.55);
+    if a <= 0.005 || w == 0 || h == 0 || span_w <= 4.0 {
+        return;
+    }
+    let y0 = y_bounds.0.max(0);
+    let y1 = y_bounds.1.min(h as i32);
+    if y0 >= y1 {
+        return;
+    }
+    let half_w = (span_w * 0.5 + 56.0 * scale_f).min(w as f32 * 0.48);
+    let x0 = (center_x - half_w).floor().max(0.0) as i32;
+    let x1 = (center_x + half_w).ceil().min(w as f32) as i32;
+    if x0 >= x1 {
+        return;
+    }
+    let inv_hw = 1.0 / half_w.max(1.0);
+    let span_y = (y1 - y0).max(1) as f32;
+    let col = lerp_rgb((7, 9, 14), pal.bg, 0.25);
+    let a_256 = a * 256.0;
+    for y in y0..y1 {
+        let vy = (y - y0) as f32 / span_y;
+        let v_fade = if vy < 0.28 {
+            let t = vy / 0.28;
+            t * t * (3.0 - 2.0 * t)
+        } else if vy > 0.80 {
+            let t = (1.0 - vy) / 0.20;
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        let row_a = v_fade * a_256;
+        if row_a < 1.0 {
+            continue;
+        }
+        for x in x0..x1 {
+            let u = ((x as f32 + 0.5 - center_x).abs() * inv_hw).clamp(0.0, 1.0);
+            let h_fade = 1.0 - u * u * (3.0 - 2.0 * u);
+            let a_q8 = (row_a * h_fade) as u32;
+            if a_q8 > 0 {
+                blend_premul_px_q8(buf, w, h, x, y, col, a_q8);
+            }
+        }
+    }
+}
+
+/// Premultiplied-alpha text compositor with smooth bilinear downscaling (for EdgeAura subtitles).
+/// Uses an exact 1:1 integer fast path when `scale >= 0.996` for razor-sharp native GDI glyphs.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_text_mask_premul_scaled_u8(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    mask: &[u8],
+    crop: (usize, usize, usize, usize),
+    pivot: (f32, f32),
+    dst_center: (f32, f32),
+    scale: f32,
+    clip_y: (i32, i32),
+    dst_clip_x: (i32, i32),
+    color: (u8, u8, u8),
+    alpha: f32,
+    shadow: Option<((u8, u8, u8), f32)>,
+) {
+    let (w, h) = dims;
+    let (mx0, my0, cw, ch) = crop;
+    let sc = scale.clamp(0.25, 2.0);
+    if alpha <= 0.005 || w == 0 || h == 0 || cw == 0 || ch == 0 {
+        return;
+    }
+    let c0 = clip_y.0.max(0);
+    let c1 = clip_y.1.min(h as i32);
+    let cx0 = dst_clip_x.0.max(0);
+    let cx1 = dst_clip_x.1.min(w as i32);
+    if c0 >= c1 || cx0 >= cx1 {
+        return;
+    }
+    let alpha_q8 = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    let (src_cx, src_cy) = pivot;
+    let (dst_cx, dst_cy) = dst_center;
+
+    if (sc - 1.0).abs() <= 0.004 {
+        let off_x = (dst_cx - src_cx).round() as i32;
+        let off_y = (dst_cy - src_cy).round() as i32;
+        let rx0 = (cx0 - off_x - mx0 as i32).clamp(0, cw as i32) as usize;
+        let rx1 = (cx1 - off_x - mx0 as i32).clamp(0, cw as i32) as usize;
+        if rx0 >= rx1 {
+            return;
+        }
+        if let Some((scol, smul)) = shadow {
+            let s_alpha_q8 = (alpha.clamp(0.0, 1.0) * smul.clamp(0.0, 1.0) * 256.0) as u32;
+            if s_alpha_q8 > 0 {
+                for ry in 0..ch {
+                    let dy = off_y + (my0 + ry) as i32 + 1;
+                    if dy < c0 || dy >= c1 {
+                        continue;
+                    }
+                    let mrow = ry * cw;
+                    for rx in rx0..rx1 {
+                        let cov = mask[mrow + rx] as u32;
+                        if cov > 2 {
+                            let dx = off_x + (mx0 + rx) as i32 + 1;
+                            if dx >= cx0 && dx < cx1 {
+                                blend_premul_px_q8(buf, w, h, dx, dy, scol, (cov * s_alpha_q8) >> 8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ry in 0..ch {
+            let dy = off_y + (my0 + ry) as i32;
+            if dy < c0 || dy >= c1 {
+                continue;
+            }
+            let mrow = ry * cw;
+            for rx in rx0..rx1 {
+                let cov = mask[mrow + rx] as u32;
+                if cov > 2 {
+                    let dx = off_x + (mx0 + rx) as i32;
+                    blend_premul_px_q8(buf, w, h, dx, dy, color, (cov * alpha_q8) >> 8);
+                }
+            }
+        }
+        return;
+    }
+
+    let inv_sc = 1.0 / sc;
+    let dx_min = ((mx0 as f32 - src_cx) * sc + dst_cx).floor() as i32 - 1;
+    let dx_max = (((mx0 + cw) as f32 - src_cx) * sc + dst_cx).ceil() as i32 + 1;
+    let dy_min = ((my0 as f32 - src_cy) * sc + dst_cy).floor() as i32 - 1;
+    let dy_max = (((my0 + ch) as f32 - src_cy) * sc + dst_cy).ceil() as i32 + 1;
+    let x0 = dx_min.max(cx0);
+    let x1 = dx_max.min(cx1);
+    let y0 = dy_min.max(c0);
+    let y1 = dy_max.min(c1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let sx_start = (x0 as f32 + 0.5 - dst_cx) * inv_sc + src_cx - mx0 as f32 - 0.5;
+    if let Some((scol, smul)) = shadow {
+        let s_alpha_q8 = (alpha.clamp(0.0, 1.0) * smul.clamp(0.0, 1.0) * 256.0) as u32;
+        if s_alpha_q8 > 0 {
+            for dy in y0..y1 {
+                let sy = (dy as f32 + 0.5 - dst_cy) * inv_sc + src_cy - my0 as f32 - 0.5;
+                let sdy = dy + 1;
+                if sdy < c0 || sdy >= c1 {
+                    continue;
+                }
+                let mut sx = sx_start;
+                for dx in x0..x1 {
+                    let cov = sample_mask_bilinear_q8(mask, cw, ch, sx, sy);
+                    if cov > 2 {
+                        let sdx = dx + 1;
+                        if sdx >= cx0 && sdx < cx1 {
+                            blend_premul_px_q8(buf, w, h, sdx, sdy, scol, (cov * s_alpha_q8) >> 8);
+                        }
+                    }
+                    sx += inv_sc;
+                }
+            }
+        }
+    }
+    for dy in y0..y1 {
+        let sy = (dy as f32 + 0.5 - dst_cy) * inv_sc + src_cy - my0 as f32 - 0.5;
+        let mut sx = sx_start;
+        for dx in x0..x1 {
+            let cov = sample_mask_bilinear_q8(mask, cw, ch, sx, sy);
+            if cov > 2 {
+                blend_premul_px_q8(buf, w, h, dx, dy, color, (cov * alpha_q8) >> 8);
+            }
+            sx += inv_sc;
+        }
+    }
+}
+
+/// Premultiplied-alpha karaoke sweep compositor with smooth bilinear scale & opacity control.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_karaoke_mask_premul_scaled_u8(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    mask: &[u8],
+    crop: (usize, usize, usize, usize),
+    pivot: (f32, f32),
+    dst_center: (f32, f32),
+    scale: f32,
+    clip_y: (i32, i32),
+    text_w: f32,
+    progress: f32,
+    enter: f32,
+    opacity: f32,
+    scale_f: f32,
+    pal: Palette,
+) {
+    let (w, h) = dims;
+    let (mx0, my0, cw, ch) = crop;
+    let sc = scale.clamp(0.25, 2.0);
+    let op = opacity.clamp(0.0, 1.0);
+    if w == 0 || h == 0 || cw == 0 || ch == 0 || text_w <= 0.0 || op <= 0.005 {
+        return;
+    }
+    let c0 = clip_y.0.max(0);
+    let c1 = clip_y.1.min(h as i32);
+    if c0 >= c1 {
+        return;
+    }
+    let (src_cx, src_cy) = pivot;
+    let (dst_cx, dst_cy) = dst_center;
+    let scaled_w = text_w * sc;
+    let scaled_left = dst_cx - scaled_w * 0.5;
+    let p = progress.clamp(0.0, 1.0);
+    let ent = enter.clamp(0.0, 1.0);
+    let base_alpha = (0.32 * ent.max(0.45) * op).clamp(0.0, 1.0);
+    let lit_alpha = ((0.74 + 0.26 * ent) * op).clamp(0.0, 1.0);
+    let feather = (36.0 * scale_f * sc).min(scaled_w * 0.24).max(10.0 * scale_f * sc);
+    let inv_feather = 1.0 / feather;
+    let clear_x = scaled_left + (scaled_w + feather) * p;
+    let glow_col = lerp_rgb(pal.text, pal.accent, 0.45);
+    let lit_col = lerp_rgb(pal.text, (255, 255, 255), 0.35);
+    let shadow_col = (6, 8, 12);
+    let shadow_q8 = (0.68 * op * 256.0) as u32;
+
+    if (sc - 1.0).abs() <= 0.004 {
+        let off_x = (dst_cx - src_cx).round() as i32;
+        let off_y = (dst_cy - src_cy).round() as i32;
+        let sx0 = ((scaled_left.floor() as i32 - 2).max(0) - off_x - mx0 as i32).clamp(0, cw as i32) as usize;
+        let sx1 = (((scaled_left + scaled_w).ceil() as i32 + 2).min(w as i32) - off_x - mx0 as i32)
+            .clamp(0, cw as i32) as usize;
+        if sx0 >= sx1 {
+            return;
+        }
+        // Pass 1: shadow + soft premultiplied glow halo
+        for ry in 0..ch {
+            let dy = off_y + (my0 + ry) as i32;
+            if dy < c0 - 1 || dy > c1 {
+                continue;
+            }
+            let mrow = ry * cw;
+            for rx in sx0..sx1 {
+                let cov = mask[mrow + rx] as u32;
+                if cov <= 2 {
+                    continue;
+                }
+                let dx = off_x + (mx0 + rx) as i32;
+                let sdy = dy + 1;
+                if sdy >= c0 && sdy < c1 {
+                    blend_premul_px_q8(buf, w, h, dx + 1, sdy, shadow_col, (cov * shadow_q8) >> 8);
+                }
+                if p > 0.001 {
+                    let lit_t = ((clear_x - (dx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
+                    if lit_t > 0.01 {
+                        let ga_q8 = ((0.14 * ent * op * lit_t) * cov as f32) as u32;
+                        if ga_q8 > 0 {
+                            for (ox, oy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                                let gy = dy + oy;
+                                if gy >= c0 && gy < c1 {
+                                    blend_premul_px_q8(buf, w, h, dx + ox, gy, glow_col, ga_q8);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Pass 2: crisp foreground text with feathered sweep
+        for ry in 0..ch {
+            let dy = off_y + (my0 + ry) as i32;
+            if dy < c0 || dy >= c1 {
+                continue;
+            }
+            let mrow = ry * cw;
+            for rx in sx0..sx1 {
+                let cov = mask[mrow + rx] as u32;
+                if cov <= 2 {
+                    continue;
+                }
+                let dx = off_x + (mx0 + rx) as i32;
+                let lit_t = if p > 0.001 {
+                    ((clear_x - (dx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let col = lerp_rgb(pal.text, lit_col, lit_t);
+                let a_q8 = ((base_alpha + (lit_alpha - base_alpha) * lit_t) * cov as f32) as u32;
+                blend_premul_px_q8(buf, w, h, dx, dy, col, a_q8);
+            }
+        }
+        return;
+    }
+
+    let inv_sc = 1.0 / sc;
+    let x0 = ((mx0 as f32 - src_cx) * sc + dst_cx)
+        .floor()
+        .max(scaled_left - 2.0)
+        .max(0.0) as i32;
+    let x1 = (((mx0 + cw) as f32 - src_cx) * sc + dst_cx)
+        .ceil()
+        .min(scaled_left + scaled_w + 2.0)
+        .min(w as f32) as i32;
+    let y0 = (((my0 as f32 - src_cy) * sc + dst_cy).floor() as i32 - 1).max(c0);
+    let y1 = ((((my0 + ch) as f32 - src_cy) * sc + dst_cy).ceil() as i32 + 1).min(c1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let sx_start = (x0 as f32 + 0.5 - dst_cx) * inv_sc + src_cx - mx0 as f32 - 0.5;
+
+    // Pass 1: drop shadow + subtle glow halo
+    for dy in y0..y1 {
+        let sy = (dy as f32 + 0.5 - dst_cy) * inv_sc + src_cy - my0 as f32 - 0.5;
+        let mut sx = sx_start;
+        for dx in x0..x1 {
+            let cov = sample_mask_bilinear_q8(mask, cw, ch, sx, sy);
+            if cov > 2 {
+                let sdy = dy + 1;
+                if sdy >= c0 && sdy < c1 {
+                    blend_premul_px_q8(buf, w, h, dx + 1, sdy, shadow_col, (cov * shadow_q8) >> 8);
+                }
+                if p > 0.001 {
+                    let lit_t = ((clear_x - (dx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
+                    if lit_t > 0.01 {
+                        let ga_q8 = ((0.12 * ent * op * lit_t) * cov as f32) as u32;
+                        if ga_q8 > 0 {
+                            for (ox, oy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                                let gy = dy + oy;
+                                if gy >= c0 && gy < c1 {
+                                    blend_premul_px_q8(buf, w, h, dx + ox, gy, glow_col, ga_q8);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sx += inv_sc;
+        }
+    }
+    // Pass 2: foreground scaled karaoke sweep
+    for dy in y0..y1 {
+        let sy = (dy as f32 + 0.5 - dst_cy) * inv_sc + src_cy - my0 as f32 - 0.5;
+        let mut sx = sx_start;
+        for dx in x0..x1 {
+            let cov = sample_mask_bilinear_q8(mask, cw, ch, sx, sy);
+            if cov > 2 {
+                let lit_t = if p > 0.001 {
+                    ((clear_x - (dx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let col = lerp_rgb(pal.text, lit_col, lit_t);
+                let a_q8 = ((base_alpha + (lit_alpha - base_alpha) * lit_t) * cov as f32) as u32;
+                blend_premul_px_q8(buf, w, h, dx, dy, col, a_q8);
+            }
+            sx += inv_sc;
+        }
+    }
+}
+
+/// Fast opaque-surface compositor for cropped u8 cached glyph alpha masks (zero GDI per frame).
 #[allow(clippy::too_many_arguments)]
 pub fn composite_text_mask_u8(
     buf: &mut [u32],
@@ -2199,6 +2592,208 @@ pub fn composite_text_mask_u8(
 
 /// Fast integer karaoke sweep compositor for cropped u8 cached glyph alpha masks.
 #[allow(clippy::too_many_arguments)]
+pub fn composite_karaoke_mask_u8(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    mask: &[u8],
+    crop: (usize, usize, usize, usize),
+    dst_y0: i32,
+    clip_y: (i32, i32),
+    text_span: (f32, f32),
+    progress: f32,
+    enter: f32,
+    scale_f: f32,
+    pal: Palette,
+) {
+    let (w, h) = dims;
+    let (mx0, my0, cw, ch) = crop;
+    let (text_left, text_w) = text_span;
+    if w == 0 || h == 0 || cw == 0 || ch == 0 || text_w <= 0.0 {
+        return;
+    }
+    let c0 = clip_y.0.max(0);
+    let c1 = clip_y.1.min(h as i32);
+    if c0 >= c1 {
+        return;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    let ent = enter.clamp(0.0, 1.0);
+    let base_alpha = (0.28 * ent.max(0.45)).clamp(0.0, 1.0);
+    let lit_alpha = (0.72 + 0.28 * ent).clamp(0.0, 1.0);
+    let feather = (36.0 * scale_f).min(text_w * 0.24).max(12.0 * scale_f);
+    let inv_feather = 1.0 / feather;
+    let clear_x = text_left + (text_w + feather) * p;
+    let glow_col = lerp_rgb(pal.text, pal.accent, 0.45);
+    let lit_col = lerp_rgb(pal.text, (255, 255, 255), 0.35);
+
+    let sx0 = ((text_left.floor() as i32 - 2).max(0) as usize).max(mx0);
+    let sx1 = (((text_left + text_w).ceil() as i32 + 2).max(0) as usize)
+        .min(mx0 + cw)
+        .min(w);
+    if sx0 >= sx1 {
+        return;
+    }
+    let rx0 = sx0 - mx0;
+    let rx1 = sx1 - mx0;
+
+    // Pass 1: drop shadow + soft sung glow halo
+    for ry in 0..ch {
+        let dy = dst_y0 + (my0 + ry) as i32;
+        if dy < c0 - 1 || dy > c1 {
+            continue;
+        }
+        let mrow = ry * cw;
+        for rx in rx0..rx1 {
+            let cov = mask[mrow + rx] as u32;
+            if cov <= 2 {
+                continue;
+            }
+            let mx = mx0 + rx;
+            let sdy = dy + 1;
+            if sdy >= c0 && sdy < c1 {
+                blend_px_q8(buf, w, h, mx as i32 + 1, sdy, pal.bg, (cov * 133) >> 8);
+            }
+            if p > 0.001 {
+                let lit_t = ((clear_x - (mx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
+                if lit_t > 0.01 {
+                    let ga_q8 = ((0.12 * ent * lit_t) * cov as f32) as u32;
+                    if ga_q8 > 0 {
+                        for (ox, oy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                            let gy = dy + oy;
+                            if gy >= c0 && gy < c1 {
+                                add_px_q8(buf, w, h, mx as i32 + ox, gy, glow_col, ga_q8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: crisp foreground text with soft-feathered left-to-right sweep
+    for ry in 0..ch {
+        let dy = dst_y0 + (my0 + ry) as i32;
+        if dy < c0 || dy >= c1 {
+            continue;
+        }
+        let mrow = ry * cw;
+        for rx in rx0..rx1 {
+            let cov = mask[mrow + rx] as u32;
+            if cov <= 2 {
+                continue;
+            }
+            let mx = mx0 + rx;
+            let lit_t = if p > 0.001 {
+                ((clear_x - (mx as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let col = lerp_rgb(pal.text, lit_col, lit_t);
+            let a_q8 = ((base_alpha + (lit_alpha - base_alpha) * lit_t) * cov as f32) as u32;
+            blend_px_q8(buf, w, h, mx as i32, dy, col, a_q8);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn composite_karaoke_mask(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    mask: &[u32],
+    mw: usize,
+    mh: usize,
+    dst_y0: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+    text_left: f32,
+    text_w: f32,
+    progress: f32,
+    enter: f32,
+    scale_f: f32,
+    pal: Palette,
+) {
+    if w == 0 || h == 0 || mw == 0 || mh == 0 || text_w <= 0.0 {
+        return;
+    }
+    let c0 = clip_y0.max(0);
+    let c1 = clip_y1.min(h as i32);
+    if c0 >= c1 {
+        return;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    let ent = enter.clamp(0.0, 1.0);
+    let base_alpha = (0.28 * ent.max(0.45)).clamp(0.0, 1.0);
+    let lit_alpha = (0.72 + 0.28 * ent).clamp(0.0, 1.0);
+    let feather = (36.0 * scale_f).min(text_w * 0.24).max(12.0 * scale_f);
+    let clear_x = text_left + (text_w + feather) * p;
+    let glow_col = lerp_rgb(pal.text, pal.accent, 0.45);
+    let lit_col = lerp_rgb(pal.text, (255, 255, 255), 0.35);
+
+    let sx0 = (text_left.floor() as i32 - 2).clamp(0, mw as i32) as usize;
+    let sx1 = ((text_left + text_w).ceil() as i32 + 2)
+        .clamp(0, mw as i32)
+        .min(w as i32) as usize;
+    if sx0 >= sx1 {
+        return;
+    }
+
+    // Pass 1: subtle drop shadow and soft glow halo on the sung portion
+    for my in 0..mh {
+        let dy = dst_y0 + my as i32;
+        if dy < c0 - 1 || dy > c1 {
+            continue;
+        }
+        let mrow = my * mw;
+        for mx in sx0..sx1 {
+            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+            if cov <= 0.01 {
+                continue;
+            }
+            let sdy = dy + 1;
+            if sdy >= c0 && sdy < c1 {
+                blend_px(buf, w, h, mx as i32 + 1, sdy, pal.bg, cov * 0.52);
+            }
+            if p > 0.001 {
+                let lit_t = ((clear_x - (mx as f32 + 0.5)) / feather).clamp(0.0, 1.0);
+                if lit_t > 0.01 {
+                    let ga = 0.12 * ent * lit_t * cov;
+                    for (ox, oy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                        let gy = dy + oy;
+                        if gy >= c0 && gy < c1 {
+                            add_px(buf, w, h, mx as i32 + ox, gy, glow_col, ga);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: crisp foreground text with soft-feathered left-to-right sweep
+    for my in 0..mh {
+        let dy = dst_y0 + my as i32;
+        if dy < c0 || dy >= c1 {
+            continue;
+        }
+        let mrow = my * mw;
+        for mx in sx0..sx1 {
+            let cov = (mask[mrow + mx] & 0xFF) as f32 / 255.0;
+            if cov <= 0.01 {
+                continue;
+            }
+            let lit_t = if p > 0.001 {
+                ((clear_x - (mx as f32 + 0.5)) / feather).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let col = lerp_rgb(pal.text, lit_col, lit_t);
+            let a = base_alpha + (lit_alpha - base_alpha) * lit_t;
+            blend_px(buf, w, h, mx as i32, dy, col, cov * a);
+        }
+    }
+}
+
 fn render_mode_layer(
     buf: &mut [u32],
     w: usize,
@@ -2489,9 +3084,22 @@ mod tests {
     }
 
     #[test]
-    fn soft_floor_shadow_renders_cleanly() {
+    fn karaoke_mask_and_soft_floor_shadow_render_cleanly() {
+        let w = 240usize;
+        let h = 160usize;
+        let mut buf = vec![pack_px(10, 12, 18); w * h];
+        let mut mask = vec![0u32; w * 24];
+        for y in 4..20 {
+            for x in 20..220 {
+                mask[y * w + x] = 0x00FF_FFFF;
+            }
+        }
         let pal = PaletteKind::Aurora.colors_with_custom(CustomColors::default());
+        composite_karaoke_mask(
+            &mut buf, w, h, &mask, w, 24, 30, 0, h as i32, 20.0, 200.0, 0.5, 1.0, 1.0, pal,
+        );
         let luma = |px: u32| ((px >> 16) & 0xFF) + ((px >> 8) & 0xFF) + (px & 0xFF);
+        assert!(luma(buf[40 * w + 40]) > luma(buf[40 * w + 200]) + 100);
 
         let mut bar_buf = vec![0u32; 400 * 200];
         let bands = [0.65f32; NUM_BANDS];
@@ -2655,4 +3263,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn premul_scaled_subtitle_and_karaoke_preserve_invariants_and_scale() {
+        let w = 260usize;
+        let h = 100usize;
+        let cw = 120usize;
+        let ch = 20usize;
+        let mask = vec![240u8; cw * ch];
+        let pal = PaletteKind::Aurora.colors_with_custom(CustomColors::default());
+
+        let mut buf_small = vec![0u32; w * h];
+        composite_karaoke_mask_premul_scaled_u8(
+            &mut buf_small,
+            (w, h),
+            &mask,
+            (70, 10, cw, ch),
+            (130.0, 20.0),
+            (130.0, 50.0),
+            0.72,
+            (0, h as i32),
+            cw as f32,
+            0.55,
+            1.0,
+            0.46,
+            1.0,
+            pal,
+        );
+        let mut buf_full = vec![0u32; w * h];
+        draw_edge_subtitle_scrim(&mut buf_full, (w, h), 130.0, cw as f32, (20, 80), pal, 0.36, 1.0);
+        composite_karaoke_mask_premul_scaled_u8(
+            &mut buf_full,
+            (w, h),
+            &mask,
+            (70, 10, cw, ch),
+            (130.0, 20.0),
+            (130.0, 50.0),
+            1.0,
+            (0, h as i32),
+            cw as f32,
+            0.55,
+            1.0,
+            1.0,
+            1.0,
+            pal,
+        );
+        let mut buf_text = vec![0u32; w * h];
+        composite_text_mask_premul_scaled_u8(
+            &mut buf_text,
+            (w, h),
+            &mask,
+            (70, 10, cw, ch),
+            (130.0, 20.0),
+            (130.0, 50.0),
+            0.75,
+            (0, h as i32),
+            (0, w as i32),
+            pal.text,
+            0.65,
+            Some(((6, 8, 12), 0.65)),
+        );
+
+        let verify_premul = |buf: &[u32]| {
+            for &px in buf {
+                let a = (px >> 24) & 0xFF;
+                let r = (px >> 16) & 0xFF;
+                let g = (px >> 8) & 0xFF;
+                let b = px & 0xFF;
+                assert!(r <= a && g <= a && b <= a, "invalid premul {px:#010x}");
+            }
+        };
+        verify_premul(&buf_small);
+        verify_premul(&buf_full);
+        verify_premul(&buf_text);
+
+        // Sung center-left pixel must be significantly sharper (higher alpha) when hovered at full scale
+        let small_a = (buf_small[50 * w + 100] >> 24) & 0xFF;
+        let full_a = (buf_full[50 * w + 100] >> 24) & 0xFF;
+        assert!(small_a > 40 && full_a > small_a + 60, "small_a={small_a}, full_a={full_a}");
+        // Scaled-down text leaves far-edge pixels (130 - 54 = 76) transparent while full-scale fills them
+        assert_eq!((buf_small[50 * w + 76] >> 24) & 0xFF, 0);
+        assert!((buf_full[50 * w + 76] >> 24) & 0xFF > 150);
+    }
 }

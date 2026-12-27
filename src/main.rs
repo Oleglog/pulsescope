@@ -7,6 +7,7 @@ mod dsp;
 mod hotkeys;
 mod icon;
 mod joker;
+mod lyrics;
 mod media;
 mod music_ai;
 mod player_volume;

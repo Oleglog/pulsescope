@@ -160,6 +160,7 @@ struct SettingsState {
     dock_glow: f32,
     last_media_hash: u64,
     last_bridge_hash: u64,
+    last_lyrics_hash: u64,
     meter_accum: f32,
 }
 
@@ -203,6 +204,7 @@ impl SettingsState {
             dock_glow: 0.0,
             last_media_hash: 0,
             last_bridge_hash: 0,
+            last_lyrics_hash: 0,
             meter_accum: 0.0,
         }
     }
@@ -216,6 +218,7 @@ struct EdgePreviewParams {
     custom: CustomColors,
     intensity_pct: u8,
     height_px: u8,
+    show_subs: bool,
     dpi: i32,
 }
 
@@ -470,8 +473,18 @@ fn draw_tab_icon(buf: &mut [u32], w: usize, h: usize, idx: usize, center: (i32, 
                 }
             }
         }
-        // Window: outlined box + bottom edge ribbon
+        // Text: 3 staggered lines
         3 => {
+            for (dy, len) in [(-4, 10), (0, 7), (4, 5)] {
+                fill_rect_solid(
+                    buf, w, h,
+                    BoxRc { l: cx - u(5), t: cy + u(dy), r: cx - u(5) + u(len), b: cy + u(dy) + 2 },
+                    col, 0.92,
+                );
+            }
+        }
+        // Window: outlined box + bottom edge ribbon
+        4 => {
             let rc = BoxRc { l: cx - u(5), t: cy - u(4), r: cx + u(5), b: cy + u(4) };
             for x in rc.l..=rc.r {
                 blend_px(buf, w, h, x, rc.t, col, 0.9);
@@ -484,7 +497,7 @@ fn draw_tab_icon(buf: &mut [u32], w: usize, h: usize, idx: usize, center: (i32, 
             }
         }
         // Hotkeys: keycap outline + 2 key pips
-        4 => {
+        5 => {
             let rc = BoxRc { l: cx - u(6), t: cy - u(4), r: cx + u(6), b: cy + u(4) };
             for x in rc.l..=rc.r {
                 blend_px(buf, w, h, x, rc.t, col, 0.9);
@@ -596,6 +609,7 @@ fn draw_edge_preview(
         custom,
         intensity_pct,
         height_px,
+        show_subs,
         dpi,
     } = p;
     fill_round(buf, w, h, rc, BG_TOP, BORDER, scale(8, dpi) as f32);
@@ -610,6 +624,33 @@ fn draw_edge_preview(
             let u = (x - rc.l) as f32 / rc.w().max(1) as f32;
             let col = pal.sample_color_with_custom(custom, u, 0.78, 0.5);
             blend_px(buf, w, h, x, y, col, alpha);
+        }
+    }
+    if show_subs {
+        let sub_w = (rc.w() as f32 * 0.34).round() as i32;
+        let sub_l = rc.l + (rc.w() - sub_w) / 2;
+        let sub_t = (rib_t - scale(10, dpi)).max(rc.t + scale(4, dpi));
+        fill_round(
+            buf,
+            w,
+            h,
+            BoxRc { l: sub_l, t: sub_t, r: sub_l + sub_w, b: sub_t + scale(4, dpi) },
+            TEXT_PRI,
+            TEXT_PRI,
+            2.0,
+        );
+        let s2_w = (sub_w as f32 * 0.65).round() as i32;
+        let s2_l = rc.l + (rc.w() - s2_w) / 2;
+        if sub_t + scale(7, dpi) < rib_t {
+            fill_round(
+                buf,
+                w,
+                h,
+                BoxRc { l: s2_l, t: sub_t + scale(6, dpi), r: s2_l + s2_w, b: sub_t + scale(8, dpi) },
+                TEXT_MUTED,
+                TEXT_MUTED,
+                1.0,
+            );
         }
     }
     let cluster_w = scale(74, dpi);
@@ -1239,6 +1280,31 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.heroes_tip_card, CARD_BG, BORDER, sc(12));
             }
             3 => {
+                // Lyrics card (LRCLIB only — no STT / Gemini / Groq)
+                fill_round(buf, uw, uh, lay.lyrics_card, CARD_BG, BORDER, sc(12));
+                draw_toggle_hover(buf, uw, uh, lay.tog_lyrics, 4, &cur, cur.dpi);
+                draw_toggle_anim(buf, uw, uh, lay.tog_lyrics, cur.tog_anim[4], cur.dpi);
+                if settings.show_lyrics {
+                    draw_toggle_hover(buf, uw, uh, lay.tog_living_lyrics, 15, &cur, cur.dpi);
+                    draw_toggle_anim(buf, uw, uh, lay.tog_living_lyrics, cur.tog_anim[15], cur.dpi);
+                    let ofill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::OffsetBox, &cur);
+                    fill_round(buf, uw, uh, lay.offset_box, ofill, if cur.hover == HoverTarget::OffsetBox { ACCENT } else { BORDER }, sc(8));
+                    let overrides = ui::current_lyrics_offsets_list();
+                    for (i, _) in overrides.iter().take(MAX_OFFSET_CHIPS).enumerate() {
+                        let cfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::OffsetChip(i), &cur);
+                        let cbord = if cur.hover == HoverTarget::OffsetChip(i) { EXIT_BORDER_HOVER } else { BORDER };
+                        fill_round(buf, uw, uh, lay.offset_chips[i], cfill, cbord, sc(6));
+                    }
+                    let ccf = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::LyricsClearCacheBtn, &cur);
+                    fill_round(buf, uw, uh, lay.lyrics_clear_cache_btn, ccf, if cur.hover == HoverTarget::LyricsClearCacheBtn { BORDER_RIM } else { BORDER }, sc(7));
+                }
+
+                // EdgeAura subtitles pointer card (single toggle lives in Tab 4)
+                fill_round(buf, uw, uh, lay.edge_sub_card, CARD_BG, BORDER, sc(12));
+                let gfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::EdgeGotoBtn, &cur);
+                fill_round(buf, uw, uh, lay.edge_goto_btn, gfill, if cur.hover == HoverTarget::EdgeGotoBtn { BORDER_RIM } else { BORDER }, sc(7));
+            }
+            4 => {
                 // Source card + filter presets (left column)
                 fill_round(buf, uw, uh, lay.source_card, CARD_BG, BORDER, sc(12));
                 let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
@@ -1296,6 +1362,7 @@ unsafe fn present_settings() {
                                 custom: cov_cols,
                                 intensity_pct: settings.edge_intensity_pct,
                                 height_px: settings.edge_height_px,
+                                show_subs: settings.edge_show_subtitles,
                                 dpi: cur.dpi,
                             },
                         );
@@ -1323,6 +1390,8 @@ unsafe fn present_settings() {
                             let kr = if active { sc(9) } else { sc(7) };
                             fill_circle(buf, uw, uh, (kx, cy as f32), kr, TEXT_PRI, ACCENT);
                         }
+                        draw_toggle_hover(buf, uw, uh, lay.tog_edge_subtitles, 22, &cur, cur.dpi);
+                        draw_toggle_anim(buf, uw, uh, lay.tog_edge_subtitles, cur.tog_anim[22], cur.dpi);
                         let mfill = btn_fill(PILL_BG, PILL_HOVER, HoverTarget::EdgeMonBox, &cur);
                         fill_round(buf, uw, uh, lay.edge_mon_box, mfill, if cur.hover == HoverTarget::EdgeMonBox { BORDER_RIM } else { BORDER }, sc(8));
                     }
@@ -1594,7 +1663,7 @@ unsafe fn present_settings() {
         draw_text(surf.dc, cur.font_small, if cur.maximized { "❐" } else { "□" }, lay.max_btn.to_rect(), TEXT_PRI, DT_CENTER);
         draw_text(surf.dc, cur.font_semi, "×", lay.close_btn.to_rect(), TEXT_PRI, DT_CENTER);
 
-        let tab_names = ["Сцена", "Цвет", "Герои", "Окно", "Клавиши", "Обновления"];
+        let tab_names = ["Сцена", "Цвет", "Герои", "Текст", "Окно", "Клавиши", "Обновления"];
         for (i, name) in tab_names.iter().enumerate() {
             let on = cur.active_tab == i;
             let hov = cur.hover == HoverTarget::Tab(i);
@@ -1845,6 +1914,55 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_small, "Можно включить сразу сколько угодно GIF — все идут под BPM.", RECT { left: lay.heroes_tip_card.l + scale(12, cur.dpi), top: lay.heroes_tip_card.t + scale(39, cur.dpi), right: lay.heroes_tip_card.r - scale(12, cur.dpi), bottom: lay.heroes_tip_card.t + scale(54, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
             }
             3 => {
+                draw_text(surf.dc, cur.font_small, "Тексты песен (LRCLIB · без ключа)", RECT { left: lay.lyrics_card.l + scale(12, cur.dpi), top: lay.lyrics_card.t + scale(7, cur.dpi), right: lay.lyrics_card.r - scale(12, cur.dpi), bottom: lay.lyrics_card.t + scale(25, cur.dpi) }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_reg, "Текст треков (синхронно)", RECT { left: lay.tog_lyrics.l, top: lay.tog_lyrics.t, right: lay.tog_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_lyrics.b }, TEXT_PRI, DT_LEFT);
+                draw_text(surf.dc, cur.font_small, "Автопоиск текста песни без API-ключа", lay.lyrics_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                if settings.show_lyrics {
+                    draw_text(surf.dc, cur.font_small, "Живая типографика и цветок в проигрыше", RECT { left: lay.tog_living_lyrics.l, top: lay.tog_living_lyrics.t, right: lay.tog_living_lyrics.r - scale(48, cur.dpi), bottom: lay.tog_living_lyrics.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_semi, "‹", lay.offset_minus.to_rect(), TEXT_MUTED, DT_CENTER);
+                    draw_text(surf.dc, cur.font_semi, "›", lay.offset_plus.to_rect(), TEXT_MUTED, DT_CENTER);
+                    let active_app = ui::active_media_app_name();
+                    let eff_off = settings.effective_lyrics_offset_ms(&active_app);
+                    let off_label = if active_app.trim().is_empty() {
+                        if eff_off == 0 {
+                            "Сдвиг (общий): 0.0 с".to_string()
+                        } else {
+                            format!("Сдвиг (общий): {:+.1} с (сброс)", eff_off as f32 / 1000.0)
+                        }
+                    } else if eff_off == 0 {
+                        format!("Сдвиг · {active_app}: 0.0 с")
+                    } else {
+                        format!("Сдвиг · {active_app}: {:+.1} с (сброс)", eff_off as f32 / 1000.0)
+                    };
+                    draw_text(surf.dc, cur.font_mono, &off_label, RECT { left: lay.offset_minus.r, top: lay.offset_box.t, right: lay.offset_plus.l, bottom: lay.offset_box.b }, TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                    let overrides = ui::current_lyrics_offsets_list();
+                    if overrides.is_empty() {
+                        draw_text(
+                            surf.dc,
+                            cur.font_small,
+                            "Персональных сдвигов по плеерам нет (колёсико — ±0.1 с)",
+                            RECT { left: lay.offset_chips[0].l, top: lay.offset_chips[0].t, right: lay.offset_chips[2].r, bottom: lay.offset_chips[0].b },
+                            TEXT_MUTED,
+                            DT_LEFT | DT_END_ELLIPSIS,
+                        );
+                    } else {
+                        for (i, (app, ms)) in overrides.iter().take(MAX_OFFSET_CHIPS).enumerate() {
+                            let chip_txt = format!("{app} {:+.1}с ×", *ms as f32 / 1000.0);
+                            draw_text(surf.dc, cur.font_small, &chip_txt, lay.offset_chips[i].to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                        }
+                    }
+                    let lstat = ui::current_lyrics_status().label();
+                    draw_text(surf.dc, cur.font_small, lstat, lay.lyrics_status_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                    draw_text(surf.dc, cur.font_small, "Очистить кэш", lay.lyrics_clear_cache_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                } else {
+                    draw_text(surf.dc, cur.font_small, "Включите для настроек живых слов, сдвига и кэша", RECT { left: lay.tog_living_lyrics.l, top: lay.tog_living_lyrics.t, right: lay.tog_living_lyrics.r, bottom: lay.tog_living_lyrics.b }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+                }
+
+                let edge_sub_state = if settings.edge_show_subtitles { "вкл." } else { "выкл." };
+                let goto_lbl = format!("Субтитры Кромки ({edge_sub_state}) — настраиваются во вкладке «Окно» →");
+                draw_text(surf.dc, cur.font_small, &goto_lbl, lay.edge_goto_btn.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+            }
+            4 => {
                 draw_text(surf.dc, cur.font_small, "Источник трека", RECT { left: lay.source_card.l + scale(12, cur.dpi), top: lay.source_card.t + scale(8, cur.dpi), right: lay.source_card.r - scale(12, cur.dpi), bottom: lay.source_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
                 for (i, &sf) in filters.iter().enumerate() {
@@ -1910,6 +2028,7 @@ unsafe fn present_settings() {
                         draw_text(surf.dc, cur.font_small, &int_lbl, lay.edge_int_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
                         let h_lbl = format!("Высота кромки: {} px", settings.edge_height_px);
                         draw_text(surf.dc, cur.font_small, &h_lbl, lay.edge_h_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
+                        draw_text(surf.dc, cur.font_small, "Субтитры в Кромке", RECT { left: lay.tog_edge_subtitles.l, top: lay.tog_edge_subtitles.t, right: lay.tog_edge_subtitles.r - scale(42, cur.dpi), bottom: lay.tog_edge_subtitles.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                         let mon_lbl = ui::edge_monitor_label();
                         draw_text(surf.dc, cur.font_small, &mon_lbl, lay.edge_mon_box.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                     }
@@ -1959,7 +2078,7 @@ unsafe fn present_settings() {
                     );
                 }
             }
-            4 => {
+            5 => {
                 draw_text(surf.dc, cur.font_small, "Умные глобальные клавиши", RECT { left: lay.hk_top_card.l + scale(12, cur.dpi), top: lay.hk_top_card.t + scale(8, cur.dpi), right: lay.hk_top_card.r - scale(12, cur.dpi), bottom: lay.hk_top_card.t + scale(26, cur.dpi) }, TEXT_MUTED, DT_LEFT);
                 draw_text(surf.dc, cur.font_small, "Включить глобальные горячие клавиши", RECT { left: lay.tog_hk_global.l, top: lay.tog_hk_global.t, right: lay.tog_hk_global.r - scale(48, cur.dpi), bottom: lay.tog_hk_global.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.font_small, "В полноэкранном режиме задаётся во вкладке «Окно»", lay.tog_hk_fs.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
@@ -2122,7 +2241,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.font_semi, "Папка данных", lay.open_data_btn.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                 let bstat = backup_status();
                 let btxt = if bstat.is_empty() {
-                    "Горячие клавиши, палитры, пресеты Кромки и герои"
+                    "Горячие клавиши, палитры, пресеты Кромки и сдвиги текста"
                 } else {
                     bstat.as_str()
                 };
@@ -2216,6 +2335,17 @@ pub fn tick_and_draw() {
         }
     }
     if cur.active_tab == 3 {
+        let app = ui::active_media_app_name();
+        let lstat = ui::current_lyrics_status().label();
+        let ovs = ui::current_lyrics_offsets_list();
+        let sig = format!("{app}|{lstat}|{ovs:?}");
+        let lh = text_hash(&sig);
+        if lh != cur.last_lyrics_hash {
+            cur.last_lyrics_hash = lh;
+            needs_paint = true;
+        }
+    }
+    if cur.active_tab == 4 {
         let bsig = format!("{}|{}", ui::bridge_status_label(), ui::edge_monitor_label());
         let bh = text_hash(&bsig);
         if bh != cur.last_bridge_hash {
@@ -2232,7 +2362,7 @@ pub fn tick_and_draw() {
     let upd_rev = updater::state_rev();
     if upd_rev != cur.last_update_rev {
         cur.last_update_rev = upd_rev;
-        if cur.active_tab == 5 || cur.active_tab == 3 {
+        if cur.active_tab == 6 || cur.active_tab == 4 {
             needs_paint = true;
         }
     }
@@ -2250,7 +2380,7 @@ pub fn tick_and_draw() {
         if settings.mini_mode { 1.0 } else { 0.0 },
         if settings.topmost { 1.0 } else { 0.0 },
         0.0,
-        0.0,
+        if settings.show_lyrics { 1.0 } else { 0.0 },
         0.0,
         if settings.joker_mode { 1.0 } else { 0.0 },
         0.0,
@@ -2261,14 +2391,14 @@ pub fn tick_and_draw() {
         if settings.show_media_controls { 1.0 } else { 0.0 },
         if settings.atmosphere_fx { 1.0 } else { 0.0 },
         if settings.adaptive_mood { 1.0 } else { 0.0 },
-        0.0,
+        if settings.living_lyrics { 1.0 } else { 0.0 },
         0.0,
         0.0,
         if settings.dock_to_player { 1.0 } else { 0.0 },
         if settings.hotkeys.global_enabled { 1.0 } else { 0.0 },
         if settings.show_in_fullscreen() { 0.0 } else { 1.0 },
         if settings.hotkeys.require_safe_mods { 1.0 } else { 0.0 },
-        0.0,
+        if settings.edge_show_subtitles { 1.0 } else { 0.0 },
     ];
     for (a, t) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         if (*a - *t).abs() > 0.002 {
@@ -2297,6 +2427,8 @@ pub fn tick_and_draw() {
                     dancer_rows_vis: rows_vis,
                     dancer_custom_start: custom_start,
                     dancer_has_pages: pages > 1,
+                    lyrics_on: settings.show_lyrics,
+                    offset_chips_vis: ui::current_lyrics_offsets_list().len().min(MAX_OFFSET_CHIPS),
                     form: settings.window_form,
                     update_ready: matches!(updater::snapshot().status, UpdateStatus::Available { .. }),
                     uiaccess_active: updater::is_uiaccess_active(),
@@ -2572,7 +2704,16 @@ unsafe extern "system" fn settings_wnd_proc(
                     sync_settings_ui();
                     return 0;
                 }
-                3 if settings.window_form == WindowForm::EdgeAura => {
+                3 if settings.show_lyrics
+                    && lay.offset_box.contains(x, y)
+                    && !lay.offset_minus.contains(x, y)
+                    && !lay.offset_plus.contains(x, y) =>
+                {
+                    ui::reset_lyrics_offset();
+                    sync_settings_ui();
+                    return 0;
+                }
+                4 if settings.window_form == WindowForm::EdgeAura => {
                     if lay.edge_int_slider.contains(x, y) {
                         ui::set_edge_intensity_pct(100, true);
                         sync_settings_ui();
@@ -2876,6 +3017,56 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 3 => {
+                    let (settings, _) = ui::current_settings_and_sources();
+                    if lay.tog_lyrics.contains(x, y) {
+                        ui::set_show_lyrics(!settings.show_lyrics);
+                        sync_settings_ui();
+                        return 0;
+                    }
+                    if settings.show_lyrics {
+                        if lay.tog_living_lyrics.contains(x, y) {
+                            ui::set_living_lyrics(!settings.living_lyrics);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                        if lay.offset_minus.contains(x, y) {
+                            ui::adjust_lyrics_offset(-100);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                        if lay.offset_plus.contains(x, y) {
+                            ui::adjust_lyrics_offset(100);
+                            sync_settings_ui();
+                            return 0;
+                        }
+                        if lay.offset_box.contains(x, y) {
+                            ui::reset_lyrics_offset();
+                            sync_settings_ui();
+                            return 0;
+                        }
+                        let overrides = ui::current_lyrics_offsets_list();
+                        for (i, (app_key, _)) in overrides.iter().take(MAX_OFFSET_CHIPS).enumerate() {
+                            if lay.offset_chips[i].contains(x, y) {
+                                ui::remove_lyrics_offset_for_app(app_key);
+                                sync_settings_ui();
+                                return 0;
+                            }
+                        }
+                        if lay.lyrics_clear_cache_btn.contains(x, y) {
+                            let _ = ui::clear_lyrics_cache();
+                            sync_settings_ui();
+                            return 0;
+                        }
+                    }
+                    if lay.edge_goto_btn.contains(x, y) {
+                        let mut c = st();
+                        c.active_tab = 4;
+                        c.dirty = true;
+                        set_st(c);
+                        return 0;
+                    }
+                }
+                4 => {
                     let filters = [SourceFilter::Auto, SourceFilter::MusicOnly, SourceFilter::VideoOnly];
                     for (i, &sf) in filters.iter().enumerate() {
                         if lay.source_presets[i].contains(x, y) {
@@ -2962,6 +3153,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                 update_drag(&lay, x, y, false);
                                 return 0;
                             }
+                            if lay.tog_edge_subtitles.contains(x, y) {
+                                ui::set_edge_show_subtitles(!settings.edge_show_subtitles);
+                                sync_settings_ui();
+                                return 0;
+                            }
                             if lay.edge_mon_box.contains(x, y) {
                                 ui::cycle_edge_monitor(1);
                                 sync_settings_ui();
@@ -3004,7 +3200,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                 }
-                4 => {
+                5 => {
                     let (settings, _) = ui::current_settings_and_sources();
                     if lay.tog_hk_global.contains(x, y) {
                         let mut hk = settings.hotkeys;
@@ -3145,6 +3341,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         sync_settings_ui();
                         return 0;
                     }
+                    HoverTarget::OffsetBox if settings.show_lyrics => {
+                        ui::adjust_lyrics_offset(dir * 100);
+                        sync_settings_ui();
+                        return 0;
+                    }
                     _ => {}
                 }
                 if cur.active_tab == 2 {
@@ -3230,7 +3431,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     set_st(c);
                     return 0;
                 }
-                if (0x31..=0x36).contains(&vk) {
+                if (0x31..=0x37).contains(&vk) {
                     let mut c = st();
                     c.active_tab = (vk - 0x31) as usize;
                     c.dirty = true;
@@ -3403,7 +3604,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.mini_mode { 1.0 } else { 0.0 },
             if settings.topmost { 1.0 } else { 0.0 },
             0.0,
-            0.0,
+            if settings.show_lyrics { 1.0 } else { 0.0 },
             0.0,
             if settings.joker_mode { 1.0 } else { 0.0 },
             0.0,
@@ -3414,14 +3615,14 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
             if settings.show_media_controls { 1.0 } else { 0.0 },
             if settings.atmosphere_fx { 1.0 } else { 0.0 },
             if settings.adaptive_mood { 1.0 } else { 0.0 },
-            0.0,
+            if settings.living_lyrics { 1.0 } else { 0.0 },
             0.0,
             0.0,
             if settings.dock_to_player { 1.0 } else { 0.0 },
             if settings.hotkeys.global_enabled { 1.0 } else { 0.0 },
             if settings.show_in_fullscreen() { 0.0 } else { 1.0 },
             if settings.hotkeys.require_safe_mods { 1.0 } else { 0.0 },
-            0.0,
+            if settings.edge_show_subtitles { 1.0 } else { 0.0 },
         ],
         drag: DragTarget::None,
         last_cover_rgb: ui::current_cover_colors(),
@@ -3432,6 +3633,7 @@ unsafe fn create_settings_window(owner: HWND) -> HWND {
         dock_glow: 0.0,
         last_media_hash: 0,
         last_bridge_hash: 0,
+        last_lyrics_hash: 0,
         meter_accum: 0.0,
     });
     hwnd
@@ -3531,6 +3733,8 @@ mod tests {
             dancer_rows_vis: 5,
             dancer_custom_start: 3,
             dancer_has_pages: true,
+            lyrics_on: true,
+            offset_chips_vis: 2,
             form: WindowForm::DynamicIsland,
             update_ready: true,
             uiaccess_active: false,
@@ -3541,6 +3745,8 @@ mod tests {
             dancer_rows_vis: 0,
             dancer_custom_start: 3,
             dancer_has_pages: false,
+            lyrics_on: false,
+            offset_chips_vis: 0,
             form: WindowForm::Card,
             update_ready: false,
             uiaccess_active: true,
@@ -3592,33 +3798,45 @@ mod tests {
         );
 
         let (h3, lay3) = lay_for(3);
-        let (fmx, fmy) = center(lay3.forms[2]);
-        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, fmx, fmy), HoverTarget::Form(2));
-        let (rix, riy) = center(lay3.reset_island_btn);
-        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, rix, riy), HoverTarget::ResetIslandBtn);
-        assert_eq!(hit_hover(&lay3, 3, all_off, w, h3, rix, riy), HoverTarget::Toggle(18));
-        let (ux, uy) = center(lay3.uiaccess_btn);
-        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ux, uy), HoverTarget::UiAccessBtn);
-        assert_eq!(hit_hover(&lay3, 3, all_off, w, h3, ux, uy), HoverTarget::None);
-        let (spx, spy) = center(lay3.source_presets[1]);
-        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, spx, spy), HoverTarget::SourcePreset(1));
+        let (ox, oy) = center(lay3.offset_box);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ox, oy), HoverTarget::OffsetBox);
+        assert_eq!(hit_hover(&lay3, 3, all_off, w, h3, ox, oy), HoverTarget::None);
+        let (ocx, ocy) = center(lay3.offset_chips[1]);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ocx, ocy), HoverTarget::OffsetChip(1));
+        assert_eq!(hit_hover(&lay3, 3, all_off, w, h3, ocx, ocy), HoverTarget::None);
+        let (ccx, ccy) = center(lay3.lyrics_clear_cache_btn);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, ccx, ccy), HoverTarget::LyricsClearCacheBtn);
+        let (egx, egy) = center(lay3.edge_goto_btn);
+        assert_eq!(hit_hover(&lay3, 3, all_on, w, h3, egx, egy), HoverTarget::EdgeGotoBtn);
 
         let (h4, lay4) = lay_for(4);
-        let (hkx, hky) = center(lay4.hk_rows[0]);
-        assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, hkx, hky), HoverTarget::HotkeyRow(0));
-        let (hrx, hry) = center(lay4.hk_reset_btn);
-        assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, hrx, hry), HoverTarget::HotkeyResetBtn);
+        let (fmx, fmy) = center(lay4.forms[2]);
+        assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, fmx, fmy), HoverTarget::Form(2));
+        let (rix, riy) = center(lay4.reset_island_btn);
+        assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, rix, riy), HoverTarget::ResetIslandBtn);
+        assert_eq!(hit_hover(&lay4, 4, all_off, w, h4, rix, riy), HoverTarget::Toggle(18));
+        let (ux, uy) = center(lay4.uiaccess_btn);
+        assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, ux, uy), HoverTarget::UiAccessBtn);
+        assert_eq!(hit_hover(&lay4, 4, all_off, w, h4, ux, uy), HoverTarget::None);
+        let (spx, spy) = center(lay4.source_presets[1]);
+        assert_eq!(hit_hover(&lay4, 4, all_on, w, h4, spx, spy), HoverTarget::SourcePreset(1));
 
         let (h5, lay5) = lay_for(5);
-        let (ucx, ucy) = center(lay5.update_check_btn);
-        assert_eq!(hit_hover(&lay5, 5, all_on, w, h5, ucx, ucy), HoverTarget::UpdateCheckBtn);
-        let (uix, uiy) = center(lay5.update_install_btn);
-        assert_eq!(hit_hover(&lay5, 5, all_on, w, h5, uix, uiy), HoverTarget::UpdateInstallBtn);
-        assert_eq!(hit_hover(&lay5, 5, all_off, w, h5, uix, uiy), HoverTarget::None);
-        let (uox, uoy) = center(lay5.update_open_btn);
-        assert_eq!(hit_hover(&lay5, 5, all_on, w, h5, uox, uoy), HoverTarget::UpdateOpenPageBtn);
-        let (odx, ody) = center(lay5.open_data_btn);
-        assert_eq!(hit_hover(&lay5, 5, all_on, w, h5, odx, ody), HoverTarget::OpenDataBtn);
+        let (hkx, hky) = center(lay5.hk_rows[0]);
+        assert_eq!(hit_hover(&lay5, 5, all_on, w, h5, hkx, hky), HoverTarget::HotkeyRow(0));
+        let (hrx, hry) = center(lay5.hk_reset_btn);
+        assert_eq!(hit_hover(&lay5, 5, all_on, w, h5, hrx, hry), HoverTarget::HotkeyResetBtn);
+
+        let (h6, lay6) = lay_for(6);
+        let (ucx, ucy) = center(lay6.update_check_btn);
+        assert_eq!(hit_hover(&lay6, 6, all_on, w, h6, ucx, ucy), HoverTarget::UpdateCheckBtn);
+        let (uix, uiy) = center(lay6.update_install_btn);
+        assert_eq!(hit_hover(&lay6, 6, all_on, w, h6, uix, uiy), HoverTarget::UpdateInstallBtn);
+        assert_eq!(hit_hover(&lay6, 6, all_off, w, h6, uix, uiy), HoverTarget::None);
+        let (uox, uoy) = center(lay6.update_open_btn);
+        assert_eq!(hit_hover(&lay6, 6, all_on, w, h6, uox, uoy), HoverTarget::UpdateOpenPageBtn);
+        let (odx, ody) = center(lay6.open_data_btn);
+        assert_eq!(hit_hover(&lay6, 6, all_on, w, h6, odx, ody), HoverTarget::OpenDataBtn);
     }
 
     #[test]
@@ -3714,6 +3932,25 @@ mod tests {
                 let tab3 = [
                     ("close", lay.close_btn),
                     ("tab_bar", lay.tab_bar),
+                    ("tog_lyrics", lay.tog_lyrics),
+                    ("lyrics_desc", lay.lyrics_desc_rc),
+                    ("tog_living_lyrics", lay.tog_living_lyrics),
+                    ("offset_box", lay.offset_box),
+                    ("offset_chip0", lay.offset_chips[0]),
+                    ("offset_chip1", lay.offset_chips[1]),
+                    ("offset_chip2", lay.offset_chips[2]),
+                    ("lyrics_status", lay.lyrics_status_rc),
+                    ("lyrics_clear", lay.lyrics_clear_cache_btn),
+                    ("edge_goto", lay.edge_goto_btn),
+                ];
+                for (n, r) in tab3 {
+                    assert_in_bounds(r, w, h, n);
+                }
+                assert_no_overlaps(&tab3);
+
+                let tab4 = [
+                    ("close", lay.close_btn),
+                    ("tab_bar", lay.tab_bar),
                     ("src_p0", lay.source_presets[0]),
                     ("src_p1", lay.source_presets[1]),
                     ("src_p2", lay.source_presets[2]),
@@ -3734,6 +3971,7 @@ mod tests {
                     ("edge_int_sl", lay.edge_int_slider),
                     ("edge_h_lbl", lay.edge_h_lbl_rc),
                     ("edge_h_sl", lay.edge_h_slider),
+                    ("tog_edge_subtitles", lay.tog_edge_subtitles),
                     ("edge_mon_box", lay.edge_mon_box),
                     ("tog_mini", lay.tog_mini),
                     ("tog_top", lay.tog_topmost),
@@ -3750,12 +3988,12 @@ mod tests {
                     ("fs_fps2", lay.fs_fps_btns[2]),
                     ("fs_fps3", lay.fs_fps_btns[3]),
                 ];
-                for (n, r) in tab3 {
+                for (n, r) in tab4 {
                     assert_in_bounds(r, w, h, n);
                 }
-                assert_no_overlaps(&tab3);
+                assert_no_overlaps(&tab4);
 
-                let tab4 = [
+                let tab5 = [
                     ("close", lay.close_btn),
                     ("tab_bar", lay.tab_bar),
                     ("tog_hk_global", lay.tog_hk_global),
@@ -3776,12 +4014,12 @@ mod tests {
                     ("hk_reset", lay.hk_reset_btn),
                     ("hk_hint", lay.hk_hint_rc),
                 ];
-                for (n, r) in tab4 {
+                for (n, r) in tab5 {
                     assert_in_bounds(r, w, h, n);
                 }
-                assert_no_overlaps(&tab4);
+                assert_no_overlaps(&tab5);
 
-                let tab5 = [
+                let tab6 = [
                     ("close", lay.close_btn),
                     ("tab_bar", lay.tab_bar),
                     ("upd_ver", lay.update_ver_rc),
@@ -3797,10 +4035,10 @@ mod tests {
                     ("open_data_btn", lay.open_data_btn),
                     ("backup_status", lay.backup_status_rc),
                 ];
-                for (n, r) in tab5 {
+                for (n, r) in tab6 {
                     assert_in_bounds(r, w, h, n);
                 }
-                assert_no_overlaps(&tab5);
+                assert_no_overlaps(&tab6);
             }
         }
     }

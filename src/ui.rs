@@ -5,11 +5,14 @@ use crate::dsp::{SpectrumAnalyzer, FFT_SIZE};
 use crate::hotkeys::{HotkeyAction, HotkeyManager, HotkeysConfig, RegStatus};
 use crate::icon::create_tray_icon;
 use crate::joker::JokerState;
+use crate::lyrics::{LyricStructure, LyricsMonitor, LyricsWindow};
 use crate::media::{is_music_player, MediaCommand, MediaInfo, MediaMonitor, RepeatMode};
 use crate::music_ai::{MusicAi, MusicMood};
 use crate::render::{
     apply_rounded_alpha_premul_with_text_rows, blend_px, blend_px_q8,
-    composite_text_mask_u8, draw_edge_aura_controls, draw_status_dot, draw_vertical_volume_popup,
+    composite_karaoke_mask_premul_scaled_u8, composite_karaoke_mask_u8,
+    composite_text_mask_premul_scaled_u8, composite_text_mask_u8, draw_edge_aura_controls,
+    draw_edge_subtitle_scrim, draw_status_dot, draw_vertical_volume_popup,
     draw_volume_hud_pill, edge_aura_gear_rect, edge_aura_media_rects, edge_aura_ribbon_max_h,
     edge_aura_top_row_y, edge_aura_volume_rect, gear_button_rect, media_next_rect, media_play_rect,
     media_prev_rect, media_repeat_rect, media_volume_rect, mini_button_rect,
@@ -18,12 +21,13 @@ use crate::render::{
 };
 use crate::scene_pack::SceneReactivity;
 use crate::scenes::{
-    blend_premul_px, blend_premul_px_q8, draw_edge_aura_progress_bar, edge_aura_progress_rect,
-    edge_aura_seek_ms, progress_bar_rect, timeline_seek_ms,
+    blend_premul_px, blend_premul_px_q8, draw_edge_aura_progress_bar, draw_instrumental_bloom,
+    draw_instrumental_bloom_ex, edge_aura_progress_rect, edge_aura_seek_ms, progress_bar_rect,
+    timeline_seek_ms,
 };
 use crate::settings_ui;
 use crate::theme::{
-    AppSettings, CustomColors, DancerSide, EdgeLayoutPreset, FpsCap, Palette,
+    lerp_rgb, AppSettings, CustomColors, DancerSide, EdgeLayoutPreset, FpsCap, Palette,
     PaletteKind, SourceFilter, VizMode, WindowForm,
 };
 use crate::track_intel::{normalize_track_key, TrackGuidance, TrackMemoryStore};
@@ -43,7 +47,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
     HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -184,7 +188,12 @@ impl DibSurface {
 struct AppState {
     audio: AudioCapture,
     media_monitor: MediaMonitor,
+    lyrics: LyricsMonitor,
     media_info: MediaInfo,
+    lyric_window: LyricsWindow,
+    lyric_trans: f32,
+    lyric_out_prev: String,
+    lyric_out_cur: String,
     available_sources: Vec<String>,
     analyzer: SpectrumAnalyzer,
     music_ai: MusicAi,
@@ -207,6 +216,8 @@ struct AppState {
     track_memory_dirty: bool,
     last_mem_record: Instant,
     last_mem_save: Instant,
+    cached_lyric_struct: LyricStructure,
+    cached_lyric_rev: u64,
     cached_track_artist: String,
     cached_track_title: String,
     cached_track_key: String,
@@ -247,6 +258,7 @@ struct AppState {
     edge_aura_h: f32,
     timeline_hover: f32,
     timeline_hover_x: Option<i32>,
+    instrumental_fade: f32,
     adaptive_mode_override: Option<VizMode>,
     adaptive_crossfade: Option<(VizMode, f32)>,
     crossfade_buf: Vec<u32>,
@@ -276,6 +288,8 @@ struct AppState {
     last_tick: Instant,
     tray_icon: HICON,
     font_title: HFONT,
+    font_lyric_active: HFONT,
+    font_lyric_side: HFONT,
     font_mono: HFONT,
 }
 
@@ -379,7 +393,12 @@ impl AppState {
         Self {
             audio,
             media_monitor: MediaMonitor::start(),
+            lyrics: LyricsMonitor::start(),
             media_info: MediaInfo::default(),
+            lyric_window: LyricsWindow::default(),
+            lyric_trans: 1.0,
+            lyric_out_prev: String::new(),
+            lyric_out_cur: String::new(),
             available_sources: Vec::new(),
             analyzer: SpectrumAnalyzer::new(),
             music_ai,
@@ -402,6 +421,8 @@ impl AppState {
             track_memory_dirty: false,
             last_mem_record: now,
             last_mem_save: now,
+            cached_lyric_struct: LyricStructure::default(),
+            cached_lyric_rev: 0,
             cached_track_artist: String::new(),
             cached_track_title: String::new(),
             cached_track_key: String::new(),
@@ -442,6 +463,7 @@ impl AppState {
             edge_aura_h: 18.0,
             timeline_hover: 0.0,
             timeline_hover_x: None,
+            instrumental_fade: 0.0,
             adaptive_mode_override: None,
             adaptive_crossfade: None,
             crossfade_buf: Vec::new(),
@@ -471,6 +493,8 @@ impl AppState {
             last_tick: now,
             tray_icon: ptr::null_mut(),
             font_title: ptr::null_mut(),
+            font_lyric_active: ptr::null_mut(),
+            font_lyric_side: ptr::null_mut(),
             font_mono: ptr::null_mut(),
         }
     }
@@ -636,6 +660,14 @@ pub fn set_dock_to_player(enabled: bool) {
     });
 }
 
+pub fn set_living_lyrics(enabled: bool) {
+    with_state(|s| {
+        s.settings.living_lyrics = enabled;
+        sync_mir_state(s);
+        s.save();
+    });
+}
+
 pub fn set_atmosphere_fx(enabled: bool) {
     with_state(|s| {
         s.settings.atmosphere_fx = enabled;
@@ -691,6 +723,19 @@ pub fn set_show_media(show: bool) {
     });
 }
 
+pub fn set_show_lyrics(show: bool) {
+    with_state(|s| {
+        s.settings.show_lyrics = show;
+        if !show {
+            s.lyric_window = LyricsWindow::default();
+            s.lyric_out_prev.clear();
+            s.lyric_out_cur.clear();
+            s.lyric_trans = 1.0;
+        }
+        s.save();
+    });
+}
+
 unsafe extern "system" fn enum_monitors_cb(
     hmon: HMONITOR,
     _hdc: HDC,
@@ -721,6 +766,10 @@ fn enumerate_monitors() -> Vec<(RECT, RECT)> {
 }
 
 
+pub fn active_media_app_name() -> String {
+    with_state(|s| s.media_info.app_name.clone()).unwrap_or_default()
+}
+
 pub fn toggle_main_visibility() {
     let hwnd = main_hwnd();
     if !hwnd.is_null() {
@@ -750,6 +799,32 @@ pub fn current_audio_bars_mini() -> [f32; 8] {
         out
     })
     .unwrap_or([0.0; 8])
+}
+
+pub fn current_lyrics_status() -> crate::lyrics::LyricsSourceStatus {
+    with_state(|s| s.lyrics.status()).unwrap_or(crate::lyrics::LyricsSourceStatus::Idle)
+}
+
+pub fn clear_lyrics_cache() -> usize {
+    with_state(|s| s.lyrics.clear_disk_cache()).unwrap_or(0)
+}
+
+pub fn current_lyrics_offsets_list() -> Vec<(String, i32)> {
+    with_state(|s| {
+        s.settings
+            .lyrics_offsets_by_app
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub fn remove_lyrics_offset_for_app(app_key: &str) {
+    with_state(|s| {
+        s.settings.reset_lyrics_offset_for_app(app_key);
+        s.save();
+    });
 }
 
 pub fn open_data_folder() {
@@ -847,6 +922,31 @@ pub fn import_settings_from_path(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn adjust_lyrics_offset(delta_ms: i32) {
+    with_state(|s| {
+        let app = s.media_info.app_name.clone();
+        if app.trim().is_empty() {
+            s.settings.lyrics_offset_ms = (s.settings.lyrics_offset_ms + delta_ms).clamp(-3000, 3000);
+        } else {
+            let cur = s.settings.effective_lyrics_offset_ms(&app);
+            s.settings.set_lyrics_offset_for_app(&app, cur + delta_ms);
+        }
+        s.save();
+    });
+}
+
+pub fn reset_lyrics_offset() {
+    with_state(|s| {
+        let app = s.media_info.app_name.clone();
+        if app.trim().is_empty() {
+            s.settings.lyrics_offset_ms = 0;
+        } else {
+            s.settings.reset_lyrics_offset_for_app(&app);
+        }
+        s.save();
+    });
+}
+
 fn sync_mir_state(s: &mut AppState) {
     let vis_active = s.visible && !s.fs_hidden;
     let is_coll_island =
@@ -899,6 +999,21 @@ pub fn set_edge_height_px(px: u8, persist: bool) {
         if persist {
             s.save();
         }
+    });
+}
+
+pub fn set_edge_show_subtitles(enabled: bool) {
+    with_state(|s| {
+        s.settings.edge_show_subtitles = enabled;
+        if !enabled && s.settings.window_form == WindowForm::EdgeAura {
+            s.lyric_window = LyricsWindow::default();
+            s.lyric_out_prev.clear();
+            s.lyric_out_cur.clear();
+            s.lyric_trans = 1.0;
+            s.instrumental_fade = 0.0;
+        }
+        sync_mir_state(s);
+        s.save();
     });
 }
 
@@ -2595,6 +2710,382 @@ unsafe fn present_widget(hwnd: HWND) {
                     }
                 }
             }
+            // EdgeAura synced lyrics + living typography + instrumental bloom
+            let edge_subs_enabled =
+                state.settings.edge_show_subtitles && state.settings.show_lyrics;
+            if edge_subs_enabled && h > edge_aura_ribbon_max_h(dpi) + scale(40, dpi) {
+                let h_raw = state.hover_anim.clamp(0.0, 1.0);
+                let h_ease = h_raw * h_raw * (3.0 - 2.0 * h_raw);
+                let text_scale = 0.72 + 0.28 * h_ease;
+                let active_op = 0.46 + 0.54 * h_ease;
+                let side_op_mul = 0.62 + 0.38 * h_ease;
+                let shadow_col = (6, 8, 12);
+
+                let lw = state.lyric_window.prev.trim();
+                let cur = state.lyric_window.current.trim();
+                let nxt = state.lyric_window.next.trim();
+                let out_prev = state.lyric_out_prev.trim();
+                let out_cur = state.lyric_out_cur.trim();
+                let raw_t = state.lyric_trans.clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - raw_t).powi(3);
+                let transitioning = raw_t < 0.995;
+
+                let has_lyrics_text = state.settings.show_lyrics
+                    && (!cur.is_empty()
+                        || !nxt.is_empty()
+                        || (transitioning && (!out_cur.is_empty() || !out_prev.is_empty())));
+                let has_bloom = state.settings.show_lyrics
+                    && cur.is_empty()
+                    && state.instrumental_fade > 0.05;
+
+                if has_lyrics_text || has_bloom {
+                    let collapsed_floor =
+                        (state.edge_aura_h * 0.48).clamp(8.0 * scale_f, 28.0 * scale_f);
+                    let controls_top = edge_aura_top_row_y(h, dpi).0 as f32;
+                    let hovered_floor = (uh as f32 - controls_top + 4.0 * scale_f).max(24.0 * scale_f);
+                    let floor_h = collapsed_floor + (hovered_floor - collapsed_floor) * h_ease;
+                    let sub_bottom_f = (uh as f32 - floor_h).max(24.0 * scale_f);
+                    let lyric_max_w = (w - scale(48, dpi)).min(scale(780, dpi)).max(120);
+                    let pad_x = (w - lyric_max_w) / 2;
+                    let center_x = w as f32 * 0.5;
+                    let lyrics_bottom_f = sub_bottom_f.max(24.0 * scale_f);
+                    let stage_h_f = ((54.0 + 28.0 * h_ease) * scale_f)
+                        .min(lyrics_bottom_f - 2.0 * scale_f)
+                        .max(20.0 * scale_f);
+                    let stage_top = (lyrics_bottom_f - stage_h_f).round().max(0.0) as i32;
+                    let clip_y1 = lyrics_bottom_f
+                        .round()
+                        .clamp(stage_top as f32 + 1.0, h as f32) as i32;
+                    let center_y = stage_top as f32 + (clip_y1 - stage_top) as f32 * 0.52;
+                    let line_gap = ((15.0 + 10.0 * h_ease) * scale_f)
+                        .min((clip_y1 - stage_top) as f32 * 0.34);
+
+                    if h_ease > 0.02 {
+                        let max_chars = [
+                            cur.chars().count(),
+                            nxt.chars().count(),
+                            lw.chars().count(),
+                        ]
+                        .into_iter()
+                        .max()
+                        .unwrap_or(16);
+                        let scrim_w = (max_chars as f32 * 11.5 * scale_f)
+                            .clamp(180.0 * scale_f, lyric_max_w as f32);
+                        let scrim_top = (stage_top - scale(4, dpi)).max(0);
+                        let scrim_bot =
+                            (uh as f32 - floor_h + 10.0 * scale_f).round().min(h as f32) as i32;
+                        draw_edge_subtitle_scrim(
+                            pixels,
+                            (uw, uh),
+                            center_x,
+                            scrim_w,
+                            (scrim_top, scrim_bot),
+                            pal,
+                            0.38 * h_ease,
+                            scale_f,
+                        );
+                        edge_cur_dirty_top = edge_cur_dirty_top.min(scrim_top.max(0) as usize);
+                    }
+
+                    if has_bloom {
+                        let bloom_pad = (30.0 * scale_f * text_scale).ceil() as i32;
+                        edge_cur_dirty_top =
+                            edge_cur_dirty_top.min((center_y as i32 - bloom_pad).max(0) as usize);
+                        draw_instrumental_bloom_ex(
+                            pixels,
+                            (uw, uh),
+                            (center_x, center_y),
+                            scale_f * text_scale,
+                            state.analyzer.phase(),
+                            pal,
+                            state.instrumental_fade,
+                            active_op,
+                            true,
+                        );
+                    }
+
+                    if has_lyrics_text {
+                        edge_cur_dirty_top = edge_cur_dirty_top.min(stage_top.max(0) as usize);
+                        if let Some(scratch) = state.text_scratch.as_ref() {
+                            let sh_half = scratch.h as f32 * 0.5;
+                            let sc_t = 1.0 - ease;
+
+                            if transitioning {
+                                if !out_prev.is_empty() {
+                                    let py = center_y - line_gap - ease * line_gap;
+                                    let alpha = (0.34 * (1.0 - ease) * side_op_mul).clamp(0.0, 1.0);
+                                    with_cached_text_mask(
+                                        scratch,
+                                        state.font_lyric_side,
+                                        out_prev,
+                                        pad_x,
+                                        lyric_max_w,
+                                        DT_CENTER,
+                                        |e| {
+                                            let src_cx = e.text_left as f32 + e.text_w as f32 * 0.5;
+                                            composite_text_mask_premul_scaled_u8(
+                                                pixels,
+                                                (uw, uh),
+                                                &e.alpha,
+                                                (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                (src_cx, sh_half),
+                                                (center_x, py),
+                                                text_scale,
+                                                (stage_top, clip_y1),
+                                                (0, w),
+                                                pal.text,
+                                                alpha,
+                                                Some((shadow_col, 0.58)),
+                                            );
+                                        },
+                                    );
+                                }
+                                if !out_cur.is_empty() {
+                                    let py = center_y - ease * line_gap;
+                                    let target_a = if !lw.is_empty() && lw == out_cur {
+                                        0.34 * side_op_mul
+                                    } else {
+                                        0.0
+                                    };
+                                    let alpha = (0.86 * active_op * (1.0 - ease) + target_a * ease)
+                                        .clamp(0.0, 1.0);
+                                    with_cached_text_mask(
+                                        scratch,
+                                        state.font_lyric_side,
+                                        out_cur,
+                                        pad_x,
+                                        lyric_max_w,
+                                        DT_CENTER,
+                                        |e| {
+                                            let src_cx = e.text_left as f32 + e.text_w as f32 * 0.5;
+                                            composite_text_mask_premul_scaled_u8(
+                                                pixels,
+                                                (uw, uh),
+                                                &e.alpha,
+                                                (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                (src_cx, sh_half),
+                                                (center_x, py),
+                                                text_scale,
+                                                (stage_top, clip_y1),
+                                                (0, w),
+                                                pal.text,
+                                                alpha,
+                                                Some((shadow_col, 0.58)),
+                                            );
+                                        },
+                                    );
+                                }
+                            } else if !lw.is_empty() {
+                                let py = center_y - line_gap;
+                                let alpha = (0.34 * side_op_mul).clamp(0.0, 1.0);
+                                with_cached_text_mask(
+                                    scratch,
+                                    state.font_lyric_side,
+                                    lw,
+                                    pad_x,
+                                    lyric_max_w,
+                                    DT_CENTER,
+                                    |e| {
+                                        let src_cx = e.text_left as f32 + e.text_w as f32 * 0.5;
+                                        composite_text_mask_premul_scaled_u8(
+                                            pixels,
+                                            (uw, uh),
+                                            &e.alpha,
+                                            (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            (src_cx, sh_half),
+                                            (center_x, py),
+                                            text_scale,
+                                            (stage_top, clip_y1),
+                                            (0, w),
+                                            pal.text,
+                                            alpha,
+                                            Some((shadow_col, 0.58)),
+                                        );
+                                    },
+                                );
+                            }
+
+                            let shift = sc_t * line_gap;
+                            let enter = ease;
+
+                            if !cur.is_empty() {
+                                let pitch_lift = if state.settings.living_lyrics {
+                                    (state.viz_ai_fx.melody_pitch - 0.5) * 6.0 * scale_f * text_scale
+                                } else {
+                                    0.0
+                                };
+                                let drop_pop = if state.settings.living_lyrics {
+                                    (state.lyric_window.word_pulse * 4.5
+                                        + state.viz_ai_fx.drop * 2.0
+                                        + state.viz_ai_fx.kick_pulse * 2.0)
+                                        * scale_f
+                                        * text_scale
+                                } else {
+                                    0.0
+                                };
+                                let cy = center_y + shift
+                                    - 1.5 * scale_f * text_scale * enter
+                                    - pitch_lift
+                                    - drop_pop * 0.45;
+                                let enter_gain = (0.30 + 0.70 * enter).clamp(0.0, 1.0);
+                                with_cached_text_mask(
+                                    scratch,
+                                    state.font_lyric_active,
+                                    cur,
+                                    pad_x,
+                                    lyric_max_w,
+                                    DT_CENTER,
+                                    |e| {
+                                        let src_cx = e.text_left as f32 + e.text_w as f32 * 0.5;
+                                        if state.settings.living_lyrics
+                                            && !state.lyric_window.words_progress.is_empty()
+                                            && state.lyric_window.words_progress.len() <= 14
+                                        {
+                                            let chord_shift =
+                                                state.viz_ai_fx.chord_shift.sin() * 0.5 + 0.5;
+                                            let active_tint = lerp_rgb(
+                                                pal.accent,
+                                                pal.stop_c,
+                                                chord_shift * 0.45,
+                                            );
+                                            let total_chars: usize = state
+                                                .lyric_window
+                                                .words_progress
+                                                .iter()
+                                                .map(|(wd, _)| wd.chars().count().max(1) + 1)
+                                                .sum();
+                                            let word_cnt = state.lyric_window.words_progress.len();
+                                            let mut char_off = 0usize;
+                                            let total_f = total_chars.max(1) as f32;
+                                            let scaled_w = e.text_w as f32 * text_scale;
+                                            let scaled_left = center_x - scaled_w * 0.5;
+                                            for (wi, (wd, wp)) in
+                                                state.lyric_window.words_progress.iter().enumerate()
+                                            {
+                                                let w_chars = wd.chars().count().max(1) + 1;
+                                                let mut dx0 = (scaled_left
+                                                    + (char_off as f32 / total_f) * scaled_w)
+                                                    .round() as i32;
+                                                let mut dx1 = (scaled_left
+                                                    + ((char_off + w_chars) as f32 / total_f)
+                                                        * scaled_w)
+                                                    .round() as i32;
+                                                if wi == 0 {
+                                                    dx0 = (dx0 - 4).max(0);
+                                                }
+                                                if wi + 1 == word_cnt {
+                                                    dx1 = (dx1 + 4).min(w);
+                                                }
+                                                char_off += w_chars;
+                                                let is_active = wi
+                                                    == state.lyric_window.active_word_idx
+                                                    && *wp > 0.0
+                                                    && *wp < 1.0;
+                                                let bounce_scale =
+                                                    if state.lyric_window.has_word_timing {
+                                                        4.8
+                                                    } else {
+                                                        3.2
+                                                    };
+                                                let wy_off = if is_active {
+                                                    -(state.lyric_window.word_pulse
+                                                        * bounce_scale
+                                                        * scale_f
+                                                        * text_scale)
+                                                } else {
+                                                    0.0
+                                                };
+                                                let col = if is_active {
+                                                    lerp_rgb(
+                                                        active_tint,
+                                                        (255, 255, 255),
+                                                        0.35 + state.lyric_window.word_pulse * 0.35,
+                                                    )
+                                                } else if *wp >= 0.99 {
+                                                    lerp_rgb(pal.text, (255, 255, 255), 0.22)
+                                                } else {
+                                                    pal.text
+                                                };
+                                                let base_a = if is_active {
+                                                    1.0
+                                                } else if *wp >= 0.99 {
+                                                    0.86
+                                                } else {
+                                                    0.36
+                                                };
+                                                composite_text_mask_premul_scaled_u8(
+                                                    pixels,
+                                                    (uw, uh),
+                                                    &e.alpha,
+                                                    (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                    (src_cx, sh_half),
+                                                    (center_x, cy + wy_off),
+                                                    text_scale,
+                                                    (stage_top, clip_y1),
+                                                    (dx0, dx1),
+                                                    col,
+                                                    (base_a * enter_gain * active_op)
+                                                        .clamp(0.0, 1.0),
+                                                    Some((shadow_col, 0.68)),
+                                                );
+                                            }
+                                        } else {
+                                            composite_karaoke_mask_premul_scaled_u8(
+                                                pixels,
+                                                (uw, uh),
+                                                &e.alpha,
+                                                (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                (src_cx, sh_half),
+                                                (center_x, cy),
+                                                text_scale,
+                                                (stage_top, clip_y1),
+                                                e.text_w as f32,
+                                                state.lyric_window.progress,
+                                                enter_gain,
+                                                active_op,
+                                                scale_f,
+                                                pal,
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+
+                            if !nxt.is_empty() {
+                                let ny = center_y + line_gap + shift;
+                                let alpha = (0.34 * enter * side_op_mul).clamp(0.0, 1.0);
+                                with_cached_text_mask(
+                                    scratch,
+                                    state.font_lyric_side,
+                                    nxt,
+                                    pad_x,
+                                    lyric_max_w,
+                                    DT_CENTER,
+                                    |e| {
+                                        let src_cx = e.text_left as f32 + e.text_w as f32 * 0.5;
+                                        composite_text_mask_premul_scaled_u8(
+                                            pixels,
+                                            (uw, uh),
+                                            &e.alpha,
+                                            (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            (src_cx, sh_half),
+                                            (center_x, ny),
+                                            text_scale,
+                                            (stage_top, clip_y1),
+                                            (0, w),
+                                            pal.text,
+                                            alpha,
+                                            Some((shadow_col, 0.58)),
+                                        );
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                }
+            }
+
             if state.volume_hud_timer > 0.02 && state.vol_popup_anim <= 0.15 {
                 if let Some(scratch) = state.text_scratch.as_ref() {
                     let hud_a = (state.volume_hud_timer / 0.45).clamp(0.0, 1.0);
@@ -2708,6 +3199,366 @@ unsafe fn present_widget(hwnd: HWND) {
                 );
             }
             return;
+        }
+
+        // Liner-style upper dynamic karaoke lyrics (zero-GDI cached glyph masks)
+        if state.settings.show_lyrics && !is_collapsed_island && h >= scale(100, dpi) {
+            if let Some(scratch) = state.text_scratch.as_ref() {
+                let lw = state.lyric_window.prev.trim();
+                let cur = state.lyric_window.current.trim();
+                let nxt = state.lyric_window.next.trim();
+                let out_prev = state.lyric_out_prev.trim();
+                let out_cur = state.lyric_out_cur.trim();
+                let pad_x = scale(22, dpi);
+                let max_w = (w - pad_x * 2).max(20);
+                let stage_top = scale(38, dpi);
+                let compact = h < scale(165, dpi);
+                let stage_h = if compact {
+                    scale(34, dpi)
+                } else {
+                    ((h as f32 * 0.44).round() as i32).clamp(scale(84, dpi), scale(134, dpi))
+                };
+                let clip_y1 = (stage_top + stage_h).min(h - scale(10, dpi));
+                let raw_t = state.lyric_trans.clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - raw_t).powi(3);
+                let transitioning = raw_t < 0.995;
+
+                if cur.is_empty() && state.instrumental_fade > 0.05 && !compact {
+                    draw_instrumental_bloom(
+                        pixels,
+                        (uw, uh),
+                        (w as f32 * 0.5, stage_top as f32 + stage_h as f32 * 0.48),
+                        scale_f,
+                        state.analyzer.phase(),
+                        pal,
+                        state.instrumental_fade,
+                    );
+                }
+
+                if !cur.is_empty()
+                    || !nxt.is_empty()
+                    || (transitioning && (!out_cur.is_empty() || !out_prev.is_empty()))
+                {
+                    if compact {
+                        let cy = (stage_top + clip_y1) as f32 * 0.5;
+                        if transitioning && !out_cur.is_empty() {
+                            let oy = (cy - ease * 11.0 * scale_f).round() as i32 - scratch.h / 2;
+                            with_cached_text_mask(
+                                scratch,
+                                state.font_lyric_side,
+                                out_cur,
+                                pad_x,
+                                max_w,
+                                DT_CENTER,
+                                |e| {
+                                    composite_text_mask_u8(
+                                        pixels,
+                                        (uw, uh),
+                                        &e.alpha,
+                                        (e.x0, e.y0, e.crop_w, e.crop_h),
+                                        oy,
+                                        (stage_top, clip_y1),
+                                        (
+                                            (e.text_left - 2).max(0) as usize,
+                                            (e.text_left + e.text_w + 2).max(0) as usize,
+                                        ),
+                                        pal.text,
+                                        (1.0 - ease) * 0.85,
+                                        Some(pal.bg),
+                                    );
+                                },
+                            );
+                        }
+                        let dst_y0 =
+                            (cy + (1.0 - ease) * 11.0 * scale_f).round() as i32 - scratch.h / 2;
+                        if !cur.is_empty() {
+                            with_cached_text_mask(
+                                scratch,
+                                state.font_lyric_side,
+                                cur,
+                                pad_x,
+                                max_w,
+                                DT_CENTER,
+                                |e| {
+                                    composite_karaoke_mask_u8(
+                                        pixels,
+                                        (uw, uh),
+                                        &e.alpha,
+                                        (e.x0, e.y0, e.crop_w, e.crop_h),
+                                        dst_y0,
+                                        (stage_top, clip_y1),
+                                        (e.text_left as f32, e.text_w as f32),
+                                        state.lyric_window.progress,
+                                        ease,
+                                        scale_f,
+                                        pal,
+                                    );
+                                },
+                            );
+                        } else if !nxt.is_empty() {
+                            with_cached_text_mask(
+                                scratch,
+                                state.font_lyric_side,
+                                nxt,
+                                pad_x,
+                                max_w,
+                                DT_CENTER,
+                                |e| {
+                                    composite_text_mask_u8(
+                                        pixels,
+                                        (uw, uh),
+                                        &e.alpha,
+                                        (e.x0, e.y0, e.crop_w, e.crop_h),
+                                        dst_y0,
+                                        (stage_top, clip_y1),
+                                        (
+                                            (e.text_left - 2).max(0) as usize,
+                                            (e.text_left + e.text_w + 2).max(0) as usize,
+                                        ),
+                                        pal.text,
+                                        0.36 * ease,
+                                        Some(pal.bg),
+                                    );
+                                },
+                            );
+                        }
+                    } else {
+                        let center_y = stage_top as f32 + stage_h as f32 * 0.48;
+                        let line_gap = (31.0 * scale_f).min(stage_h as f32 * 0.34);
+                        let sc = 1.0 - ease;
+
+                        if transitioning {
+                            if !out_prev.is_empty() {
+                                let py = (center_y - line_gap - ease * line_gap).round() as i32;
+                                with_cached_text_mask(
+                                    scratch,
+                                    state.font_lyric_side,
+                                    out_prev,
+                                    pad_x,
+                                    max_w,
+                                    DT_CENTER,
+                                    |e| {
+                                        composite_text_mask_u8(
+                                            pixels,
+                                            (uw, uh),
+                                            &e.alpha,
+                                            (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            py - scratch.h / 2,
+                                            (stage_top, clip_y1),
+                                            (
+                                                (e.text_left - 2).max(0) as usize,
+                                                (e.text_left + e.text_w + 2).max(0) as usize,
+                                            ),
+                                            pal.text,
+                                            (0.28 * (1.0 - ease)).clamp(0.0, 1.0),
+                                            None,
+                                        );
+                                    },
+                                );
+                            }
+                            if !out_cur.is_empty() {
+                                let py = (center_y - ease * line_gap).round() as i32;
+                                let target_a = if !lw.is_empty() && lw == out_cur { 0.28 } else { 0.0 };
+                                let alpha = (0.86 * (1.0 - ease) + target_a * ease).clamp(0.0, 1.0);
+                                with_cached_text_mask(
+                                    scratch,
+                                    state.font_lyric_side,
+                                    out_cur,
+                                    pad_x,
+                                    max_w,
+                                    DT_CENTER,
+                                    |e| {
+                                        composite_text_mask_u8(
+                                            pixels,
+                                            (uw, uh),
+                                            &e.alpha,
+                                            (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            py - scratch.h / 2,
+                                            (stage_top, clip_y1),
+                                            (
+                                                (e.text_left - 2).max(0) as usize,
+                                                (e.text_left + e.text_w + 2).max(0) as usize,
+                                            ),
+                                            pal.text,
+                                            alpha,
+                                            None,
+                                        );
+                                    },
+                                );
+                            }
+                        } else if !lw.is_empty() {
+                            let py = (center_y - line_gap).round() as i32;
+                            with_cached_text_mask(
+                                scratch,
+                                state.font_lyric_side,
+                                lw,
+                                pad_x,
+                                max_w,
+                                DT_CENTER,
+                                |e| {
+                                    composite_text_mask_u8(
+                                        pixels,
+                                        (uw, uh),
+                                        &e.alpha,
+                                        (e.x0, e.y0, e.crop_w, e.crop_h),
+                                        py - scratch.h / 2,
+                                        (stage_top, clip_y1),
+                                        (
+                                            (e.text_left - 2).max(0) as usize,
+                                            (e.text_left + e.text_w + 2).max(0) as usize,
+                                        ),
+                                        pal.text,
+                                        0.28,
+                                        None,
+                                    );
+                                },
+                            );
+                        }
+
+                        let shift = sc * line_gap;
+                        let enter = ease;
+
+                        if !cur.is_empty() {
+                            let pitch_lift = if state.settings.living_lyrics {
+                                (state.viz_ai_fx.melody_pitch - 0.5) * 6.0 * scale_f
+                            } else {
+                                0.0
+                            };
+                            let drop_pop = if state.settings.living_lyrics {
+                                (state.lyric_window.word_pulse * 4.5
+                                    + state.viz_ai_fx.drop * 2.0
+                                    + state.viz_ai_fx.kick_pulse * 2.0)
+                                    * scale_f
+                            } else {
+                                0.0
+                            };
+                            let cy = (center_y + shift - 1.5 * scale_f * enter - pitch_lift - drop_pop * 0.45).round() as i32;
+                            let enter_gain = (0.30 + 0.70 * enter).clamp(0.0, 1.0);
+                            with_cached_text_mask(
+                                scratch,
+                                state.font_lyric_active,
+                                cur,
+                                pad_x,
+                                max_w,
+                                DT_CENTER,
+                                |e| {
+                                    let tl = e.text_left;
+                                    let tw = e.text_w;
+                                    if state.settings.living_lyrics
+                                        && !state.lyric_window.words_progress.is_empty()
+                                        && state.lyric_window.words_progress.len() <= 14
+                                    {
+                                        let chord_shift = state.viz_ai_fx.chord_shift.sin() * 0.5 + 0.5;
+                                        let active_tint = lerp_rgb(pal.accent, pal.stop_c, chord_shift * 0.45);
+                                        let total_chars: usize = state
+                                            .lyric_window
+                                            .words_progress
+                                            .iter()
+                                            .map(|(wd, _)| wd.chars().count().max(1) + 1)
+                                            .sum();
+                                        let mut char_off = 0usize;
+                                        let total_f = total_chars.max(1) as f32;
+                                        for (wi, (wd, wp)) in
+                                            state.lyric_window.words_progress.iter().enumerate()
+                                        {
+                                            let w_chars = wd.chars().count().max(1) + 1;
+                                            let x0 = (tl as f32 + (char_off as f32 / total_f) * tw as f32)
+                                                .floor() as i32;
+                                            let x1 = (tl as f32
+                                                + ((char_off + w_chars) as f32 / total_f) * tw as f32)
+                                                .ceil() as i32;
+                                            char_off += w_chars;
+                                            let is_active = wi == state.lyric_window.active_word_idx
+                                                && *wp > 0.0
+                                                && *wp < 1.0;
+                                            let bounce_scale = if state.lyric_window.has_word_timing {
+                                                4.8
+                                            } else {
+                                                3.2
+                                            };
+                                            let wy_off = if is_active {
+                                                -(state.lyric_window.word_pulse * bounce_scale * scale_f).round() as i32
+                                            } else {
+                                                0
+                                            };
+                                            let col = if is_active {
+                                                lerp_rgb(active_tint, (255, 255, 255), 0.35 + state.lyric_window.word_pulse * 0.35)
+                                            } else if *wp >= 0.99 {
+                                                lerp_rgb(pal.text, (255, 255, 255), 0.22)
+                                            } else {
+                                                pal.text
+                                            };
+                                            let base_a = if is_active {
+                                                1.0
+                                            } else if *wp >= 0.99 {
+                                                0.86
+                                            } else {
+                                                0.34
+                                            };
+                                            composite_text_mask_u8(
+                                                pixels,
+                                                (uw, uh),
+                                                &e.alpha,
+                                                (e.x0, e.y0, e.crop_w, e.crop_h),
+                                                cy - scratch.h / 2 + wy_off,
+                                                (stage_top, clip_y1),
+                                                (x0.max(0) as usize, x1.max(0) as usize),
+                                                col,
+                                                (base_a * enter_gain).clamp(0.0, 1.0),
+                                                Some(pal.bg),
+                                            );
+                                        }
+                                    } else {
+                                        composite_karaoke_mask_u8(
+                                            pixels,
+                                            (uw, uh),
+                                            &e.alpha,
+                                            (e.x0, e.y0, e.crop_w, e.crop_h),
+                                            cy - scratch.h / 2,
+                                            (stage_top, clip_y1),
+                                            (tl as f32, tw as f32),
+                                            state.lyric_window.progress,
+                                            enter_gain,
+                                            scale_f,
+                                            pal,
+                                        );
+                                    }
+                                },
+                            );
+                        }
+
+                        if !nxt.is_empty() {
+                            let ny = (center_y + line_gap + shift).round() as i32;
+                            let alpha = (0.30 * enter).clamp(0.0, 1.0);
+                            with_cached_text_mask(
+                                scratch,
+                                state.font_lyric_side,
+                                nxt,
+                                pad_x,
+                                max_w,
+                                DT_CENTER,
+                                |e| {
+                                    composite_text_mask_u8(
+                                        pixels,
+                                        (uw, uh),
+                                        &e.alpha,
+                                        (e.x0, e.y0, e.crop_w, e.crop_h),
+                                        ny - scratch.h / 2,
+                                        (stage_top, clip_y1),
+                                        (
+                                            (e.text_left - 2).max(0) as usize,
+                                            (e.text_left + e.text_w + 2).max(0) as usize,
+                                        ),
+                                        pal.text,
+                                        alpha,
+                                        None,
+                                    );
+                                },
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // Interactive seek bar hover timestamp tooltip (cached glyph mask)
@@ -3268,11 +4119,55 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             state.last_mir_enabled = mir_needed;
             state.audio.set_mir_enabled(mir_needed);
         }
+        let edge_subs_ok = !is_edge_now || state.settings.edge_show_subtitles;
+        let show_lyrics_now = state.settings.show_lyrics && !is_coll_now && edge_subs_ok;
+        let fetch_lyrics =
+            mir_needed && (show_lyrics_now || state.settings.music_ai.lrclib_structure);
+        state.lyrics.update_track(
+            &state.media_info.artist,
+            &state.media_info.title,
+            state.media_info.duration_ms,
+            fetch_lyrics,
+        );
+        if fetch_lyrics {
+            if let Some(new_struct) = state.lyrics.structure_if_changed(&mut state.cached_lyric_rev)
+            {
+                state.cached_lyric_struct = new_struct;
+            }
+        }
+        let prev_lyric_line = state.lyric_window.line_id;
+        if show_lyrics_now {
+            let next_win = state.lyrics.current_window(
+                state.media_info.estimated_position_ms(),
+                state.media_info.duration_ms,
+                state
+                    .settings
+                    .effective_lyrics_offset_ms(&state.media_info.app_name),
+            );
+            if next_win.line_id != state.lyric_window.line_id {
+                state.lyric_out_prev = std::mem::take(&mut state.lyric_window.prev);
+                state.lyric_out_cur = std::mem::take(&mut state.lyric_window.current);
+                state.lyric_trans = 0.0;
+            }
+            state.lyric_trans = (state.lyric_trans + dt / 0.42).min(1.0);
+            if state.lyric_trans >= 0.995 {
+                state.lyric_out_prev.clear();
+                state.lyric_out_cur.clear();
+            }
+            state.lyric_window = next_win;
+        } else {
+            state.lyric_window = LyricsWindow::default();
+            state.lyric_out_prev.clear();
+            state.lyric_out_cur.clear();
+            state.lyric_trans = 1.0;
+        }
+        let lyric_changed = state.lyric_window.line_id != prev_lyric_line;
 
         state.analyzer.update(&state.samples, sr, dt, active);
         let media_paused = !state.media_info.is_playing
             && (!state.media_info.app_name.is_empty() || !state.media_info.title.is_empty());
         let meme_audio = active && !media_paused;
+        let inst_target: f32;
         if mir_needed {
             let pos_ms = state.media_info.estimated_position_ms();
             let mut track_changed = false;
@@ -3308,7 +4203,8 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             state.last_mir_pos_ms = pos_ms;
             let mir_lightweight = is_edge_now
                 && !state.settings.joker_mode
-                && !state.settings.dancer_mode;
+                && !state.settings.dancer_mode
+                && !(show_lyrics_now && state.settings.living_lyrics);
             state.music_ai.set_lightweight(mir_lightweight);
 
             let target_pid = if state.settings.music_ai.process_loopback
@@ -3333,9 +4229,20 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             };
             if track_changed || now.duration_since(state.last_guidance_at).as_millis() >= 250 {
                 state.last_guidance_at = now;
-                state.cached_guidance = state
-                    .track_memory
-                    .build_guidance(track_key, &state.settings.music_ai);
+                let lyric_opt = if state.settings.music_ai.lrclib_structure
+                    && state.cached_lyric_struct.has_synced
+                    && state.cached_lyric_struct.track_key == *track_key
+                {
+                    Some(&state.cached_lyric_struct)
+                } else {
+                    None
+                };
+                state.cached_guidance = state.track_memory.build_guidance(
+                    track_key,
+                    pos_ms,
+                    lyric_opt,
+                    &state.settings.music_ai,
+                );
             }
             state.music_ai.set_guidance(state.cached_guidance);
             // Treat active music-player sessions as music even when process_loopback is paused in fullscreen
@@ -3408,6 +4315,21 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             state.viz_ai_fx.track_pos_ms = pos_ms;
             state.viz_ai_fx.track_dur_ms = state.media_info.duration_ms;
 
+            // Smooth Instrumental Bloom fade during LRCLIB instrumental gaps (parts early before vocal return)
+            let gap_closing = telemetry
+                .instrumental_eta_sec
+                .is_some_and(|e| e <= 0.8);
+            inst_target = if telemetry.in_instrumental
+                && show_lyrics_now
+                && state.settings.living_lyrics
+                && !gap_closing
+            {
+                1.0
+            } else {
+                0.0
+            };
+            state.instrumental_fade += (inst_target - state.instrumental_fade) * (1.0 - (-4.0 * dt).exp());
+
             // Simple 15-second sequential Auto timer (pauses in silence, no music analysis)
             if state.settings.adaptive_mood && active {
                 state.auto_timer_sec += dt;
@@ -3459,6 +4381,9 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                     }
                 }
             }
+        } else {
+            inst_target = 0.0;
+            state.instrumental_fade = 0.0;
         }
 
         let mut target_edge_h = state.edge_aura_h;
@@ -3472,7 +4397,9 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
                         let edge_bounds = if state.fs_active { emon_rc } else { ework };
                         let base_h = state.settings.edge_height_px as i32;
                         let rib_max_h = edge_aura_ribbon_max_h(dpi).max(scale(base_h, dpi));
-                        let win_h = edge_aura_total_height(base_h, dpi);
+                        let subs_active =
+                            state.settings.edge_show_subtitles && state.settings.show_lyrics;
+                        let win_h = edge_aura_total_height(base_h, subs_active, dpi);
                         let target_h = if state.hovered {
                             rib_max_h as f32
                         } else {
@@ -3661,6 +4588,11 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             || state.volume_hud_timer > 0.01
             || state.adaptive_crossfade.is_some()
             || (tl_hov_target - state.timeline_hover).abs() > 0.005
+            || state.lyric_trans < 0.995
+            || (show_lyrics_now
+                && state.media_info.is_playing
+                && !state.lyric_window.current.is_empty())
+            || (inst_target - state.instrumental_fade).abs() > 0.005
             || (is_edge_now && (state.edge_aura_h - target_edge_h).abs() > 0.6)
             || (state.settings.window_form == WindowForm::DynamicIsland
                 && (state.island_expand - target_island_exp).abs() > 0.005)
@@ -3671,7 +4603,8 @@ fn tick_frame(hwnd: HWND, frame_due: bool) -> f32 {
             || media_changed
             || cover_changed
             || vol_changed
-            || pos_sec_changed;
+            || pos_sec_changed
+            || lyric_changed;
         let draw_now = immediate || (animating && frame_due);
         if draw_now {
             state.last_present = now;
@@ -3922,17 +4855,26 @@ unsafe extern "system" fn wnd_proc(
             };
             let new_fonts = (
                 create_font(13, FW_SEMIBOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
+                create_font(22, FW_BOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
+                create_font(15, FW_SEMIBOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
                 create_font_face("Cascadia Mono", 11, FW_SEMIBOLD as i32, new_dpi, ANTIALIASED_QUALITY as u32),
             );
             with_state(|s| {
-                let old_fonts = [s.font_title, s.font_mono];
+                let old_fonts = [
+                    s.font_title,
+                    s.font_lyric_active,
+                    s.font_lyric_side,
+                    s.font_mono,
+                ];
                 for f in old_fonts {
                     if !f.is_null() {
                         DeleteObject(f);
                     }
                 }
                 s.font_title = new_fonts.0;
-                s.font_mono = new_fonts.1;
+                s.font_lyric_active = new_fonts.1;
+                s.font_lyric_side = new_fonts.2;
+                s.font_mono = new_fonts.3;
                 if let Some(surf) = s.surface.take() {
                     surf.destroy();
                 }
@@ -4689,9 +5631,16 @@ unsafe extern "system" fn wnd_proc(
                     scratch.destroy();
                 }
                 let icon = s.tray_icon;
-                let fonts = [s.font_title, s.font_mono];
+                let fonts = [
+                    s.font_title,
+                    s.font_lyric_active,
+                    s.font_lyric_side,
+                    s.font_mono,
+                ];
                 s.tray_icon = ptr::null_mut();
                 s.font_title = ptr::null_mut();
+                s.font_lyric_active = ptr::null_mut();
+                s.font_lyric_side = ptr::null_mut();
                 s.font_mono = ptr::null_mut();
                 (icon, fonts)
             });
@@ -4839,6 +5788,8 @@ pub fn run() {
 
         SetWindowPos(hwnd, ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         let font_title = create_font(13, FW_SEMIBOLD as i32, dpi, ANTIALIASED_QUALITY as u32);
+        let font_lyric_active = create_font(22, FW_BOLD as i32, dpi, ANTIALIASED_QUALITY as u32);
+        let font_lyric_side = create_font(15, FW_SEMIBOLD as i32, dpi, ANTIALIASED_QUALITY as u32);
         let font_mono = create_font_face("Cascadia Mono", 11, FW_SEMIBOLD as i32, dpi, ANTIALIASED_QUALITY as u32);
         let tray_icon = create_tray_icon();
 
@@ -4850,6 +5801,8 @@ pub fn run() {
             s.win_h = h;
             s.tray_icon = tray_icon;
             s.font_title = font_title;
+            s.font_lyric_active = font_lyric_active;
+            s.font_lyric_side = font_lyric_side;
             s.font_mono = font_mono;
         });
 
@@ -5036,13 +5989,19 @@ mod tests {
     }
 
     #[test]
-    fn edge_aura_height_matches_ribbon_without_subtitle_stage() {
+    fn edge_aura_subtitle_stage_never_captures_hover_or_wheel() {
         for dpi in [96, 120, 144] {
-            let h_rib = edge_aura_total_height(30, dpi);
-            assert!(h_rib >= scale(30, dpi));
-            let hit_unhovered = edge_aura_hit_top_y(h_rib, 0.0, 30, dpi);
-            let hit_hovered = edge_aura_hit_top_y(h_rib, 1.0, 30, dpi);
-            assert!(hit_hovered <= hit_unhovered);
+            let h_no_sub = edge_aura_total_height(30, false, dpi);
+            let h_sub = edge_aura_total_height(30, true, dpi);
+            assert!(h_sub > h_no_sub + scale(80, dpi));
+
+            let hit_unhovered = edge_aura_hit_top_y(h_sub, 0.0, 30, dpi);
+            let hit_hovered = edge_aura_hit_top_y(h_sub, 1.0, 30, dpi);
+            // Subtitle area (upper half of window) is strictly above hit_top in both states
+            assert!(hit_unhovered > h_sub - scale(40, dpi));
+            assert!(hit_hovered > h_sub - scale(80, dpi));
+            assert!(hit_hovered < hit_unhovered);
+            assert!(scale(40, dpi) < hit_hovered);
         }
     }
 

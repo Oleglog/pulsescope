@@ -15,8 +15,9 @@ pub(super) fn base_h_for_tab(_tab: usize) -> i32 {
     BASE_H
 }
 
-pub(super) const TAB_COUNT: usize = 6;
+pub(super) const TAB_COUNT: usize = 7;
 pub(super) const HEROES_PER_PAGE: usize = 6;
+pub(super) const MAX_OFFSET_CHIPS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum HoverTarget {
@@ -40,6 +41,10 @@ pub(super) enum HoverTarget {
     DancerPageNext,
     DancerHeroRow(usize),
     DancerHeroDel(usize),
+    OffsetBox,
+    OffsetChip(usize),
+    LyricsClearCacheBtn,
+    EdgeGotoBtn,
     Form(usize),
     ResetIslandBtn,
     EdgePreset(usize),
@@ -74,6 +79,8 @@ pub(super) struct VisibleFlags {
     pub(super) dancer_rows_vis: usize,
     pub(super) dancer_custom_start: usize,
     pub(super) dancer_has_pages: bool,
+    pub(super) lyrics_on: bool,
+    pub(super) offset_chips_vis: usize,
     pub(super) form: WindowForm,
     pub(super) update_ready: bool,
     pub(super) uiaccess_active: bool,
@@ -190,6 +197,30 @@ pub(super) fn hit_hover(
             }
         }
         3 => {
+            if lay.tog_lyrics.contains(x, y) {
+                return HoverTarget::Toggle(4);
+            }
+            if vis.lyrics_on {
+                if lay.tog_living_lyrics.contains(x, y) {
+                    return HoverTarget::Toggle(15);
+                }
+                if lay.offset_box.contains(x, y) {
+                    return HoverTarget::OffsetBox;
+                }
+                for (i, r) in lay.offset_chips.iter().take(vis.offset_chips_vis).enumerate() {
+                    if r.contains(x, y) {
+                        return HoverTarget::OffsetChip(i);
+                    }
+                }
+                if lay.lyrics_clear_cache_btn.contains(x, y) {
+                    return HoverTarget::LyricsClearCacheBtn;
+                }
+            }
+            if lay.edge_goto_btn.contains(x, y) {
+                return HoverTarget::EdgeGotoBtn;
+            }
+        }
+        4 => {
             for (i, r) in lay.source_presets.iter().enumerate() {
                 if r.contains(x, y) {
                     return HoverTarget::SourcePreset(i);
@@ -249,12 +280,15 @@ pub(super) fn hit_hover(
                 if lay.edge_h_slider.contains(x, y) {
                     return HoverTarget::EdgeHeightSlider;
                 }
+                if lay.tog_edge_subtitles.contains(x, y) {
+                    return HoverTarget::Toggle(22);
+                }
                 if lay.edge_mon_box.contains(x, y) {
                     return HoverTarget::EdgeMonBox;
                 }
             }
         }
-        4 => {
+        5 => {
             if lay.tog_hk_global.contains(x, y) {
                 return HoverTarget::Toggle(19);
             }
@@ -389,7 +423,20 @@ pub(super) struct TabLayout {
     pub(super) dancer_status_rc: BoxRc,
     pub(super) heroes_tip_card: BoxRc,
     pub(super) dpi: i32,
-    // Tab 3: Window & Forms (2-column Bento top + full-width spatial/EdgeAura bottom)
+    // Tab 3: Lyrics (LRCLIB only — no speech/STT)
+    pub(super) lyrics_card: BoxRc,
+    pub(super) tog_lyrics: BoxRc,
+    pub(super) lyrics_desc_rc: BoxRc,
+    pub(super) tog_living_lyrics: BoxRc,
+    pub(super) offset_box: BoxRc,
+    pub(super) offset_minus: BoxRc,
+    pub(super) offset_plus: BoxRc,
+    pub(super) offset_chips: [BoxRc; MAX_OFFSET_CHIPS],
+    pub(super) lyrics_status_rc: BoxRc,
+    pub(super) lyrics_clear_cache_btn: BoxRc,
+    pub(super) edge_sub_card: BoxRc,
+    pub(super) edge_goto_btn: BoxRc,
+    // Tab 4: Window & Forms (2-column Bento top + full-width spatial/EdgeAura bottom)
     pub(super) source_card: BoxRc,
     pub(super) source_presets: [BoxRc; 3],
     pub(super) source_box: BoxRc,
@@ -419,8 +466,9 @@ pub(super) struct TabLayout {
     pub(super) edge_int_slider: BoxRc,
     pub(super) edge_h_lbl_rc: BoxRc,
     pub(super) edge_h_slider: BoxRc,
+    pub(super) tog_edge_subtitles: BoxRc,
     pub(super) edge_mon_box: BoxRc,
-    // Tab 4: Hotkeys
+    // Tab 5: Hotkeys
     pub(super) hk_top_card: BoxRc,
     pub(super) tog_hk_global: BoxRc,
     pub(super) tog_hk_fs: BoxRc,
@@ -431,7 +479,7 @@ pub(super) struct TabLayout {
     pub(super) hk_rows: [BoxRc; 10],
     pub(super) hk_reset_btn: BoxRc,
     pub(super) hk_hint_rc: BoxRc,
-    // Tab 5: Updates & Backup
+    // Tab 6: Updates & Backup
     pub(super) update_card: BoxRc,
     pub(super) update_ver_rc: BoxRc,
     pub(super) update_status_rc: BoxRc,
@@ -622,7 +670,31 @@ impl TabLayout {
         let dancer_status_rc = BoxRc { l: mx, t: dancer_list_rows[5].b + s(4), r: mr, b: dancer_card.b - s(4) };
         let heroes_tip_card = BoxRc { l: pad, t: dancer_card.b + s(10), r: pad + inner, b: dancer_card.b + s(10) + tip_h };
 
-        // Tab 3: Window & Forms — 2-column Bento top + full-width spatial/EdgeAura card bottom
+        // Tab 3: Lyrics (LRCLIB synced lyrics + per-app offset chips + EdgeAura pointer — no STT/AI)
+        let lyrics_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(214) };
+        let tog_lyrics = BoxRc { l: mx, t: lyrics_card.t + s(26), r: mr, b: lyrics_card.t + s(50) };
+        let lyrics_desc_rc = BoxRc { l: mx, t: tog_lyrics.b + s(2), r: mr, b: tog_lyrics.b + s(18) };
+        let tog_living_lyrics = BoxRc { l: mx, t: lyrics_desc_rc.b + s(6), r: mr, b: lyrics_desc_rc.b + s(30) };
+        let offset_box = BoxRc { l: mx, t: tog_living_lyrics.b + s(8), r: mr, b: tog_living_lyrics.b + s(38) };
+        let oaw = s(34);
+        let offset_minus = BoxRc { l: offset_box.l, t: offset_box.t, r: offset_box.l + oaw, b: offset_box.b };
+        let offset_plus = BoxRc { l: offset_box.r - oaw, t: offset_box.t, r: offset_box.r, b: offset_box.b };
+        let ochy = offset_box.b + s(8);
+        let ocw = (m_inner - gap * 2) / 3;
+        let offset_chips = std::array::from_fn(|i| {
+            let l = mx + i as i32 * (ocw + gap);
+            let r = if i == 2 { mr } else { l + ocw };
+            BoxRc { l, t: ochy, r, b: ochy + s(24) }
+        });
+        let lst_y = offset_chips[0].b + s(8);
+        let clr_w = s(118);
+        let lyrics_status_rc = BoxRc { l: mx, t: lst_y, r: mr - clr_w - gap, b: lst_y + s(24) };
+        let lyrics_clear_cache_btn = BoxRc { l: mr - clr_w, t: lst_y, r: mr, b: lst_y + s(24) };
+
+        let edge_sub_card = BoxRc { l: pad, t: lyrics_card.b + s(12), r: pad + inner, b: lyrics_card.b + s(62) };
+        let edge_goto_btn = BoxRc { l: mx, t: edge_sub_card.t + s(9), r: mr, b: edge_sub_card.b - s(9) };
+
+        // Tab 4: Window & Forms — 2-column Bento top + full-width spatial/EdgeAura bottom
         let col_gap = s(12);
         let col_w = (inner - col_gap) / 2;
         let c0_l = pad;
@@ -707,9 +779,10 @@ impl TabLayout {
         let edge_h_lbl_rc = BoxRc { l: mx + hw + gap, t: sl_lbl_y, r: mr, b: sl_lbl_y + s(16) };
         let edge_h_slider = BoxRc { l: mx + hw + gap, t: edge_h_lbl_rc.b + s(2), r: mr, b: edge_h_lbl_rc.b + s(22) };
         let eb_y = edge_int_slider.b + s(8);
-        let edge_mon_box = BoxRc { l: mx, t: eb_y, r: mr, b: eb_y + s(28) };
+        let tog_edge_subtitles = BoxRc { l: mx, t: eb_y, r: mx + hw, b: eb_y + s(28) };
+        let edge_mon_box = BoxRc { l: mx + hw + gap, t: eb_y, r: mr, b: eb_y + s(28) };
 
-        // Tab 4: Hotkeys — rows stretch gently when window is taller
+        // Tab 5: Hotkeys — rows stretch gently when window is taller
         let hk_top_card = BoxRc { l: pad, t: top, r: pad + inner, b: top + s(114) };
         let tog_hk_global = BoxRc { l: mx, t: hk_top_card.t + s(26), r: mr, b: hk_top_card.t + s(50) };
         let tog_hk_fs = BoxRc { l: mx, t: tog_hk_global.b + s(4), r: mr, b: tog_hk_global.b + s(28) };
@@ -739,7 +812,7 @@ impl TabLayout {
         let hk_reset_btn = BoxRc { l: pad, t: hk_list_card.b + s(10), r: pad + inner, b: hk_list_card.b + s(42) };
         let hk_hint_rc = BoxRc { l: pad, t: hk_reset_btn.b + s(6), r: pad + inner, b: hk_reset_btn.b + s(28) };
 
-        // Tab 5: Updates & Backup — release notes box expands to fill extra height
+        // Tab 6: Updates & Backup — release notes box expands to fill extra height
         let backup_h = s(124);
         let upd_fixed_after = s(36) + backup_h;
         let upd_card_h = (h - top - upd_fixed_after - bottom_pad).clamp(s(280), s(520));
@@ -811,6 +884,18 @@ impl TabLayout {
             dancer_status_rc,
             heroes_tip_card,
             dpi,
+            lyrics_card,
+            tog_lyrics,
+            lyrics_desc_rc,
+            tog_living_lyrics,
+            offset_box,
+            offset_minus,
+            offset_plus,
+            offset_chips,
+            lyrics_status_rc,
+            lyrics_clear_cache_btn,
+            edge_sub_card,
+            edge_goto_btn,
             source_card,
             source_presets,
             source_box,
@@ -840,6 +925,7 @@ impl TabLayout {
             edge_int_slider,
             edge_h_lbl_rc,
             edge_h_slider,
+            tog_edge_subtitles,
             edge_mon_box,
             hk_top_card,
             tog_hk_global,
