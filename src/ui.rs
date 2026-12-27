@@ -6504,7 +6504,7 @@ mod tests {
             let hit_hovered = edge_aura_hit_top_y(h_sub, 1.0, 30, dpi);
             // Subtitle area (upper half of window) is strictly above hit_top in both states
             assert!(hit_unhovered > h_sub - scale(40, dpi));
-            assert!(hit_hovered > h_sub - scale(80, dpi));
+            assert!(hit_hovered > h_sub - (edge_aura_ribbon_max_h(dpi) + scale(12, dpi)));
             assert!(hit_hovered < hit_unhovered);
             assert!(scale(40, dpi) < hit_hovered);
         }
