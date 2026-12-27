@@ -266,21 +266,12 @@ fn ease_window(t: f32, start: f32, end: f32) -> f32 {
     clamp01((t - start) / (end - start))
 }
 
-/// Normalized underdamped spring curve (`f(0) = 0`, `f(1) = 1`, crisp ~5-7% elastic overshoot).
+/// Smooth elastic overshoot curve (`f(0) = 0`, `f(1) = 1`, crisp ~4-5% settle around `t = 0.7`).
 #[inline]
-fn spring_settle(t: f32, freq: f32, decay: f32) -> f32 {
+fn ease_out_back(t: f32, overshoot: f32) -> f32 {
     let t = clamp01(t);
-    if t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let raw = |u: f32| {
-        1.0 - (-decay * u).exp() * ((freq * u).cos() + (decay / freq) * (freq * u).sin())
-    };
-    let end = raw(1.0).max(1e-4);
-    raw(t) / end
+    let u = t - 1.0;
+    1.0 + (overshoot + 1.0) * u * u * u + overshoot * u * u
 }
 
 /// Polynomial smooth minimum (Inigo Quilez) creating liquid metaball bridges between two SDFs.
@@ -473,8 +464,8 @@ fn sample_morph_scene(
                 (a, None, 0.0, Some((cx, w * 0.5, wave_s)), flare)
             } else {
                 let lp = ease_window(t, gather_t, 1.0);
-                let sp = spring_settle(lp, 6.4, 5.4);
-                let pos_t = sp.clamp(0.0, 1.06);
+                let pos_t = ease_in_out_cubic(lp);
+                let sp = ease_out_back(lp, 1.15);
                 let cx = quad_bezier(core_x, arc_x, dst.cx(), pos_t);
                 let cy = quad_bezier(core_y, arc_y, dst.cy(), pos_t);
                 let stretch = (PI * lp).sin().max(0.0);
@@ -484,7 +475,7 @@ fn sample_morph_scene(
                 let a = FormRect::from_center(cx, cy, w, h, r);
 
                 // Trailing droplet chasing the ascending core and snapping back in via smin.
-                let lag = ease_in_out_cubic(ease_window(lp, 0.06, 0.84));
+                let lag = ease_in_out_cubic(ease_window(lp, 0.10, 0.92));
                 let bcx = quad_bezier(core_x, arc_x, dst.cx(), lag * 0.96);
                 let bcy = quad_bezier(core_y, arc_y, dst.cy(), lag * 0.96);
                 let b_env = (PI * lp).sin().max(0.0);
@@ -534,16 +525,16 @@ fn sample_morph_scene(
         (WindowForm::Card, WindowForm::DynamicIsland)
         | (WindowForm::DynamicIsland, WindowForm::Card) => {
             let to_island = to == WindowForm::DynamicIsland;
-            let arc_mag = if to_island { 88.0 } else { 72.0 };
+            let arc_mag = if to_island { 112.0 } else { 96.0 };
             let arc_x = lerp(src.cx(), dst.cx(), 0.5) + dir * arc_mag;
-            let arc_y = lerp(src.cy(), dst.cy(), 0.5) - if to_island { 36.0 } else { -24.0 };
+            let arc_y = lerp(src.cy(), dst.cy(), 0.5) - if to_island { 42.0 } else { -28.0 };
 
-            let sp_pos = spring_settle(t, 6.2, 5.5);
-            let sp_w = spring_settle(ease_window(t, if to_island { 0.0 } else { 0.08 }, 1.0), 6.5, 5.6);
-            let sp_h = spring_settle(ease_window(t, if to_island { 0.06 } else { 0.0 }, 1.0), 6.1, 5.4);
+            let pos_t = ease_in_out_cubic(t);
+            let sp_w = ease_out_back(ease_window(t, if to_island { 0.0 } else { 0.08 }, 1.0), 1.12);
+            let sp_h = ease_out_back(ease_window(t, if to_island { 0.06 } else { 0.0 }, 1.0), 1.12);
 
-            let cx = quad_bezier(src.cx(), arc_x, dst.cx(), sp_pos.clamp(0.0, 1.05));
-            let cy = quad_bezier(src.cy(), arc_y, dst.cy(), sp_pos.clamp(0.0, 1.05));
+            let cx = quad_bezier(src.cx(), arc_x, dst.cx(), pos_t);
+            let cy = quad_bezier(src.cy(), arc_y, dst.cy(), pos_t);
             let stretch = (PI * t).sin().max(0.0);
             let w = lerp(src.w, dst.w, sp_w) * (1.0 - stretch * if to_island { 0.14 } else { 0.08 });
             let h = lerp(src.h, dst.h, sp_h) * (1.0 + stretch * if to_island { 0.16 } else { 0.12 });
@@ -551,7 +542,7 @@ fn sample_morph_scene(
             let body_a = FormRect::from_center(cx, cy, w, h, r);
 
             // Trailing liquid droplet chases `body_a` and snaps into it via `smin`.
-            let lag_p = ease_in_out_cubic(ease_window(t, 0.08, 0.88));
+            let lag_p = ease_in_out_cubic(ease_window(t, 0.12, 0.94));
             let bcx = quad_bezier(src.cx(), arc_x, dst.cx(), lag_p);
             let bcy = quad_bezier(src.cy(), arc_y, dst.cy(), lag_p);
             let b_env = (PI * t).sin().max(0.0);
