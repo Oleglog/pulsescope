@@ -882,7 +882,7 @@ pub fn set_window_form(form: WindowForm) {
     let hwnd = main_hwnd();
     let dpi = DPI_CELL.with(Cell::get);
     let scale_f = dpi.max(72) as f32 / 96.0;
-    let glow_pad = (26.0 * scale_f).ceil() as i32;
+    let glow_pad = (3.0 * scale_f).ceil() as i32;
     let (_, mon_w) = monitor_work_and_width(hwnd);
     with_state(|s| {
         let prev_form = s.settings.window_form;
@@ -946,8 +946,7 @@ pub fn set_window_form(form: WindowForm) {
         }
         s.morph_canvas_clean = false;
         s.form_morph = if let Some(from) = snap {
-            compute_morph_union_for_pair(prev_form, form, from.rect, to_rect, glow_pad).map(
-                |union_rc| FormMorph {
+            compute_morph_union(from.rect, to_rect, glow_pad).map(|union_rc| FormMorph {
                 from_form: prev_form,
                 to_form: form,
                 from_rect: from.rect,
@@ -2937,6 +2936,31 @@ unsafe fn present_widget(hwnd: HWND) {
             return;
         }
 
+        // Fast morph path: reuse the already-rendered target `state.surface` instead of
+        // re-running FFT, lyrics, dancers, and overlay rendering on every transition frame.
+        if state.form_morph.is_some()
+            && state.morph_canvas_clean
+            && state.surface.as_ref().is_some_and(|s| s.w == w && s.h == h)
+        {
+            let is_edge = state.settings.window_form == WindowForm::EdgeAura;
+            let src_crop = if is_edge {
+                let uh = h as usize;
+                let rib_h = (state.edge_aura_h.round() as usize).clamp(12, uh);
+                (uh - rib_h, rib_h)
+            } else {
+                (0, h as usize)
+            };
+            let eff_custom = if state.settings.palette == PaletteKind::Cover {
+                state.cover_colors_smooth()
+            } else {
+                CustomColors::default()
+            };
+            let pal = state.settings.palette.colors_with_custom(eff_custom);
+            if present_morph_composite(hwnd, screen_dc, state, src_crop, is_edge, pal) {
+                return;
+            }
+        }
+
         let needs_new = state
             .surface
             .as_ref()
@@ -3798,7 +3822,6 @@ unsafe fn present_widget(hwnd: HWND) {
             if state.form_morph.is_some() {
                 let rib_h = (state.edge_aura_h.round() as usize).clamp(12, uh);
                 let rib_top = uh - rib_h;
-                let dpi_f = dpi.max(72) as f32 / 96.0;
                 if present_morph_composite(
                     hwnd,
                     screen_dc,
@@ -3806,7 +3829,6 @@ unsafe fn present_widget(hwnd: HWND) {
                     (rib_top, rib_h),
                     true,
                     pal,
-                    dpi_f,
                 ) {
                     return;
                 }
@@ -4505,7 +4527,6 @@ unsafe fn present_widget(hwnd: HWND) {
                 (0, uh),
                 false,
                 pal,
-                scale_f,
             )
         {
             return;
@@ -4545,7 +4566,6 @@ unsafe fn present_morph_composite(
     src_crop: (usize, usize),
     to_is_edge: bool,
     pal: Palette,
-    scale_f: f32,
 ) -> bool {
     let Some(morph) = state.form_morph.as_ref() else {
         return false;
@@ -4592,6 +4612,11 @@ unsafe fn present_morph_composite(
     let dst_slice = std::slice::from_raw_parts_mut(canvas.bits, cw * ch);
     let src_full = std::slice::from_raw_parts(src.bits, sw * sh);
     let to_pixels = &src_full[crop_y0 * sw..(crop_y0 + crop_h) * sw];
+    let border_rgb = (
+        ((pal.border.0 as u16 * 3 + pal.accent.0 as u16) / 4) as u8,
+        ((pal.border.1 as u16 * 3 + pal.accent.1 as u16) / 4) as u8,
+        ((pal.border.2 as u16 * 3 + pal.accent.2 as u16) / 4) as u8,
+    );
     let args = MorphCompositeArgs {
         canvas_origin: (ux, uy),
         canvas_size: (cw, ch),
@@ -4600,7 +4625,6 @@ unsafe fn present_morph_composite(
         from_rect: morph.from_rect,
         to_rect: morph.to_rect,
         t: morph.progress(),
-        bass: state.analyzer.bass,
         glow_pad: morph.glow_pad,
         from_pixels: &morph.from_pixels,
         from_size: morph.from_size,
@@ -4608,10 +4632,7 @@ unsafe fn present_morph_composite(
         to_pixels,
         to_size: (sw, crop_h),
         to_is_edge,
-        stop_a: pal.stop_a,
-        stop_b: pal.stop_b,
-        stop_c: pal.stop_c,
-        scale_f,
+        border_rgb,
     };
     let dirty = composite_morph_frame(dst_slice, &mut morph.prev_dirty, &args);
     let pt_dst = POINT { x: ux, y: uy };
@@ -6995,7 +7016,7 @@ pub fn run() {
                     s.settings.desktop_fps_cap
                 };
                 let cap_us = if morphing {
-                    cap.frame_duration_us().map(|u| u.min(16_666))
+                    cap.frame_duration_us().map(|u| u.min(11_111))
                 } else {
                     cap.frame_duration_us()
                 };
