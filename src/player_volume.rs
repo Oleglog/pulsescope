@@ -147,6 +147,12 @@ impl DirectVolumeDriver {
             .is_some_and(|&s| s > 0)
     }
 
+    pub fn is_cached_minimized(&self, app_name: &str) -> bool {
+        self.cached.as_ref().is_some_and(|c| {
+            c.app_name.eq_ignore_ascii_case(app_name) && is_hwnd_iconic_or_hidden(c.hwnd)
+        })
+    }
+
     pub fn read(&mut self, target_pid: Option<u32>, app_name: &str) -> DirectOutcome {
         if app_name.is_empty() || is_browser_app(app_name) {
             return DirectOutcome::Unsupported;
@@ -575,11 +581,17 @@ impl DirectVolumeDriver {
                 self.minimized_click_blocked.remove(&app_key);
             }
             let range_ok = self.range_works_ok.get(&app_key).copied().unwrap_or(false);
+            let click_confirmed_app = self
+                .click_confirmed
+                .get(&app_key)
+                .copied()
+                .unwrap_or(false);
             let skip_range = !range_ok
-                && self
-                    .range_fail_until
-                    .get(&app_key)
-                    .is_some_and(|t| t.elapsed() < RANGE_RETRY_COOLDOWN);
+                && (click_confirmed_app
+                    || self
+                        .range_fail_until
+                        .get(&app_key)
+                        .is_some_and(|t| t.elapsed() < RANGE_RETRY_COOLDOWN));
             let before = if skip_range {
                 None
             } else {
@@ -1037,7 +1049,7 @@ fn click_slider_background(hwnd: HWND, slider: &IUIAutomationElement, frac: f32)
         let lparam = ((cy as u16 as isize) << 16) | (cx as u16 as isize);
         let _ = PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, lparam);
         let ok1 = PostMessageW(msg_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam) != 0;
-        thread::sleep(Duration::from_millis(8));
+        thread::sleep(Duration::from_millis(15));
         let ok2 = PostMessageW(msg_hwnd, WM_LBUTTONUP, 0, lparam) != 0;
         ok1 && ok2
     }
