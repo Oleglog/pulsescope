@@ -2135,6 +2135,7 @@ fn draw_rounded_border(buf: &mut [u32], w: usize, h: usize, pal: Palette, radius
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn composite_text_mask_u8(
     buf: &mut [u32],
     dims: (usize, usize),

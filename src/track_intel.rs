@@ -160,6 +160,7 @@ impl TrackMemoryStore {
         }
     }
 
+    #[cfg(test)]
     pub fn track_count(&self) -> usize {
         self.tracks.len()
     }

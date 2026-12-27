@@ -23,7 +23,7 @@ use crate::scenes::{
 };
 use crate::settings_ui;
 use crate::theme::{
-    lerp_rgb, AppSettings, CustomColors, DancerSide, EdgeLayoutPreset, FpsCap, Palette,
+    AppSettings, CustomColors, DancerSide, EdgeLayoutPreset, FpsCap, Palette,
     PaletteKind, SourceFilter, VizMode, WindowForm,
 };
 use crate::track_intel::{normalize_track_key, TrackGuidance, TrackMemoryStore};
@@ -43,7 +43,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
     HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -720,10 +720,6 @@ fn enumerate_monitors() -> Vec<(RECT, RECT)> {
     list
 }
 
-
-pub fn active_media_app_name() -> String {
-    with_state(|s| s.media_info.app_name.clone()).unwrap_or_default()
-}
 
 pub fn toggle_main_visibility() {
     let hwnd = main_hwnd();
