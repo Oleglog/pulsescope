@@ -511,8 +511,7 @@ pub(super) fn draw_check_mark(buf: &mut [u32], w: usize, h: usize, box_rc: BoxRc
     let sz = (box_rc.w().min(box_rc.h()) - 2).clamp(10, 18);
     draw_icon(
         buf,
-        w,
-        h,
+        (w, h),
         IconId::Check,
         ((box_rc.l + box_rc.r) / 2, (box_rc.t + box_rc.b) / 2),
         sz,

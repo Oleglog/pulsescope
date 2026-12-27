@@ -59,14 +59,14 @@ thread_local! {
 
 pub(super) fn draw_icon(
     buf: &mut [u32],
-    w: usize,
-    h: usize,
+    dims: (usize, usize),
     id: IconId,
     center: (i32, i32),
     size_px: i32,
     col: (u8, u8, u8),
     alpha: f32,
 ) {
+    let (w, h) = dims;
     let sz = size_px.clamp(8, 48) as usize;
     let a_clamped = alpha.clamp(0.0, 1.0);
     if a_clamped <= 0.004 {

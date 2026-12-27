@@ -52,6 +52,7 @@ impl IRawElementProviderSimple_Impl for SettingsRootProvider {
         Err(Error::empty())
     }
 
+    #[allow(non_upper_case_globals)]
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> Result<VARIANT> {
         match propertyid {
             UIA_ControlTypePropertyId => Ok(VARIANT::from(UIA_WindowControlTypeId.0)),

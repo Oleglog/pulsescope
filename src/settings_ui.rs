@@ -787,8 +787,7 @@ unsafe fn present_settings() {
         fill_round(buf, uw, uh, lay.min_btn, min_fill, BORDER, sc(8));
         draw_icon(
             buf,
-            uw,
-            uh,
+            (uw, uh),
             IconId::WinMin,
             ((lay.min_btn.l + lay.min_btn.r) / 2, (lay.min_btn.t + lay.min_btn.b) / 2),
             scale(14, cur.dpi),
@@ -799,8 +798,7 @@ unsafe fn present_settings() {
         fill_round(buf, uw, uh, lay.max_btn, max_fill, BORDER, sc(8));
         draw_icon(
             buf,
-            uw,
-            uh,
+            (uw, uh),
             if cur.maximized { IconId::WinRestore } else { IconId::WinMax },
             ((lay.max_btn.l + lay.max_btn.r) / 2, (lay.max_btn.t + lay.max_btn.b) / 2),
             scale(14, cur.dpi),
@@ -812,8 +810,7 @@ unsafe fn present_settings() {
         fill_round(buf, uw, uh, lay.close_btn, close_fill, close_bd, sc(8));
         draw_icon(
             buf,
-            uw,
-            uh,
+            (uw, uh),
             IconId::WinClose,
             ((lay.close_btn.l + lay.close_btn.r) / 2, (lay.close_btn.t + lay.close_btn.b) / 2),
             scale(14, cur.dpi),
@@ -860,8 +857,7 @@ unsafe fn present_settings() {
             };
             draw_icon(
                 buf,
-                uw,
-                uh,
+                (uw, uh),
                 IconId::for_tab(i),
                 (trc.l + scale(17, cur.dpi), (trc.t + trc.b) / 2),
                 scale(16, cur.dpi),
@@ -983,8 +979,7 @@ unsafe fn present_settings() {
                     let mcy = (lay.modes[i].t + lay.modes[i].b) / 2;
                     draw_icon(
                         buf,
-                        uw,
-                        uh,
+                        (uw, uh),
                         IconId::for_mode(i),
                         ((lay.modes[i].l + lay.modes[i].r) / 2, mcy - scale(10, cur.dpi)),
                         scale(19, cur.dpi),
@@ -1105,14 +1100,14 @@ unsafe fn present_settings() {
                         let ph = cur.hover == HoverTarget::DancerPagePrev;
                         fill_round(buf, uw, uh, lay.dancer_page_prev, if ph { PILL_HOVER } else { PILL_BG }, if ph { BORDER_RIM } else { BORDER }, sc(6));
                         draw_icon(
-                            buf, uw, uh, IconId::ChevronLeft,
+                            buf, (uw, uh), IconId::ChevronLeft,
                             ((lay.dancer_page_prev.l + lay.dancer_page_prev.r) / 2, (lay.dancer_page_prev.t + lay.dancer_page_prev.b) / 2),
                             scale(12, cur.dpi), TEXT_PRI, 0.92,
                         );
                         let nh = cur.hover == HoverTarget::DancerPageNext;
                         fill_round(buf, uw, uh, lay.dancer_page_next, if nh { PILL_HOVER } else { PILL_BG }, if nh { BORDER_RIM } else { BORDER }, sc(6));
                         draw_icon(
-                            buf, uw, uh, IconId::ChevronRight,
+                            buf, (uw, uh), IconId::ChevronRight,
                             ((lay.dancer_page_next.l + lay.dancer_page_next.r) / 2, (lay.dancer_page_next.t + lay.dancer_page_next.b) / 2),
                             scale(12, cur.dpi), TEXT_PRI, 0.92,
                         );
@@ -1184,9 +1179,7 @@ unsafe fn present_settings() {
                             } else {
                                 PILL_BG
                             };
-                            let dbord = if d_conf {
-                                EXIT_BORDER_HOVER
-                            } else if d_hov {
+                            let dbord = if d_conf || d_hov {
                                 EXIT_BORDER_HOVER
                             } else {
                                 BORDER_STRONG
@@ -1195,8 +1188,7 @@ unsafe fn present_settings() {
                             if !d_conf {
                                 draw_icon(
                                     buf,
-                                    uw,
-                                    uh,
+                                    (uw, uh),
                                     IconId::CloseSm,
                                     ((del_rc.l + del_rc.r) / 2, (del_rc.t + del_rc.b) / 2),
                                     scale(12, cur.dpi),
@@ -1228,7 +1220,7 @@ unsafe fn present_settings() {
                         m_fill, m_bord, sc(6),
                     );
                     draw_icon(
-                        buf, uw, uh, IconId::ChevronLeft,
+                        buf, (uw, uh), IconId::ChevronLeft,
                         ((lay.offset_minus.l + lay.offset_minus.r) / 2, (lay.offset_minus.t + lay.offset_minus.b) / 2),
                         scale(13, cur.dpi),
                         if cur.hover == HoverTarget::OffsetMinus { TEXT_PRI } else { TEXT_MUTED },
@@ -1242,7 +1234,7 @@ unsafe fn present_settings() {
                         p_fill, p_bord, sc(6),
                     );
                     draw_icon(
-                        buf, uw, uh, IconId::ChevronRight,
+                        buf, (uw, uh), IconId::ChevronRight,
                         ((lay.offset_plus.l + lay.offset_plus.r) / 2, (lay.offset_plus.t + lay.offset_plus.b) / 2),
                         scale(13, cur.dpi),
                         if cur.hover == HoverTarget::OffsetPlus { TEXT_PRI } else { TEXT_MUTED },
@@ -1273,8 +1265,7 @@ unsafe fn present_settings() {
                     fill_round(buf, uw, uh, lay.lyrics_retry_btn, rfill, rbord, sc(7));
                     draw_icon(
                         buf,
-                        uw,
-                        uh,
+                        (uw, uh),
                         IconId::Refresh,
                         (lay.lyrics_retry_btn.l + scale(18, cur.dpi), (lay.lyrics_retry_btn.t + lay.lyrics_retry_btn.b) / 2),
                         scale(13, cur.dpi),
@@ -1310,14 +1301,14 @@ unsafe fn present_settings() {
                     );
                 }
                 draw_icon(
-                    buf, uw, uh, IconId::ChevronLeft,
+                    buf, (uw, uh), IconId::ChevronLeft,
                     ((lay.source_prev.l + lay.source_prev.r) / 2, (lay.source_prev.t + lay.source_prev.b) / 2),
                     scale(12, cur.dpi),
                     if cur.hover == HoverTarget::SourcePrev { TEXT_PRI } else { TEXT_MUTED },
                     0.95,
                 );
                 draw_icon(
-                    buf, uw, uh, IconId::ChevronRight,
+                    buf, (uw, uh), IconId::ChevronRight,
                     ((lay.source_next.l + lay.source_next.r) / 2, (lay.source_next.t + lay.source_next.b) / 2),
                     scale(12, cur.dpi),
                     if cur.hover == HoverTarget::SourceNext { TEXT_PRI } else { TEXT_MUTED },
@@ -1353,8 +1344,7 @@ unsafe fn present_settings() {
                 fill_round(buf, uw, uh, lay.bridge_ext_btn, ex_fill, ex_bord, sc(6));
                 draw_icon(
                     buf,
-                    uw,
-                    uh,
+                    (uw, uh),
                     IconId::External,
                     (lay.bridge_ext_btn.r - scale(11, cur.dpi), (lay.bridge_ext_btn.t + lay.bridge_ext_btn.b) / 2),
                     scale(11, cur.dpi),
