@@ -1176,7 +1176,19 @@ unsafe fn present_settings() {
                             let conf = cur.confirm_del_vis == vis_i as i32;
                             let dhov = cur.hover == HoverTarget::DancerHeroDel(vis_i);
                             fill_round(buf, uw, uh, drc, if conf { EXIT_FILL } else if dhov { EXIT_BG_HOVER } else { BAY_BG }, if conf || dhov { EXIT_BORDER_HOVER } else { BORDER_CTRL }, sc(4));
-                            draw_text(surf.dc, cur.fonts.small, if conf { "Точно?" } else { "Убрать" }, drc.to_rect(), if conf { TEXT_PRI } else { EXIT_TEXT }, DT_CENTER);
+                            if conf {
+                                draw_text(surf.dc, cur.fonts.small, "Точно?", drc.to_rect(), TEXT_PRI, DT_CENTER);
+                            } else {
+                                draw_icon(
+                                    buf,
+                                    (uw, uh),
+                                    IconId::CloseSm,
+                                    ((drc.l + drc.r) / 2, (drc.t + drc.b) / 2),
+                                    scale(12, cur.dpi),
+                                    if dhov { EXIT_TEXT } else { TEXT_MUTED },
+                                    0.95,
+                                );
+                            }
                         }
                     }
                     let sm = dancer::status_text();
@@ -1283,7 +1295,8 @@ unsafe fn present_settings() {
                         draw_slider_pult(buf, (uw, uh), lay.edge_int_slider, i_frac, cur.drag == DragTarget::EdgeIntensity || cur.hover == HoverTarget::EdgeIntSlider, cur.dpi);
                         draw_slider_pult(buf, (uw, uh), lay.edge_h_slider, h_frac, cur.drag == DragTarget::EdgeHeight || cur.hover == HoverTarget::EdgeHeightSlider, cur.dpi);
                         let edge_plate = draw_seg_bar(buf, (uw, uh), lay.edge_presets_bar, 3, cur.edge_anim, cur.dpi);
-                        draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: edge_plate, rects: &lay.edge_presets, labels: &["Центр", "Слева", "Справа"], compact: true });
+                        let edge_labels = [EDGE_VALS[0].label(), EDGE_VALS[1].label(), EDGE_VALS[2].label()];
+                        draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: edge_plate, rects: &lay.edge_presets, labels: &edge_labels, compact: true });
                         let mf = btn_fill(BAY_BG, ELEV_BG, HoverTarget::EdgeMonBox, &cur);
                         fill_round(buf, uw, uh, lay.edge_mon_box, mf, BORDER_CTRL, sc(5));
                         draw_text(surf.dc, cur.fonts.small, &ui::edge_monitor_label(), lay.edge_mon_box.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
@@ -1293,7 +1306,8 @@ unsafe fn present_settings() {
                 draw_hrule(buf, uw, uh, lay.mx, lay.mr, lay.src_grp_rc.t - scale(5, cur.dpi), BORDER);
                 draw_text(surf.dc, cur.fonts.small, "Источник и мост", lay.src_grp_rc.to_rect(), TEXT_MUTED, DT_LEFT);
                 let src_plate = draw_seg_bar(buf, (uw, uh), lay.source_presets_bar, 3, cur.src_anim, cur.dpi);
-                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: src_plate, rects: &lay.source_presets, labels: &["Авто", "Музыка", "Видео"], compact: true });
+                let src_labels = [SRC_VALS[0].label(), SRC_VALS[1].label(), SRC_VALS[2].label()];
+                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: src_plate, rects: &lay.source_presets, labels: &src_labels, compact: true });
                 fill_round(buf, uw, uh, lay.source_box, BAY_BG, BORDER_CTRL, sc(5));
                 draw_icon(buf, (uw, uh), IconId::ChevronLeft, ((lay.source_prev.l + lay.source_prev.r) / 2, (lay.source_prev.t + lay.source_prev.b) / 2), scale(11, cur.dpi), TEXT_MUTED, 0.95);
                 draw_icon(buf, (uw, uh), IconId::ChevronRight, ((lay.source_next.l + lay.source_next.r) / 2, (lay.source_next.t + lay.source_next.b) / 2), scale(11, cur.dpi), TEXT_MUTED, 0.95);
@@ -1342,7 +1356,13 @@ unsafe fn present_settings() {
 
                 draw_hrule(buf, uw, uh, lay.mx, lay.mr, lay.uiaccess_row.t - scale(2, cur.dpi), BORDER);
                 let uia_on = updater::is_uiaccess_active();
-                draw_text(surf.dc, cur.fonts.reg, "UIAccess для полноэкранных игр (Band 2)", RECT { left: lay.mx, top: lay.uiaccess_row.t, right: lay.uiaccess_btn.l - scale(8, cur.dpi), bottom: lay.uiaccess_row.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
+                let uia_msg = updater::uiaccess_status_message();
+                let uia_lbl = if uia_on || uia_msg.is_empty() {
+                    "UIAccess для полноэкранных игр (Band 2)".to_string()
+                } else {
+                    format!("UIAccess: {uia_msg}")
+                };
+                draw_text(surf.dc, cur.fonts.reg, &uia_lbl, RECT { left: lay.mx, top: lay.uiaccess_row.t, right: lay.uiaccess_btn.l - scale(8, cur.dpi), bottom: lay.uiaccess_row.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 let ufill = if uia_on { ELEV_BG } else { btn_fill(ACCENT, ACCENT_HOV, HoverTarget::UiAccessBtn, &cur) };
                 let ubd = if uia_on { BORDER_SOFT_COL } else { ufill };
                 fill_round(buf, uw, uh, lay.uiaccess_btn, ufill, ubd, sc(5));
@@ -1451,7 +1471,28 @@ unsafe fn present_settings() {
                 draw_text_wrap(surf.dc, cur.fonts.small, &notes_line, lay.update_notes_rc.to_rect(), TEXT_MUTED, DT_LEFT);
                 let of = btn_fill(BG_TOP, ELEV_BG, HoverTarget::UpdateOpenPageBtn, &cur);
                 fill_round(buf, uw, uh, lay.update_open_btn, of, BORDER_CTRL, sc(5));
-                draw_text(surf.dc, cur.fonts.small, "Открыть релизы GitHub", lay.update_open_btn.to_rect(), TEXT_PRI, DT_CENTER);
+                draw_icon(
+                    buf,
+                    (uw, uh),
+                    IconId::External,
+                    (lay.update_open_btn.r - scale(14, cur.dpi), (lay.update_open_btn.t + lay.update_open_btn.b) / 2),
+                    scale(12, cur.dpi),
+                    TEXT_MUTED,
+                    0.95,
+                );
+                draw_text(
+                    surf.dc,
+                    cur.fonts.small,
+                    "Открыть релизы GitHub",
+                    RECT {
+                        left: lay.update_open_btn.l + scale(8, cur.dpi),
+                        top: lay.update_open_btn.t,
+                        right: lay.update_open_btn.r - scale(26, cur.dpi),
+                        bottom: lay.update_open_btn.b,
+                    },
+                    TEXT_PRI,
+                    DT_CENTER,
+                );
                 draw_text(surf.dc, cur.fonts.small, "Перед заменой проверяется SHA256 и создаётся копия .bak", lay.update_hint_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
 
                 draw_hrule(buf, uw, uh, lay.mx, lay.mr, lay.backup_grp_rc.t - scale(6, cur.dpi), BORDER);

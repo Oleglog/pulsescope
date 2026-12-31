@@ -439,7 +439,6 @@ pub(super) struct TabLayout {
     pub(super) max_btn: BoxRc,
     pub(super) close_btn: BoxRc,
     // Top horizontal tab bar
-    pub(super) tab_bar: BoxRc,
     pub(super) tabs: [BoxRc; TAB_COUNT],
     // Persistent right inspector
     pub(super) insp_hdr_rc: BoxRc,
@@ -582,7 +581,7 @@ impl TabLayout {
         h: i32,
         dpi: i32,
         joker_on: bool,
-        dancer_on: bool,
+        _dancer_on: bool,
         lyrics_on: bool,
     ) -> Self {
         let s = |v: i32| (v * dpi + 48) / 96;
@@ -596,7 +595,6 @@ impl TabLayout {
         let mx = pad_x;
         let mr = main_r - pad_x;
         let mw = (mr - mx).max(s(360));
-        let gap = s(8);
 
         // Header controls
         let cbw = s(30);
@@ -610,7 +608,6 @@ impl TabLayout {
         let signal_btn = BoxRc { l: min_btn.l - s(12) - sig_w, t: ctop, r: min_btn.l - s(12), b: ctop + cbh };
 
         // Top horizontal tab bar (7 tabs with room for icons + Russian labels)
-        let tab_bar = BoxRc { l: 0, t: header_h, r: w, b: body_t };
         let tab_widths: [i32; TAB_COUNT] = [74, 66, 72, 70, 68, 86, 108];
         let mut tx = s(14);
         let tabs = std::array::from_fn(|i| {
@@ -912,7 +909,6 @@ impl TabLayout {
             min_btn,
             max_btn,
             close_btn,
-            tab_bar,
             tabs,
             insp_hdr_rc,
             insp_fps_rc,
