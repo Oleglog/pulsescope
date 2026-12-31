@@ -1,6 +1,6 @@
 use super::icons::{draw_icon, IconId};
 use super::layout::{scale, BoxRc, EdgeLayoutPreset, PaletteKind};
-use crate::render::{blend_px, sd_round_rect};
+use crate::render::{blend_px, blend_px_q8, pack_px, sd_round_rect};
 use crate::theme::{lerp_rgb, CustomColors, VizMode};
 
 // Studer / Nagra / Braun mastering console palette («Пульт»)
@@ -63,20 +63,91 @@ pub(super) fn fill_round(
     border: (u8, u8, u8),
     radius: f32,
 ) {
+    let x0 = rc.l.max(0);
+    let y0 = rc.t.max(0);
+    let x1 = rc.r.min(w as i32);
+    let y1 = rc.b.min(h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let rw = (rc.r - rc.l).max(1);
+    let rh = (rc.b - rc.t).max(1);
     let cx = (rc.l + rc.r) as f32 * 0.5;
     let cy = (rc.t + rc.b) as f32 * 0.5;
-    let hw = rc.w() as f32 * 0.5;
-    let hh = rc.h() as f32 * 0.5;
-    let r = radius.min(hw).min(hh);
+    let hw = rw as f32 * 0.5;
+    let hh = rh as f32 * 0.5;
+    let r = radius.clamp(0.0, hw.min(hh));
+    let hw_e = (hw - 0.5).max(0.0);
+    let hh_e = (hh - 0.5).max(0.0);
+    let r_e = (r - 0.5).max(0.0);
+    let corner = (r.ceil() as i32 + 1).min((rw + 1) / 2).min((rh + 1) / 2);
     let has_bd = border != fill;
-    for y in (rc.t - 1)..=(rc.b + 1) {
+    let packed_fill = pack_px(fill.0, fill.1, fill.2);
+    let mid_l = (rc.l + corner).clamp(x0, x1);
+    let mid_r = (rc.r - corner).clamp(mid_l, x1);
+    let top_band = rc.t + corner;
+    let bot_band = rc.b - corner;
+
+    for y in y0..y1 {
+        let row = y as usize * w;
+        if y >= top_band && y < bot_band {
+            let il = (rc.l + 1).clamp(x0, x1) as usize;
+            let ir = (rc.r - 1).clamp(il as i32, x1) as usize;
+            if ir > il {
+                buf[row + il..row + ir].fill(packed_fill);
+            }
+            if rc.l >= x0 && rc.l < x1 {
+                blend_px_q8(buf, w, h, rc.l, y, fill, 192);
+                if has_bd {
+                    blend_px_q8(buf, w, h, rc.l, y, border, 230);
+                }
+            }
+            let rx = rc.r - 1;
+            if rx >= x0 && rx < x1 && rx != rc.l {
+                blend_px_q8(buf, w, h, rx, y, fill, 192);
+                if has_bd {
+                    blend_px_q8(buf, w, h, rx, y, border, 230);
+                }
+            }
+            continue;
+        }
+
         let fy = y as f32 + 0.5;
-        for x in (rc.l - 1)..=(rc.r + 1) {
-            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
-            if d < 1.0 {
-                blend_px(buf, w, h, x, y, fill, (0.75 - d).clamp(0.0, 1.0));
+        let is_edge_y = y == rc.t || y == rc.b - 1;
+        if mid_r > mid_l {
+            let ml = mid_l as usize;
+            let mr = mid_r as usize;
+            if is_edge_y {
+                for x in mid_l..mid_r {
+                    blend_px_q8(buf, w, h, x, y, fill, 192);
+                    if has_bd {
+                        blend_px_q8(buf, w, h, x, y, border, 230);
+                    }
+                }
+            } else {
+                buf[row + ml..row + mr].fill(packed_fill);
+            }
+        }
+        // Left & right corner spans only (zero sqrt in the interior)
+        for x in x0..mid_l {
+            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw_e, hh_e, r_e);
+            if d < 0.75 {
+                let fa = ((0.75 - d).clamp(0.0, 1.0) * 256.0) as u32;
+                blend_px_q8(buf, w, h, x, y, fill, fa);
                 if has_bd && d.abs() < 1.0 {
-                    blend_px(buf, w, h, x, y, border, (1.0 - d.abs()).clamp(0.0, 1.0) * 0.9);
+                    let ba = ((1.0 - d.abs()).clamp(0.0, 1.0) * 230.0) as u32;
+                    blend_px_q8(buf, w, h, x, y, border, ba);
+                }
+            }
+        }
+        for x in mid_r..x1 {
+            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw_e, hh_e, r_e);
+            if d < 0.75 {
+                let fa = ((0.75 - d).clamp(0.0, 1.0) * 256.0) as u32;
+                blend_px_q8(buf, w, h, x, y, fill, fa);
+                if has_bd && d.abs() < 1.0 {
+                    let ba = ((1.0 - d.abs()).clamp(0.0, 1.0) * 230.0) as u32;
+                    blend_px_q8(buf, w, h, x, y, border, ba);
                 }
             }
         }
@@ -92,21 +163,57 @@ pub(super) fn fill_round_alpha(
     radius: f32,
 ) {
     let (w, h) = dims;
-    let cx = (rc.l + rc.r) as f32 * 0.5;
-    let cy = (rc.t + rc.b) as f32 * 0.5;
-    let hw = rc.w() as f32 * 0.5;
-    let hh = rc.h() as f32 * 0.5;
-    let r = radius.min(hw).min(hh);
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.004 {
         return;
     }
-    for y in rc.t..=rc.b {
+    let x0 = rc.l.max(0);
+    let y0 = rc.t.max(0);
+    let x1 = rc.r.min(w as i32);
+    let y1 = rc.b.min(h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let a_q8 = (a * 256.0).round() as u32;
+    let rw = (rc.r - rc.l).max(1);
+    let rh = (rc.b - rc.t).max(1);
+    let cx = (rc.l + rc.r) as f32 * 0.5;
+    let cy = (rc.t + rc.b) as f32 * 0.5;
+    let hw = rw as f32 * 0.5;
+    let hh = rh as f32 * 0.5;
+    let r = radius.clamp(0.0, hw.min(hh));
+    let hw_e = (hw - 0.5).max(0.0);
+    let hh_e = (hh - 0.5).max(0.0);
+    let r_e = (r - 0.5).max(0.0);
+    let corner = (r.ceil() as i32 + 1).min((rw + 1) / 2).min((rh + 1) / 2);
+    let mid_l = (rc.l + corner).clamp(x0, x1);
+    let mid_r = (rc.r - corner).clamp(mid_l, x1);
+    let top_band = rc.t + corner;
+    let bot_band = rc.b - corner;
+
+    for y in y0..y1 {
+        if y >= top_band && y < bot_band {
+            for x in x0..x1 {
+                blend_px_q8(buf, w, h, x, y, fill, a_q8);
+            }
+            continue;
+        }
         let fy = y as f32 + 0.5;
-        for x in rc.l..=rc.r {
-            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
-            if d < 0.85 {
-                blend_px(buf, w, h, x, y, fill, (0.75 - d).clamp(0.0, 1.0) * a);
+        for x in mid_l..mid_r {
+            blend_px_q8(buf, w, h, x, y, fill, a_q8);
+        }
+        for x in x0..mid_l {
+            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw_e, hh_e, r_e);
+            if d < 0.75 {
+                let fa = ((0.75 - d).clamp(0.0, 1.0) * a * 256.0) as u32;
+                blend_px_q8(buf, w, h, x, y, fill, fa);
+            }
+        }
+        for x in mid_r..x1 {
+            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw_e, hh_e, r_e);
+            if d < 0.75 {
+                let fa = ((0.75 - d).clamp(0.0, 1.0) * a * 256.0) as u32;
+                blend_px_q8(buf, w, h, x, y, fill, fa);
             }
         }
     }
@@ -123,15 +230,21 @@ pub(super) fn fill_circle(
 ) {
     let (cx, cy) = center;
     let has_bd = border != fill;
-    for y in ((cy - r - 2.0).floor() as i32)..=((cy + r + 2.0).ceil() as i32) {
-        for x in ((cx - r - 2.0).floor() as i32)..=((cx + r + 2.0).ceil() as i32) {
+    let max_d2 = (r + 1.5) * (r + 1.5);
+    for y in ((cy - r - 1.5).floor() as i32)..=((cy + r + 1.5).ceil() as i32) {
+        let dy = y as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
+        for x in ((cx - r - 1.5).floor() as i32)..=((cx + r + 1.5).ceil() as i32) {
             let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            let d = (dx * dx + dy * dy).sqrt() - r;
-            if d < 1.0 {
-                blend_px(buf, w, h, x, y, fill, (0.75 - d).clamp(0.0, 1.0));
+            let d2 = dx * dx + dy2;
+            if d2 > max_d2 {
+                continue;
+            }
+            let d = d2.sqrt() - r;
+            if d < 0.85 {
+                blend_px_q8(buf, w, h, x, y, fill, ((0.75 - d).clamp(0.0, 1.0) * 256.0) as u32);
                 if has_bd && d.abs() < 1.1 {
-                    blend_px(buf, w, h, x, y, border, (1.0 - d.abs() / 1.1).clamp(0.0, 1.0));
+                    blend_px_q8(buf, w, h, x, y, border, ((1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 256.0) as u32);
                 }
             }
         }
@@ -150,26 +263,49 @@ pub(super) fn fill_rect_solid(
     let x1 = rc.r.min(w as i32);
     let y0 = rc.t.max(0);
     let y1 = rc.b.min(h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    if alpha >= 0.996 {
+        let px = pack_px(col.0, col.1, col.2);
+        let ux0 = x0 as usize;
+        let ux1 = x1 as usize;
+        for y in y0..y1 {
+            let row = y as usize * w;
+            buf[row + ux0..row + ux1].fill(px);
+        }
+        return;
+    }
+    let a_q8 = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
+    if a_q8 == 0 {
+        return;
+    }
     for y in y0..y1 {
         for x in x0..x1 {
-            blend_px(buf, w, h, x, y, col, alpha);
+            blend_px_q8(buf, w, h, x, y, col, a_q8);
         }
     }
 }
 
 pub(super) fn draw_hrule(buf: &mut [u32], w: usize, h: usize, x0: i32, x1: i32, y: i32, col: (u8, u8, u8)) {
+    if y < 0 || y >= h as i32 {
+        return;
+    }
     let lx = x0.max(0);
     let rx = x1.min(w as i32);
     for x in lx..rx {
-        blend_px(buf, w, h, x, y, col, 0.96);
+        blend_px_q8(buf, w, h, x, y, col, 246);
     }
 }
 
 pub(super) fn draw_vrule(buf: &mut [u32], w: usize, h: usize, x: i32, y0: i32, y1: i32, col: (u8, u8, u8)) {
+    if x < 0 || x >= w as i32 {
+        return;
+    }
     let ty = y0.max(0);
     let by = y1.min(h as i32);
     for y in ty..by {
-        blend_px(buf, w, h, x, y, col, 0.96);
+        blend_px_q8(buf, w, h, x, y, col, 246);
     }
 }
 
@@ -265,26 +401,38 @@ pub(super) fn draw_slider_pult(
     fill_round(buf, w, h, thumb, tcol, BG_TOP, scale(2, dpi) as f32);
 }
 
-/// Gliding segmented control chassis and active brass plate. Returns the clipped plate rect.
+/// Computes the gliding brass plate rect by interpolating the actual segment button rects.
+pub(super) fn seg_plate_rect(rects: &[BoxRc], anim_idx: f32) -> BoxRc {
+    let n = rects.len();
+    if n == 0 {
+        return BoxRc { l: 0, t: 0, r: 0, b: 0 };
+    }
+    let idx_c = anim_idx.clamp(0.0, (n - 1) as f32);
+    let i0 = idx_c.floor() as usize;
+    let i1 = (i0 + 1).min(n - 1);
+    let ft = idx_c - i0 as f32;
+    let a = rects[i0];
+    let b = rects[i1];
+    let pl = (a.l as f32 + (b.l - a.l) as f32 * ft).round() as i32;
+    let pr = (a.r as f32 + (b.r - a.r) as f32 * ft).round() as i32;
+    BoxRc { l: pl, t: a.t, r: pr.max(pl + 4), b: a.b }
+}
+
+/// Gliding segmented control chassis and active brass plate. Returns the exact plate rect.
 pub(super) fn draw_seg_bar(
     buf: &mut [u32],
     dims: (usize, usize),
     outer: BoxRc,
-    count: usize,
+    rects: &[BoxRc],
     anim_idx: f32,
     dpi: i32,
 ) -> BoxRc {
     let (w, h) = dims;
-    let n = count.max(1);
-    fill_round(buf, w, h, outer, BAY_BG, BORDER_CTRL, scale(5, dpi) as f32);
-    let pad = scale(2, dpi);
-    let inner_w = (outer.w() - pad * 2).max(1) as f32;
-    let seg_w = inner_w / n as f32;
-    let idx_c = anim_idx.clamp(0.0, (n - 1) as f32);
-    let pl = (outer.l as f32 + pad as f32 + seg_w * idx_c).round() as i32;
-    let pr = (pl as f32 + seg_w).round().min((outer.r - pad) as f32) as i32;
-    let plate = BoxRc { l: pl, t: outer.t + pad, r: pr.max(pl + 4), b: outer.b - pad };
-    fill_round(buf, w, h, plate, ACCENT, ACCENT, scale(3, dpi) as f32);
+    fill_round(buf, w, h, outer, BAY_BG, BORDER_CTRL, scale(6, dpi) as f32);
+    let plate = seg_plate_rect(rects, anim_idx);
+    if plate.r > plate.l && plate.b > plate.t {
+        fill_round(buf, w, h, plate, ACCENT, ACCENT, scale(3, dpi) as f32);
+    }
     plate
 }
 
@@ -479,8 +627,8 @@ pub(super) fn draw_inspector_preview(
                 let col = spec.palette.sample_color_with_custom(spec.custom, u, 0.80, 0.5);
                 for y in col_t..(rc.b - 2) {
                     let tf = ((y - col_t) as f32 / col_h.max(1) as f32).clamp(0.0, 1.0);
-                    let alpha = (tf * tf * 0.68 * gain * opacity).clamp(0.0, 0.90);
-                    blend_px(buf, w, h, x, y, col, alpha);
+                    let a_q8 = ((tf * tf * 0.68 * gain * opacity).clamp(0.0, 0.90) * 256.0) as u32;
+                    blend_px_q8(buf, w, h, x, y, col, a_q8);
                 }
             }
             // Subtle simulated taskbar hairline

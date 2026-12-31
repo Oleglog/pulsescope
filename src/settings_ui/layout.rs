@@ -671,7 +671,7 @@ impl TabLayout {
         let scene_preset_row = BoxRc { l: mx, t: r1_t, r: mr, b: r1_t + row_h };
         let sp_bar_w = s(228);
         let scene_preset_bar = BoxRc { l: mr - sp_bar_w, t: r1_t + s(8), r: mr, b: r1_t + s(36) };
-        let sp_pad = s(2);
+        let sp_pad = s(3);
         let sp_inner_w = (scene_preset_bar.w() - sp_pad * 2) / 3;
         let scene_presets = std::array::from_fn(|i| {
             let l = scene_preset_bar.l + sp_pad + i as i32 * sp_inner_w;
@@ -774,11 +774,12 @@ impl TabLayout {
         let form_row = BoxRc { l: mx, t: frow_t, r: mr, b: frow_t + s(38) };
         let fbar_w = s(222);
         let forms_bar = BoxRc { l: mr - fbar_w, t: frow_t + s(5), r: mr, b: frow_t + s(33) };
-        let f_iw = (forms_bar.w() - s(4)) / 3;
+        let f_pad = s(3);
+        let f_iw = (forms_bar.w() - f_pad * 2) / 3;
         let forms = std::array::from_fn(|i| {
-            let l = forms_bar.l + s(2) + i as i32 * f_iw;
-            let r = if i == 2 { forms_bar.r - s(2) } else { l + f_iw };
-            BoxRc { l, t: forms_bar.t + s(2), r, b: forms_bar.b - s(2) }
+            let l = forms_bar.l + f_pad + i as i32 * f_iw;
+            let r = if i == 2 { forms_bar.r - f_pad } else { l + f_iw };
+            BoxRc { l, t: forms_bar.t + f_pad, r, b: forms_bar.b - f_pad }
         });
         let form_desc_rc = BoxRc { l: mx, t: frow_t + s(20), r: forms_bar.l - s(10), b: form_row.b - s(2) };
 
@@ -792,11 +793,12 @@ impl TabLayout {
         let edge_h_slider = BoxRc { l: col1_l, t: edge_h_lbl_rc.b + s(1), r: mr, b: edge_h_lbl_rc.b + s(23) };
         let ep_y = edge_int_slider.b + s(5);
         let edge_presets_bar = BoxRc { l: mx, t: ep_y, r: mx + s(198), b: ep_y + s(26) };
-        let ep_iw = (edge_presets_bar.w() - s(4)) / 3;
+        let ep_pad = s(3);
+        let ep_iw = (edge_presets_bar.w() - ep_pad * 2) / 3;
         let edge_presets = std::array::from_fn(|i| {
-            let l = edge_presets_bar.l + s(2) + i as i32 * ep_iw;
-            let r = if i == 2 { edge_presets_bar.r - s(2) } else { l + ep_iw };
-            BoxRc { l, t: edge_presets_bar.t + s(2), r, b: edge_presets_bar.b - s(2) }
+            let l = edge_presets_bar.l + ep_pad + i as i32 * ep_iw;
+            let r = if i == 2 { edge_presets_bar.r - ep_pad } else { l + ep_iw };
+            BoxRc { l, t: edge_presets_bar.t + ep_pad, r, b: edge_presets_bar.b - ep_pad }
         });
         let edge_mon_box = BoxRc { l: edge_presets_bar.r + s(12), t: ep_y, r: mr, b: ep_y + s(26) };
 
@@ -805,11 +807,12 @@ impl TabLayout {
         let sr_y = src_grp_rc.b + s(4);
         let spbar_w = s(186);
         let source_presets_bar = BoxRc { l: mx, t: sr_y + s(2), r: mx + spbar_w, b: sr_y + s(28) };
-        let s_iw = (source_presets_bar.w() - s(4)) / 3;
+        let sp_in_pad = s(3);
+        let s_iw = (source_presets_bar.w() - sp_in_pad * 2) / 3;
         let source_presets = std::array::from_fn(|i| {
-            let l = source_presets_bar.l + s(2) + i as i32 * s_iw;
-            let r = if i == 2 { source_presets_bar.r - s(2) } else { l + s_iw };
-            BoxRc { l, t: source_presets_bar.t + s(2), r, b: source_presets_bar.b - s(2) }
+            let l = source_presets_bar.l + sp_in_pad + i as i32 * s_iw;
+            let r = if i == 2 { source_presets_bar.r - sp_in_pad } else { l + s_iw };
+            BoxRc { l, t: source_presets_bar.t + sp_in_pad, r, b: source_presets_bar.b - sp_in_pad }
         });
         let source_box = BoxRc { l: source_presets_bar.r + s(10), t: sr_y + s(2), r: mr, b: sr_y + s(28) };
         let aw = s(24);
@@ -835,10 +838,10 @@ impl TabLayout {
         let tog_media_ctrl = BoxRc { l: col1_l, t: p2_y, r: mr, b: p2_y + prh };
 
         let fps_y = p2_y + prh + s(6);
-        let fbar_seg_w = s(150);
+        let fbar_seg_w = s(154);
         let desk_fps_lbl = BoxRc { l: mx, t: fps_y, r: mx + hw - fbar_seg_w - s(4), b: fps_y + s(26) };
         let desk_fps_bar = BoxRc { l: mx + hw - fbar_seg_w, t: fps_y, r: mx + hw, b: fps_y + s(26) };
-        let fw4 = [30, 30, 30, 56];
+        let fw4 = [30, 30, 30, 54];
         let desk_fps_btns = build_fps_rects(desk_fps_bar, &fw4, dpi);
         let fs_fps_lbl = BoxRc { l: col1_l, t: fps_y, r: mr - fbar_seg_w - s(4), b: fps_y + s(26) };
         let fs_fps_bar = BoxRc { l: mr - fbar_seg_w, t: fps_y, r: mr, b: fps_y + s(26) };
@@ -1035,7 +1038,7 @@ impl TabLayout {
 }
 
 fn build_fps_rects(bar: BoxRc, weights: &[i32; 4], dpi: i32) -> [BoxRc; 4] {
-    let pad = scale(2, dpi);
+    let pad = scale(3, dpi);
     let inner_w = (bar.w() - pad * 2).max(4);
     let total_wt: i32 = weights.iter().sum();
     let mut cur_x = bar.l + pad;

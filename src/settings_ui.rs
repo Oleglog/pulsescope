@@ -342,11 +342,52 @@ type ThumbCache = std::collections::HashMap<String, Option<Vec<(u8, u8, u8, u8)>
 thread_local! {
     static STATE: Cell<SettingsState> = const { Cell::new(SettingsState::empty()) };
     static LAST_TICK: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static LAST_PAINT: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static TAB3_POLL: Cell<(Option<std::time::Instant>, u64)> = const { Cell::new((None, 0)) };
+    static TAB4_CACHE: std::cell::RefCell<(Option<std::time::Instant>, String, String)> =
+        const { std::cell::RefCell::new((None, String::new(), String::new())) };
+    static TAB_ROW_TMP: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     static SURFACE: std::cell::RefCell<Option<DibBuf>> = const { std::cell::RefCell::new(None) };
     static BACKUP_STATUS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static TOAST_MSG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static THUMB_CACHE: std::cell::RefCell<ThumbCache> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn invalidate_tab4_cache() {
+    TAB4_CACHE.with(|c| {
+        c.borrow_mut().0 = None;
+    });
+}
+
+fn cached_tab4_labels() -> (String, String) {
+    let now = std::time::Instant::now();
+    TAB4_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        let stale = g
+            .0
+            .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(500))
+            .unwrap_or(true);
+        if stale {
+            g.0 = Some(now);
+            g.1 = ui::bridge_status_label();
+            g.2 = ui::edge_monitor_label();
+        }
+        (g.1.clone(), g.2.clone())
+    })
+}
+
+fn settled_index(anim: f32, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let clamped = anim.clamp(0.0, (count - 1) as f32);
+    let r = clamped.round();
+    if (clamped - r).abs() < 0.015 {
+        Some((r as usize).min(count - 1))
+    } else {
+        None
+    }
 }
 
 fn show_toast(msg: impl Into<String>) {
@@ -773,11 +814,22 @@ struct SegTextSpec<'a> {
     rects: &'a [BoxRc],
     labels: &'a [&'a str],
     compact: bool,
+    settled_idx: Option<usize>,
 }
 
 unsafe fn draw_seg_labels(dc: HDC, fonts: Fonts, spec: SegTextSpec<'_>) {
     let f_idle = if spec.compact { fonts.small } else { fonts.reg };
     let f_act = if spec.compact { fonts.small } else { fonts.semi };
+    if let Some(active_idx) = spec.settled_idx {
+        for (i, (rc, lbl)) in spec.rects.iter().zip(spec.labels.iter()).enumerate() {
+            if i == active_idx {
+                draw_text(dc, f_act, lbl, rc.to_rect(), TEXT_DARK, DT_CENTER | DT_END_ELLIPSIS);
+            } else {
+                draw_text(dc, f_idle, lbl, rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+            }
+        }
+        return;
+    }
     for (rc, lbl) in spec.rects.iter().zip(spec.labels.iter()) {
         draw_text(dc, f_idle, lbl, rc.to_rect(), TEXT_MUTED, DT_CENTER | DT_END_ELLIPSIS);
     }
@@ -806,32 +858,42 @@ fn apply_tab_transition(buf: &mut [u32], dims: (usize, usize), region: BoxRc, t:
     }
     let bg_px = pack_px(BG_TOP.0, BG_TOP.1, BG_TOP.2);
     let rw = x1 - x0;
-    let mut row_tmp = vec![bg_px; rw];
     let inv = ((1.0 - fade) * 256.0 + 0.5) as u32;
     let fk = (fade * 256.0 + 0.5) as u32;
     let br = BG_TOP.0 as u32;
     let bg = BG_TOP.1 as u32;
     let bb = BG_TOP.2 as u32;
 
-    for y in y0..y1 {
-        let base = y * w;
-        for (i, dst) in row_tmp.iter_mut().enumerate() {
-            let sx = i as i32 - dx;
-            let src_px = if sx >= 0 && (sx as usize) < rw {
-                buf[base + x0 + sx as usize]
-            } else {
-                bg_px
-            };
-            let sr = (src_px >> 16) & 0xFF;
-            let sg = (src_px >> 8) & 0xFF;
-            let sb = src_px & 0xFF;
-            let rr = (sr * inv + br * fk + 128) >> 8;
-            let rg = (sg * inv + bg * fk + 128) >> 8;
-            let rb = (sb * inv + bb * fk + 128) >> 8;
-            *dst = 0xFF00_0000 | (rr << 16) | (rg << 8) | rb;
+    TAB_ROW_TMP.with(|cell| {
+        let mut row_tmp = cell.borrow_mut();
+        if row_tmp.len() < rw {
+            row_tmp.resize(rw, bg_px);
         }
-        buf[base + x0..base + x1].copy_from_slice(&row_tmp);
-    }
+        let dst_row = &mut row_tmp[..rw];
+        for y in y0..y1 {
+            let base = y * w;
+            for (i, dst) in dst_row.iter_mut().enumerate() {
+                let sx = i as i32 - dx;
+                let src_px = if sx >= 0 && (sx as usize) < rw {
+                    buf[base + x0 + sx as usize]
+                } else {
+                    bg_px
+                };
+                if src_px == bg_px {
+                    *dst = bg_px;
+                    continue;
+                }
+                let sr = (src_px >> 16) & 0xFF;
+                let sg = (src_px >> 8) & 0xFF;
+                let sb = src_px & 0xFF;
+                let rr = (sr * inv + br * fk + 128) >> 8;
+                let rg = (sg * inv + bg * fk + 128) >> 8;
+                let rb = (sb * inv + bb * fk + 128) >> 8;
+                *dst = 0xFF00_0000 | (rr << 16) | (rg << 8) | rb;
+            }
+            buf[base + x0..base + x1].copy_from_slice(dst_row);
+        }
+    });
 }
 
 fn pal_name(p: PaletteKind) -> &'static str {
@@ -965,32 +1027,44 @@ unsafe fn present_settings() {
                     let dx = lay.modes[i].l;
                     draw_vrule(buf, uw, uh, dx, lay.mode_strip.t + 1, lay.mode_strip.b - 1, BORDER_SOFT_COL);
                 }
-                let seg_w = (lay.mode_strip.w() - 2) as f32 / 5.0;
-                let pl = (lay.mode_strip.l as f32 + 1.0 + seg_w * cur.mode_anim.clamp(0.0, 4.0)).round() as i32;
-                let pr = (pl as f32 + seg_w).round().min((lay.mode_strip.r - 1) as f32) as i32;
-                let mplate = BoxRc { l: pl, t: lay.mode_strip.t + 1, r: pr.max(pl + 4), b: lay.mode_strip.b - 1 };
+                let raw_mp = seg_plate_rect(&lay.modes, cur.mode_anim);
+                let mp_pad_x = scale(2, cur.dpi);
+                let mp_pad_y = scale(3, cur.dpi);
+                let mplate = BoxRc {
+                    l: (raw_mp.l + mp_pad_x).max(lay.mode_strip.l + mp_pad_x),
+                    t: lay.mode_strip.t + mp_pad_y,
+                    r: (raw_mp.r - mp_pad_x).min(lay.mode_strip.r - mp_pad_x),
+                    b: lay.mode_strip.b - mp_pad_y,
+                };
                 fill_round(buf, uw, uh, mplate, ACCENT, ACCENT, sc(4));
+                let mode_settled = settled_index(cur.mode_anim, 5);
                 for (i, mr) in lay.modes.iter().enumerate() {
                     let hov = cur.hover == HoverTarget::Mode(i);
                     let mcx = (mr.l + mr.r) / 2;
                     let mcy = (mr.t + mr.b) / 2;
-                    let ic_col = if hov { TEXT_PRI } else { TEXT_MUTED };
-                    draw_icon(buf, (uw, uh), IconId::for_mode(i), (mcx, mcy - scale(10, cur.dpi)), scale(19, cur.dpi), ic_col, 0.96);
-                    draw_icon_clipped(
-                        buf,
-                        (uw, uh),
-                        IconId::for_mode(i),
-                        (mcx, mcy - scale(10, cur.dpi)),
-                        scale(19, cur.dpi),
-                        (TEXT_DARK, 0.98),
-                        (mplate.l, mplate.t, mplate.r, mplate.b),
-                    );
+                    if mode_settled == Some(i) {
+                        draw_icon(buf, (uw, uh), IconId::for_mode(i), (mcx, mcy - scale(10, cur.dpi)), scale(19, cur.dpi), TEXT_DARK, 0.98);
+                    } else {
+                        let ic_col = if hov { TEXT_PRI } else { TEXT_MUTED };
+                        draw_icon(buf, (uw, uh), IconId::for_mode(i), (mcx, mcy - scale(10, cur.dpi)), scale(19, cur.dpi), ic_col, 0.96);
+                        if mode_settled.is_none() {
+                            draw_icon_clipped(
+                                buf,
+                                (uw, uh),
+                                IconId::for_mode(i),
+                                (mcx, mcy - scale(10, cur.dpi)),
+                                scale(19, cur.dpi),
+                                (TEXT_DARK, 0.98),
+                                (mplate.l, mplate.t, mplate.r, mplate.b),
+                            );
+                        }
+                    }
                 }
                 draw_hrule(buf, uw, uh, lay.mx, lay.mr, lay.tog_adaptive.b + scale(2, cur.dpi), BORDER);
                 draw_hrule(buf, uw, uh, lay.mx, lay.mr, lay.scene_preset_row.b + scale(2, cur.dpi), BORDER);
                 draw_hrule(buf, uw, uh, lay.mx, lay.mr, lay.tog_atmosphere.b + scale(2, cur.dpi), BORDER);
                 draw_toggle_pult(buf, (uw, uh), lay.tog_adaptive, cur.tog_anim[14], cur.pressed == HoverTarget::Toggle(14), cur.dpi);
-                let preset_plate = draw_seg_bar(buf, (uw, uh), lay.scene_preset_bar, 3, cur.preset_anim, cur.dpi);
+                let preset_plate = draw_seg_bar(buf, (uw, uh), lay.scene_preset_bar, &lay.scene_presets, cur.preset_anim, cur.dpi);
                 draw_toggle_pult(buf, (uw, uh), lay.tog_atmosphere, cur.tog_anim[13], cur.pressed == HoverTarget::Toggle(13), cur.dpi);
                 let frac = ((settings.opacity_pct as f32 - 35.0) / 65.0).clamp(0.0, 1.0);
                 let sl_act = cur.drag == DragTarget::Opacity || cur.hover == HoverTarget::Slider;
@@ -1006,32 +1080,53 @@ unsafe fn present_settings() {
                     TEXT_MUTED,
                     DT_RIGHT | DT_END_ELLIPSIS,
                 );
-                for (i, (&m, mr)) in MODE_VALS.iter().zip(lay.modes.iter()).enumerate() {
-                    let mcy = (mr.t + mr.b) / 2;
-                    let col = if cur.hover == HoverTarget::Mode(i) { TEXT_PRI } else { TEXT_MUTED };
-                    draw_text(
-                        surf.dc,
-                        cur.fonts.reg,
-                        m.label(),
-                        RECT { left: mr.l + 2, top: mcy + scale(6, cur.dpi), right: mr.r - 2, bottom: mcy + scale(22, cur.dpi) },
-                        col,
-                        DT_CENTER | DT_END_ELLIPSIS,
-                    );
+                if let Some(act) = mode_settled {
+                    for (i, (&m, mr)) in MODE_VALS.iter().zip(lay.modes.iter()).enumerate() {
+                        let mcy = (mr.t + mr.b) / 2;
+                        let (font, col) = if i == act {
+                            (cur.fonts.semi, TEXT_DARK)
+                        } else if cur.hover == HoverTarget::Mode(i) {
+                            (cur.fonts.reg, TEXT_PRI)
+                        } else {
+                            (cur.fonts.reg, TEXT_MUTED)
+                        };
+                        draw_text(
+                            surf.dc,
+                            font,
+                            m.label(),
+                            RECT { left: mr.l + 2, top: mcy + scale(6, cur.dpi), right: mr.r - 2, bottom: mcy + scale(22, cur.dpi) },
+                            col,
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                    }
+                } else {
+                    for (i, (&m, mr)) in MODE_VALS.iter().zip(lay.modes.iter()).enumerate() {
+                        let mcy = (mr.t + mr.b) / 2;
+                        let col = if cur.hover == HoverTarget::Mode(i) { TEXT_PRI } else { TEXT_MUTED };
+                        draw_text(
+                            surf.dc,
+                            cur.fonts.reg,
+                            m.label(),
+                            RECT { left: mr.l + 2, top: mcy + scale(6, cur.dpi), right: mr.r - 2, bottom: mcy + scale(22, cur.dpi) },
+                            col,
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                    }
+                    let saved = SaveDC(surf.dc);
+                    IntersectClipRect(surf.dc, mplate.l, mplate.t, mplate.r, mplate.b);
+                    for (&m, mr) in MODE_VALS.iter().zip(lay.modes.iter()) {
+                        let mcy = (mr.t + mr.b) / 2;
+                        draw_text(
+                            surf.dc,
+                            cur.fonts.semi,
+                            m.label(),
+                            RECT { left: mr.l + 2, top: mcy + scale(6, cur.dpi), right: mr.r - 2, bottom: mcy + scale(22, cur.dpi) },
+                            TEXT_DARK,
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                    }
+                    RestoreDC(surf.dc, saved);
                 }
-                let saved = SaveDC(surf.dc);
-                IntersectClipRect(surf.dc, mplate.l, mplate.t, mplate.r, mplate.b);
-                for (&m, mr) in MODE_VALS.iter().zip(lay.modes.iter()) {
-                    let mcy = (mr.t + mr.b) / 2;
-                    draw_text(
-                        surf.dc,
-                        cur.fonts.semi,
-                        m.label(),
-                        RECT { left: mr.l + 2, top: mcy + scale(6, cur.dpi), right: mr.r - 2, bottom: mcy + scale(22, cur.dpi) },
-                        TEXT_DARK,
-                        DT_CENTER | DT_END_ELLIPSIS,
-                    );
-                }
-                RestoreDC(surf.dc, saved);
 
                 draw_text(surf.dc, cur.fonts.reg, settings.mode.desc(), lay.mode_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.fonts.small, "Поведение", lay.grp_beh_rc.to_rect(), TEXT_MUTED, DT_LEFT);
@@ -1039,7 +1134,7 @@ unsafe fn present_settings() {
                 draw_text(surf.dc, cur.fonts.small, &ui::auto_status_label(), lay.adaptive_sub_rc.to_rect(), if settings.adaptive_mood { ACCENT_HOV } else { TEXT_MUTED }, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.fonts.reg, "Интенсивность реакции", RECT { left: lay.scene_preset_row.l, top: lay.scene_preset_row.t + scale(3, cur.dpi), right: lay.scene_preset_bar.l - scale(10, cur.dpi), bottom: lay.scene_preset_row.t + scale(21, cur.dpi) }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.fonts.small, "Отклик на бочку, снейр и дроп", RECT { left: lay.scene_preset_row.l, top: lay.scene_preset_row.t + scale(22, cur.dpi), right: lay.scene_preset_bar.l - scale(10, cur.dpi), bottom: lay.scene_preset_row.b - scale(2, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
-                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: preset_plate, rects: &lay.scene_presets, labels: &["Спокойно", "Баланс", "Драйв"], compact: false });
+                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: preset_plate, rects: &lay.scene_presets, labels: &["Спокойно", "Баланс", "Драйв"], compact: false, settled_idx: settled_index(cur.preset_anim, 3) });
                 draw_text(surf.dc, cur.fonts.reg, "Микропогода и частицы", RECT { left: lay.tog_atmosphere.l, top: lay.tog_atmosphere.t + scale(3, cur.dpi), right: lay.tog_atmosphere.r - scale(48, cur.dpi), bottom: lay.tog_atmosphere.t + scale(21, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.fonts.small, "Фоновая пыль в такт динамике трека", lay.atmosphere_sub_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 draw_text(surf.dc, cur.fonts.reg, "Прозрачность окна", RECT { left: lay.opacity_row.l, top: lay.opacity_row.t + scale(4, cur.dpi), right: lay.slider_rect.l - scale(10, cur.dpi), bottom: lay.opacity_row.t + scale(22, cur.dpi) }, TEXT_PRI, DT_LEFT);
@@ -1269,12 +1364,13 @@ unsafe fn present_settings() {
                 }
             }
             4 => {
+                let (bridge_cached, edge_mon_cached) = cached_tab4_labels();
                 draw_text(surf.dc, cur.fonts.title, "Окно и источники", lay.h1_rc.to_rect(), TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.fonts.small, "Форма виджета", lay.form_grp_rc.to_rect(), TEXT_MUTED, DT_LEFT);
-                let form_plate = draw_seg_bar(buf, (uw, uh), lay.forms_bar, 3, cur.form_anim, cur.dpi);
+                let form_plate = draw_seg_bar(buf, (uw, uh), lay.forms_bar, &lay.forms, cur.form_anim, cur.dpi);
                 draw_text(surf.dc, cur.fonts.reg, "Тип окна", RECT { left: lay.mx, top: lay.form_row.t + scale(2, cur.dpi), right: lay.forms_bar.l - scale(10, cur.dpi), bottom: lay.form_row.t + scale(19, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.fonts.small, settings.window_form.desc(), lay.form_desc_rc.to_rect(), TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
-                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: form_plate, rects: &lay.forms, labels: &["Карточка", "Остров", "Кромка"], compact: false });
+                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: form_plate, rects: &lay.forms, labels: &["Карточка", "Остров", "Кромка"], compact: false, settled_idx: settled_index(cur.form_anim, 3) });
 
                 match settings.window_form {
                     WindowForm::Card => {
@@ -1294,20 +1390,20 @@ unsafe fn present_settings() {
                         draw_text(surf.dc, cur.fonts.small, &format!("Высота полосы: {} px", settings.edge_height_px), lay.edge_h_lbl_rc.to_rect(), TEXT_PRI, DT_LEFT);
                         draw_slider_pult(buf, (uw, uh), lay.edge_int_slider, i_frac, cur.drag == DragTarget::EdgeIntensity || cur.hover == HoverTarget::EdgeIntSlider, cur.dpi);
                         draw_slider_pult(buf, (uw, uh), lay.edge_h_slider, h_frac, cur.drag == DragTarget::EdgeHeight || cur.hover == HoverTarget::EdgeHeightSlider, cur.dpi);
-                        let edge_plate = draw_seg_bar(buf, (uw, uh), lay.edge_presets_bar, 3, cur.edge_anim, cur.dpi);
+                        let edge_plate = draw_seg_bar(buf, (uw, uh), lay.edge_presets_bar, &lay.edge_presets, cur.edge_anim, cur.dpi);
                         let edge_labels = [EDGE_VALS[0].label(), EDGE_VALS[1].label(), EDGE_VALS[2].label()];
-                        draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: edge_plate, rects: &lay.edge_presets, labels: &edge_labels, compact: true });
+                        draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: edge_plate, rects: &lay.edge_presets, labels: &edge_labels, compact: true, settled_idx: settled_index(cur.edge_anim, 3) });
                         let mf = btn_fill(BAY_BG, ELEV_BG, HoverTarget::EdgeMonBox, &cur);
                         fill_round(buf, uw, uh, lay.edge_mon_box, mf, BORDER_CTRL, sc(5));
-                        draw_text(surf.dc, cur.fonts.small, &ui::edge_monitor_label(), lay.edge_mon_box.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
+                        draw_text(surf.dc, cur.fonts.small, &edge_mon_cached, lay.edge_mon_box.to_rect(), TEXT_PRI, DT_CENTER | DT_END_ELLIPSIS);
                     }
                 }
 
                 draw_hrule(buf, uw, uh, lay.mx, lay.mr, lay.src_grp_rc.t - scale(5, cur.dpi), BORDER);
                 draw_text(surf.dc, cur.fonts.small, "Источник и мост", lay.src_grp_rc.to_rect(), TEXT_MUTED, DT_LEFT);
-                let src_plate = draw_seg_bar(buf, (uw, uh), lay.source_presets_bar, 3, cur.src_anim, cur.dpi);
+                let src_plate = draw_seg_bar(buf, (uw, uh), lay.source_presets_bar, &lay.source_presets, cur.src_anim, cur.dpi);
                 let src_labels = [SRC_VALS[0].label(), SRC_VALS[1].label(), SRC_VALS[2].label()];
-                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: src_plate, rects: &lay.source_presets, labels: &src_labels, compact: true });
+                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: src_plate, rects: &lay.source_presets, labels: &src_labels, compact: true, settled_idx: settled_index(cur.src_anim, 3) });
                 fill_round(buf, uw, uh, lay.source_box, BAY_BG, BORDER_CTRL, sc(5));
                 draw_icon(buf, (uw, uh), IconId::ChevronLeft, ((lay.source_prev.l + lay.source_prev.r) / 2, (lay.source_prev.t + lay.source_prev.b) / 2), scale(11, cur.dpi), TEXT_MUTED, 0.95);
                 draw_icon(buf, (uw, uh), IconId::ChevronRight, ((lay.source_next.l + lay.source_next.r) / 2, (lay.source_next.t + lay.source_next.b) / 2), scale(11, cur.dpi), TEXT_MUTED, 0.95);
@@ -1326,8 +1422,8 @@ unsafe fn present_settings() {
                 let bw = measure_text_w(surf.dc, cur.fonts.reg, "Мост браузера ");
                 draw_text(surf.dc, cur.fonts.reg, "Мост браузера", RECT { left: lay.mx, top: lay.tog_bridge.t + scale(1, cur.dpi), right: lay.mx + bw + scale(4, cur.dpi), bottom: lay.tog_bridge.t + scale(19, cur.dpi) }, TEXT_PRI, DT_LEFT);
                 draw_text(surf.dc, cur.fonts.mono, "127.0.0.1:47321", RECT { left: lay.mx + bw + scale(2, cur.dpi), top: lay.tog_bridge.t + scale(2, cur.dpi), right: lay.bridge_ext_btn.l - scale(6, cur.dpi), bottom: lay.tog_bridge.t + scale(19, cur.dpi) }, TEXT_MUTED, DT_LEFT | DT_END_ELLIPSIS);
-                let b_lbl = if settings.bridge_enabled { ui::bridge_status_label() } else { "Мост выключен".to_string() };
-                draw_text(surf.dc, cur.fonts.small, &b_lbl, lay.bridge_status_rc.to_rect(), if settings.bridge_enabled { TEXT_MUTED } else { TEXT_DISABLED }, DT_LEFT | DT_END_ELLIPSIS);
+                let b_lbl = if settings.bridge_enabled { bridge_cached.as_str() } else { "Мост выключен" };
+                draw_text(surf.dc, cur.fonts.small, b_lbl, lay.bridge_status_rc.to_rect(), if settings.bridge_enabled { TEXT_MUTED } else { TEXT_DISABLED }, DT_LEFT | DT_END_ELLIPSIS);
                 let ef = btn_fill(BAY_BG, ELEV_BG, HoverTarget::BridgeExtBtn, &cur);
                 fill_round(buf, uw, uh, lay.bridge_ext_btn, ef, BORDER_CTRL, sc(5));
                 draw_text(surf.dc, cur.fonts.small, "Расширение", lay.bridge_ext_btn.to_rect(), TEXT_PRI, DT_CENTER);
@@ -1348,19 +1444,23 @@ unsafe fn present_settings() {
                 }
 
                 draw_text(surf.dc, cur.fonts.small, "FPS стол", lay.desk_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT);
-                let dfps_plate = draw_seg_bar(buf, (uw, uh), lay.desk_fps_bar, 4, cur.desk_fps_anim, cur.dpi);
-                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: dfps_plate, rects: &lay.desk_fps_btns, labels: &["15", "30", "60", "Макс"], compact: true });
+                let dfps_plate = draw_seg_bar(buf, (uw, uh), lay.desk_fps_bar, &lay.desk_fps_btns, cur.desk_fps_anim, cur.dpi);
+                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: dfps_plate, rects: &lay.desk_fps_btns, labels: &["15", "30", "60", "Макс"], compact: true, settled_idx: settled_index(cur.desk_fps_anim, 4) });
                 draw_text(surf.dc, cur.fonts.small, "FPS игры", lay.fs_fps_lbl.to_rect(), TEXT_PRI, DT_LEFT);
-                let ffps_plate = draw_seg_bar(buf, (uw, uh), lay.fs_fps_bar, 4, cur.fs_fps_anim, cur.dpi);
-                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: ffps_plate, rects: &lay.fs_fps_btns, labels: &["15", "30", "60", "Макс"], compact: true });
+                let ffps_plate = draw_seg_bar(buf, (uw, uh), lay.fs_fps_bar, &lay.fs_fps_btns, cur.fs_fps_anim, cur.dpi);
+                draw_seg_labels(surf.dc, cur.fonts, SegTextSpec { plate: ffps_plate, rects: &lay.fs_fps_btns, labels: &["15", "30", "60", "Макс"], compact: true, settled_idx: settled_index(cur.fs_fps_anim, 4) });
 
                 draw_hrule(buf, uw, uh, lay.mx, lay.mr, lay.uiaccess_row.t - scale(2, cur.dpi), BORDER);
                 let uia_on = updater::is_uiaccess_active();
-                let uia_msg = updater::uiaccess_status_message();
-                let uia_lbl = if uia_on || uia_msg.is_empty() {
+                let uia_lbl = if uia_on {
                     "UIAccess для полноэкранных игр (Band 2)".to_string()
                 } else {
-                    format!("UIAccess: {uia_msg}")
+                    let uia_msg = updater::uiaccess_status_message();
+                    if uia_msg.is_empty() {
+                        "UIAccess для полноэкранных игр (Band 2)".to_string()
+                    } else {
+                        format!("UIAccess: {uia_msg}")
+                    }
                 };
                 draw_text(surf.dc, cur.fonts.reg, &uia_lbl, RECT { left: lay.mx, top: lay.uiaccess_row.t, right: lay.uiaccess_btn.l - scale(8, cur.dpi), bottom: lay.uiaccess_row.b }, TEXT_PRI, DT_LEFT | DT_END_ELLIPSIS);
                 let ufill = if uia_on { ELEV_BG } else { btn_fill(ACCENT, ACCENT_HOV, HoverTarget::UiAccessBtn, &cur) };
@@ -1706,17 +1806,24 @@ unsafe fn present_settings() {
                 *p |= 0xFF00_0000;
             }
         } else {
-            let band = wr.ceil() as i32 + 2;
-            for y in 0..h {
-                if y > band && y < h - band {
-                    blend_px(buf, uw, uh, 0, y, BORDER_FRAME, 0.92);
-                    blend_px(buf, uw, uh, w - 1, y, BORDER_FRAME, 0.92);
-                    continue;
-                }
-                for x in 0..w {
-                    let d = sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, w as f32 * 0.5, h as f32 * 0.5, w as f32 * 0.5 - 0.8, h as f32 * 0.5 - 0.8, wr);
-                    if d.abs() < 1.1 {
-                        blend_px(buf, uw, uh, x, y, BORDER_FRAME, (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.92);
+            let band = (wr.ceil() as i32 + 2).min(w / 2).min(h / 2);
+            // Fast straight edges + corner-only SDF (zero sqrt across full frame width)
+            draw_hrule(buf, uw, uh, band, w - band, 0, BORDER_FRAME);
+            draw_hrule(buf, uw, uh, band, w - band, h - 1, BORDER_FRAME);
+            draw_vrule(buf, uw, uh, 0, band, h - band, BORDER_FRAME);
+            draw_vrule(buf, uw, uh, w - 1, band, h - band, BORDER_FRAME);
+            let hwf = w as f32 * 0.5;
+            let hhf = h as f32 * 0.5;
+            for (y0, y1) in [(0, band), (h - band, h)] {
+                for y in y0..y1 {
+                    let fy = y as f32 + 0.5;
+                    for (x0, x1) in [(0, band), (w - band, w)] {
+                        for x in x0..x1 {
+                            let d = sd_round_rect(x as f32 + 0.5, fy, hwf, hhf, hwf - 0.8, hhf - 0.8, wr);
+                            if d.abs() < 1.1 {
+                                blend_px(buf, uw, uh, x, y, BORDER_FRAME, (1.0 - d.abs() / 1.1).clamp(0.0, 1.0) * 0.92);
+                            }
+                        }
                     }
                 }
             }
@@ -1760,11 +1867,6 @@ pub fn tick_and_draw() {
         return;
     }
     let now = std::time::Instant::now();
-    let dt = LAST_TICK.with(|c| {
-        let prev = c.get().unwrap_or(now);
-        c.set(Some(now));
-        now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05)
-    });
 
     let mut cur = st();
     if cur.hwnd.is_null() || !cur.visible || cur.minimized {
@@ -1773,120 +1875,24 @@ pub fn tick_and_draw() {
 
     let (settings, _) = ui::current_settings_and_sources();
     let reduced = a11y::is_reduced_motion();
-    let k = 1.0 - (-18.0 * dt).exp();
-    let mut needs_paint = cur.dirty;
-
-    // Detect inspector readout changes -> flash changed tile brass
-    let ro_sig = (mode_index(settings.mode), pal_index(settings.palette), preset_index(settings.scene_preset), settings.opacity_pct);
-    if ro_sig != cur.last_ro_sig {
-        if ro_sig.0 != cur.last_ro_sig.0 { cur.ro_flash[0] = 1.0; }
-        if ro_sig.1 != cur.last_ro_sig.1 { cur.ro_flash[1] = 1.0; }
-        if ro_sig.2 != cur.last_ro_sig.2 { cur.ro_flash[2] = 1.0; }
-        if ro_sig.3 != cur.last_ro_sig.3 { cur.ro_flash[3] = 1.0; }
-        cur.last_ro_sig = ro_sig;
-        needs_paint = true;
-    }
-    for f in &mut cur.ro_flash {
-        if *f > 0.01 {
-            *f = (*f - dt * 2.8).max(0.0);
-            needs_paint = true;
-        }
-    }
-
-    if cur.toast_t > 0.0 {
-        cur.toast_t = (cur.toast_t - dt).max(0.0);
-        needs_paint = true;
-    }
-    if cur.pulse_energy > 0.01 {
-        cur.pulse_energy = (cur.pulse_energy - dt * 2.4).max(0.0);
-        needs_paint = true;
-    }
-
-    // Hold-to-exit asymmetric animation: 750ms linear forward, 180ms fast snapback
-    if cur.exit_holding && !cur.exit_triggered {
-        cur.exit_hold_t = (cur.exit_hold_t + dt / 0.75).min(1.0);
-        needs_paint = true;
-        if cur.exit_hold_t >= 1.0 {
-            cur.exit_triggered = true;
-            cur.exit_holding = false;
-            set_st(cur);
-            unsafe { ReleaseCapture(); }
-            ui::request_exit();
-            return;
-        }
-    } else if cur.exit_hold_t > 0.005 {
-        cur.exit_hold_t = (cur.exit_hold_t - dt / 0.18).max(0.0);
-        needs_paint = true;
-    } else {
-        cur.exit_hold_t = 0.0;
-    }
-
-    // Refresh hashes
     let (mt, ma, mp) = ui::current_media_summary();
-    let mh = media_hash(&mt, &ma, mp);
-    if mh != cur.last_media_hash {
-        cur.last_media_hash = mh;
-        needs_paint = true;
-    }
-    let cov_now = ui::current_cover_colors();
-    if cov_now != cur.last_cover_rgb {
-        cur.last_cover_rgb = cov_now;
-        if cur.active_tab == 1 || settings.palette == PaletteKind::Cover {
-            needs_paint = true;
-        }
-    }
-    if cur.active_tab == 3 {
-        let sig = format!("{}|{}|{:?}", ui::active_media_app_name(), ui::current_lyrics_status().label(), ui::current_lyrics_offsets_list());
-        let lh = text_hash(&sig);
-        if lh != cur.last_lyrics_hash { cur.last_lyrics_hash = lh; needs_paint = true; }
-    }
-    if cur.active_tab == 4 {
-        let bh = text_hash(&format!("{}|{}", ui::bridge_status_label(), ui::edge_monitor_label()));
-        if bh != cur.last_bridge_hash { cur.last_bridge_hash = bh; needs_paint = true; }
-    }
-    let upd_rev = updater::state_rev();
-    if upd_rev != cur.last_update_rev {
-        cur.last_update_rev = upd_rev;
-        if cur.active_tab == 6 || cur.active_tab == 4 { needs_paint = true; }
-    }
-
-    // Real-time stereo VU + preview animation
     let live_on = mp && !cur.signal_paused;
-    let bars = ui::current_audio_bars_mini();
-    let gain = match settings.scene_preset {
-        ScenePreset::Calm => 0.65,
-        ScenePreset::Balanced => 1.0,
-        ScenePreset::Drive => 1.32,
-    };
-    let avg_l = (bars[0] + bars[1] + bars[2] + bars[3]) * 0.25;
-    let avg_r = (bars[4] + bars[5] + bars[6] + bars[7]) * 0.25;
-    if live_on && !reduced {
-        cur.vu_phase += dt * (0.9 + gain * 0.65);
-        needs_paint = true;
-    }
-    let target_l = if live_on { (avg_l * 1.35 * gain + cur.pulse_energy * 0.45).clamp(0.04, 1.0) } else { 0.03 };
-    let target_r = if live_on { (avg_r * 1.35 * gain + cur.pulse_energy * 0.40).clamp(0.04, 1.0) } else { 0.03 };
-    let vu_k = 1.0 - (-22.0 * dt).exp();
-    cur.vu_l += (target_l - cur.vu_l) * vu_k;
-    cur.vu_r += (target_r - cur.vu_r) * vu_k;
-    cur.vu_peak_l = if cur.vu_l > cur.vu_peak_l { cur.vu_l } else { (cur.vu_peak_l - dt * 0.34).max(0.0) };
-    cur.vu_peak_r = if cur.vu_r > cur.vu_peak_r { cur.vu_r } else { (cur.vu_peak_r - dt * 0.34).max(0.0) };
 
-    if cur.drag == DragTarget::None && cur.dock_glow > 0.01 {
-        cur.dock_glow = (cur.dock_glow - dt * 2.2).max(0.0);
-        needs_paint = true;
-    }
-
-    // Gliding indicators & transitions
-    needs_paint |= step_anim(&mut cur.tab_anim, cur.active_tab as f32, k, reduced);
-    needs_paint |= step_anim(&mut cur.tab_trans_t, 0.0, 1.0 - (-16.0 * dt).exp(), reduced);
-    needs_paint |= step_anim(&mut cur.mode_anim, mode_index(settings.mode) as f32, k, reduced);
-    needs_paint |= step_anim(&mut cur.preset_anim, preset_index(settings.scene_preset) as f32, k, reduced);
-    needs_paint |= step_anim(&mut cur.form_anim, form_index(settings.window_form) as f32, k, reduced);
-    needs_paint |= step_anim(&mut cur.edge_anim, edge_index(settings.edge_layout) as f32, k, reduced);
-    needs_paint |= step_anim(&mut cur.src_anim, src_index(settings.source_filter) as f32, k, reduced);
-    needs_paint |= step_anim(&mut cur.desk_fps_anim, fps_index(settings.desktop_fps_cap) as f32, k, reduced);
-    needs_paint |= step_anim(&mut cur.fs_fps_anim, fps_index(settings.fs_fps_cap) as f32, k, reduced);
+    let mut has_fast_anim = cur.tab_trans_t > 0.008
+        || cur.exit_holding
+        || cur.exit_hold_t > 0.005
+        || cur.pulse_energy > 0.01
+        || (cur.drag == DragTarget::None && cur.dock_glow > 0.01)
+        || cur.ro_flash.iter().any(|&f| f > 0.01)
+        || (cur.toast_t > 0.0 && cur.toast_t <= 0.40)
+        || (cur.tab_anim - cur.active_tab as f32).abs() > 0.002
+        || (cur.mode_anim - mode_index(settings.mode) as f32).abs() > 0.002
+        || (cur.preset_anim - preset_index(settings.scene_preset) as f32).abs() > 0.002
+        || (cur.form_anim - form_index(settings.window_form) as f32).abs() > 0.002
+        || (cur.edge_anim - edge_index(settings.edge_layout) as f32).abs() > 0.002
+        || (cur.src_anim - src_index(settings.source_filter) as f32).abs() > 0.002
+        || (cur.desk_fps_anim - fps_index(settings.desktop_fps_cap) as f32).abs() > 0.002
+        || (cur.fs_fps_anim - fps_index(settings.fs_fps_cap) as f32).abs() > 0.002;
 
     let targets = [
         if settings.show_media { 1.0 } else { 0.0 },
@@ -1915,6 +1921,182 @@ pub fn tick_and_draw() {
         if settings.bridge_enabled { 1.0 } else { 0.0 },
         if settings.minimize_temp_restore { 1.0 } else { 0.0 },
     ];
+    if !has_fast_anim {
+        has_fast_anim = cur.tog_anim.iter().zip(targets.iter()).any(|(&a, &tgt)| (a - tgt).abs() > 0.002);
+    }
+
+    let ro_sig = (mode_index(settings.mode), pal_index(settings.palette), preset_index(settings.scene_preset), settings.opacity_pct);
+    let mh = media_hash(&mt, &ma, mp);
+    let upd_rev = updater::state_rev();
+    let immediate = cur.dirty || ro_sig != cur.last_ro_sig || mh != cur.last_media_hash || upd_rev != cur.last_update_rev;
+
+    // Throttle passive paints so Settings never burns CPU at 144-240 Hz alongside DwmFlush().
+    if !immediate {
+        let elapsed = LAST_PAINT.with(|c| {
+            c.get()
+                .map(|p| now.duration_since(p))
+                .unwrap_or(std::time::Duration::from_secs(1))
+        });
+        let min_gap = if has_fast_anim {
+            std::time::Duration::from_millis(15)
+        } else if live_on && !reduced {
+            std::time::Duration::from_millis(33)
+        } else if cur.toast_t > 0.0 {
+            std::time::Duration::from_millis(50)
+        } else {
+            std::time::Duration::from_millis(120)
+        };
+        if elapsed < min_gap {
+            if cur.pos_dirty {
+                cur.pos_dirty = false;
+                set_st(cur);
+                unsafe {
+                    SetWindowPos(cur.hwnd, ptr::null_mut(), cur.win_x, cur.win_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            return;
+        }
+    }
+
+    let raw_dt = LAST_TICK.with(|c| {
+        let prev = c.get().unwrap_or(now);
+        c.set(Some(now));
+        now.duration_since(prev).as_secs_f32()
+    });
+    // Avoid a 70% first-frame jump when waking from idle before an animation starts.
+    let dt = if raw_dt > 0.065 {
+        0.016
+    } else {
+        raw_dt.clamp(0.001, 0.05)
+    };
+
+    let k = 1.0 - (-24.0 * dt).exp();
+    let mut needs_paint = cur.dirty;
+
+    // Detect inspector readout changes -> flash changed tile brass
+    if ro_sig != cur.last_ro_sig {
+        if ro_sig.0 != cur.last_ro_sig.0 { cur.ro_flash[0] = 1.0; }
+        if ro_sig.1 != cur.last_ro_sig.1 { cur.ro_flash[1] = 1.0; }
+        if ro_sig.2 != cur.last_ro_sig.2 { cur.ro_flash[2] = 1.0; }
+        if ro_sig.3 != cur.last_ro_sig.3 { cur.ro_flash[3] = 1.0; }
+        cur.last_ro_sig = ro_sig;
+        needs_paint = true;
+    }
+    for f in &mut cur.ro_flash {
+        if *f > 0.01 {
+            *f = (*f - dt * 2.8).max(0.0);
+            needs_paint = true;
+        }
+    }
+
+    if cur.toast_t > 0.0 {
+        let prev_fade = cur.toast_t <= 0.40;
+        cur.toast_t = (cur.toast_t - dt).max(0.0);
+        if prev_fade || cur.toast_t <= 0.40 {
+            needs_paint = true;
+        }
+    }
+    if cur.pulse_energy > 0.01 {
+        cur.pulse_energy = (cur.pulse_energy - dt * 2.4).max(0.0);
+        needs_paint = true;
+    }
+
+    // Hold-to-exit asymmetric animation: 750ms linear forward, 180ms fast snapback
+    if cur.exit_holding && !cur.exit_triggered {
+        cur.exit_hold_t = (cur.exit_hold_t + dt / 0.75).min(1.0);
+        needs_paint = true;
+        if cur.exit_hold_t >= 1.0 {
+            cur.exit_triggered = true;
+            cur.exit_holding = false;
+            set_st(cur);
+            unsafe { ReleaseCapture(); }
+            ui::request_exit();
+            return;
+        }
+    } else if cur.exit_hold_t > 0.005 {
+        cur.exit_hold_t = (cur.exit_hold_t - dt / 0.18).max(0.0);
+        needs_paint = true;
+    } else {
+        cur.exit_hold_t = 0.0;
+    }
+
+    // Refresh hashes (with TTL caching for expensive Win32/Vec queries)
+    if mh != cur.last_media_hash {
+        cur.last_media_hash = mh;
+        needs_paint = true;
+    }
+    let cov_now = ui::current_cover_colors();
+    if cov_now != cur.last_cover_rgb {
+        cur.last_cover_rgb = cov_now;
+        if cur.active_tab == 1 || settings.palette == PaletteKind::Cover {
+            needs_paint = true;
+        }
+    }
+    if cur.active_tab == 3 {
+        let poll_due = TAB3_POLL.with(|c| {
+            let (t_opt, prev_h) = c.get();
+            let due = immediate || t_opt.map(|t| now.duration_since(t) >= std::time::Duration::from_millis(250)).unwrap_or(true);
+            if due {
+                let sig = format!("{}|{}|{:?}", ui::active_media_app_name(), ui::current_lyrics_status().label(), ui::current_lyrics_offsets_list());
+                let lh = text_hash(&sig);
+                c.set((Some(now), lh));
+                Some(lh)
+            } else {
+                let _ = prev_h;
+                None
+            }
+        });
+        if let Some(lh) = poll_due {
+            if lh != cur.last_lyrics_hash { cur.last_lyrics_hash = lh; needs_paint = true; }
+        }
+    }
+    if cur.active_tab == 4 {
+        let (bl, em) = cached_tab4_labels();
+        let bh = text_hash(&format!("{bl}|{em}"));
+        if bh != cur.last_bridge_hash { cur.last_bridge_hash = bh; needs_paint = true; }
+    }
+    if upd_rev != cur.last_update_rev {
+        cur.last_update_rev = upd_rev;
+        if cur.active_tab == 6 || cur.active_tab == 4 { needs_paint = true; }
+    }
+
+    // Real-time stereo VU + preview animation
+    let bars = ui::current_audio_bars_mini();
+    let gain = match settings.scene_preset {
+        ScenePreset::Calm => 0.65,
+        ScenePreset::Balanced => 1.0,
+        ScenePreset::Drive => 1.32,
+    };
+    let avg_l = (bars[0] + bars[1] + bars[2] + bars[3]) * 0.25;
+    let avg_r = (bars[4] + bars[5] + bars[6] + bars[7]) * 0.25;
+    if live_on && !reduced {
+        cur.vu_phase += dt * (0.9 + gain * 0.65);
+        needs_paint = true;
+    }
+    let target_l = if live_on { (avg_l * 1.35 * gain + cur.pulse_energy * 0.45).clamp(0.04, 1.0) } else { 0.03 };
+    let target_r = if live_on { (avg_r * 1.35 * gain + cur.pulse_energy * 0.40).clamp(0.04, 1.0) } else { 0.03 };
+    let vu_k = 1.0 - (-22.0 * dt).exp();
+    cur.vu_l += (target_l - cur.vu_l) * vu_k;
+    cur.vu_r += (target_r - cur.vu_r) * vu_k;
+    cur.vu_peak_l = if cur.vu_l > cur.vu_peak_l { cur.vu_l } else { (cur.vu_peak_l - dt * 0.34).max(0.0) };
+    cur.vu_peak_r = if cur.vu_r > cur.vu_peak_r { cur.vu_r } else { (cur.vu_peak_r - dt * 0.34).max(0.0) };
+
+    if cur.drag == DragTarget::None && cur.dock_glow > 0.01 {
+        cur.dock_glow = (cur.dock_glow - dt * 2.2).max(0.0);
+        needs_paint = true;
+    }
+
+    // Gliding indicators & transitions
+    needs_paint |= step_anim(&mut cur.tab_anim, cur.active_tab as f32, k, reduced);
+    needs_paint |= step_anim(&mut cur.tab_trans_t, 0.0, 1.0 - (-18.0 * dt).exp(), reduced);
+    needs_paint |= step_anim(&mut cur.mode_anim, mode_index(settings.mode) as f32, k, reduced);
+    needs_paint |= step_anim(&mut cur.preset_anim, preset_index(settings.scene_preset) as f32, k, reduced);
+    needs_paint |= step_anim(&mut cur.form_anim, form_index(settings.window_form) as f32, k, reduced);
+    needs_paint |= step_anim(&mut cur.edge_anim, edge_index(settings.edge_layout) as f32, k, reduced);
+    needs_paint |= step_anim(&mut cur.src_anim, src_index(settings.source_filter) as f32, k, reduced);
+    needs_paint |= step_anim(&mut cur.desk_fps_anim, fps_index(settings.desktop_fps_cap) as f32, k, reduced);
+    needs_paint |= step_anim(&mut cur.fs_fps_anim, fps_index(settings.fs_fps_cap) as f32, k, reduced);
+
     for (a, &tgt) in cur.tog_anim.iter_mut().zip(targets.iter()) {
         needs_paint |= step_anim(a, tgt, k, reduced);
     }
@@ -1923,6 +2105,7 @@ pub fn tick_and_draw() {
         cur.dirty = false;
         cur.pos_dirty = false;
         set_st(cur);
+        LAST_PAINT.with(|c| c.set(Some(now)));
         unsafe { present_settings(); }
     } else if cur.pos_dirty {
         cur.pos_dirty = false;
@@ -1963,6 +2146,7 @@ fn switch_to_tab(next: usize) {
     let mut c = st();
     if c.active_tab != next && next < TAB_COUNT {
         if c.active_tab == 6 { set_backup_status(String::new()); }
+        if next == 4 { invalidate_tab4_cache(); }
         c.tab_dir = if next > c.active_tab { 1 } else { -1 };
         c.tab_trans_t = if a11y::is_reduced_motion() { 0.0 } else { 1.0 };
         c.active_tab = next;
@@ -2058,7 +2242,7 @@ unsafe fn activate_target(hwnd: HWND, target: HoverTarget, via_kb: bool) {
                 19 => { let mut hk = settings.hotkeys; hk.global_enabled = !hk.global_enabled; ui::set_hotkeys_config(hk); }
                 21 => { let mut hk = settings.hotkeys; hk.require_safe_mods = !hk.require_safe_mods; ui::set_hotkeys_config(hk); }
                 22 => ui::set_edge_show_subtitles(!settings.edge_show_subtitles),
-                23 => ui::set_bridge_enabled(!settings.bridge_enabled),
+                23 => { ui::set_bridge_enabled(!settings.bridge_enabled); invalidate_tab4_cache(); }
                 24 => ui::set_minimize_temp_restore(!settings.minimize_temp_restore),
                 _ => return,
             }
@@ -2142,16 +2326,16 @@ unsafe fn activate_target(hwnd: HWND, target: HoverTarget, via_kb: bool) {
         HoverTarget::BridgeExtBtn => ui::open_extension_folder(),
         HoverTarget::HkFsLink => switch_to_tab(4),
         HoverTarget::SourcePreset(i) => {
-            if let Some(&sf) = SRC_VALS.get(i) { ui::set_source_filter(sf); ui::set_preferred_source(String::new()); sync_settings_ui(); }
+            if let Some(&sf) = SRC_VALS.get(i) { ui::set_source_filter(sf); ui::set_preferred_source(String::new()); invalidate_tab4_cache(); sync_settings_ui(); }
         }
-        HoverTarget::SourcePrev => { cycle_source(-1); sync_settings_ui(); }
-        HoverTarget::SourceNext | HoverTarget::SourceBox => { cycle_source(1); sync_settings_ui(); }
+        HoverTarget::SourcePrev => { cycle_source(-1); invalidate_tab4_cache(); sync_settings_ui(); }
+        HoverTarget::SourceNext | HoverTarget::SourceBox => { cycle_source(1); invalidate_tab4_cache(); sync_settings_ui(); }
         HoverTarget::Form(i) => {
             if let Some(&fm) = FORM_VALS.get(i) { ui::set_window_form(fm); trigger_pulse(0.6); show_toast(format!("Форма: {}", fm.label())); }
         }
         HoverTarget::ResetIslandBtn => { ui::reset_island_position(); show_toast("Остров возвращён в центр"); }
         HoverTarget::EdgePreset(i) => { if let Some(&ep) = EDGE_VALS.get(i) { ui::set_edge_layout(ep); sync_settings_ui(); } }
-        HoverTarget::EdgeMonBox => { ui::cycle_edge_monitor(1); sync_settings_ui(); }
+        HoverTarget::EdgeMonBox => { ui::cycle_edge_monitor(1); invalidate_tab4_cache(); sync_settings_ui(); }
         HoverTarget::UiAccessBtn => { if !updater::is_uiaccess_active() { updater::install_uiaccess_self(); sync_settings_ui(); } }
         HoverTarget::DeskFps(i) => { if let Some(&cap) = FpsCap::ALL.get(i) { ui::set_desktop_fps_cap(cap); sync_settings_ui(); } }
         HoverTarget::FsFps(i) => { if let Some(&cap) = FpsCap::ALL.get(i) { ui::set_fs_fps_cap(cap); sync_settings_ui(); } }
@@ -2748,7 +2932,9 @@ pub fn open_settings(owner: HWND) {
     let hwnd = if st().hwnd.is_null() { unsafe { create_settings_window(owner) } } else { st().hwnd };
     if hwnd.is_null() { return; }
     let mut cur = st(); cur.visible = true; cur.minimized = false; cur.dirty = true; cur.exit_holding = false; cur.exit_hold_t = 0.0; set_st(cur);
+    invalidate_tab4_cache();
     LAST_TICK.with(|c| c.set(Some(std::time::Instant::now())));
+    LAST_PAINT.with(|c| c.set(None));
     unsafe {
         present_settings();
         if IsIconic(hwnd) != 0 { ShowWindow(hwnd, SW_RESTORE); } else { ShowWindow(hwnd, SW_SHOW); }
@@ -2929,5 +3115,33 @@ mod tests {
         assert_eq!(compute_settings_dock(100 - 8 - 616 + 10, 124, 616, 96, widget), (100 - 8 - 616, 120, DockSide::Left));
         let edge = Some((0, 900, 1920, 968, WindowForm::EdgeAura));
         assert_eq!(compute_settings_dock(100, 900, 616, 96, edge).2, DockSide::None);
+    }
+
+    #[test]
+    fn seg_plate_aligns_with_weighted_and_equal_rects() {
+        for dpi in [96, 120, 144] {
+            let lay = TabLayout::compute(scale(BASE_W, dpi), scale(BASE_H, dpi), dpi);
+            let pad = scale(3, dpi);
+            for (name, outer, rects) in [
+                ("scene", lay.scene_preset_bar, &lay.scene_presets[..]),
+                ("form", lay.forms_bar, &lay.forms[..]),
+                ("edge", lay.edge_presets_bar, &lay.edge_presets[..]),
+                ("src", lay.source_presets_bar, &lay.source_presets[..]),
+                ("desk_fps", lay.desk_fps_bar, &lay.desk_fps_btns[..]),
+                ("fs_fps", lay.fs_fps_bar, &lay.fs_fps_btns[..]),
+            ] {
+                for (i, expected) in rects.iter().enumerate() {
+                    let got = seg_plate_rect(rects, i as f32);
+                    assert_eq!(got.l, expected.l, "{name}[{i}] left mismatch at dpi={dpi}");
+                    assert_eq!(got.r, expected.r, "{name}[{i}] right mismatch at dpi={dpi}");
+                    assert_eq!(got.t, expected.t, "{name}[{i}] top mismatch at dpi={dpi}");
+                    assert_eq!(got.b, expected.b, "{name}[{i}] bottom mismatch at dpi={dpi}");
+                    assert!(got.l >= outer.l + pad && got.r <= outer.r - pad && got.t >= outer.t + pad && got.b <= outer.b - pad, "{name}[{i}] plate {got:?} too close to outer {outer:?}");
+                }
+                assert_eq!(settled_index(0.0, rects.len()), Some(0));
+                assert_eq!(settled_index(0.5, rects.len()), None);
+                assert_eq!(settled_index((rects.len() - 1) as f32, rects.len()), Some(rects.len() - 1));
+            }
+        }
     }
 }

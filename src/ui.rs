@@ -7034,8 +7034,8 @@ pub fn run() {
                 WaitMessage();
                 next_frame_at = Instant::now();
             } else if settings_open && (!is_vis || is_fs_hidden || is_idle) {
-                // Keep Settings animations, hover, and live audio meter responsive even when the visualizer is hidden or idle.
-                sleep_until_msg(Duration::from_millis(20));
+                // Keep Settings animations, hover, and live audio meter responsive at ~60 Hz even when the visualizer is hidden or idle.
+                sleep_until_msg(Duration::from_millis(16));
                 next_frame_at = Instant::now();
             } else if poll_hk_fast && (is_fs_hidden || !is_vis) {
                 sleep_until_msg(Duration::from_millis(35));
@@ -7062,7 +7062,7 @@ pub fn run() {
                 }
                 let mut rem = next_frame_at.saturating_duration_since(now_after);
                 if poll_hk_fast || settings_open {
-                    rem = rem.min(Duration::from_millis(20));
+                    rem = rem.min(Duration::from_millis(if settings_open { 16 } else { 20 }));
                 }
                 if rem >= Duration::from_micros(300) {
                     sleep_until_msg(rem);
