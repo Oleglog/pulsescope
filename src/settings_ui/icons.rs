@@ -67,11 +67,38 @@ pub(super) fn draw_icon(
     alpha: f32,
 ) {
     let (w, h) = dims;
+    draw_icon_clipped(
+        buf,
+        dims,
+        id,
+        center,
+        size_px,
+        (col, alpha),
+        (0, 0, w as i32, h as i32),
+    );
+}
+
+pub(super) fn draw_icon_clipped(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    id: IconId,
+    center: (i32, i32),
+    size_px: i32,
+    col_alpha: ((u8, u8, u8), f32),
+    clip: (i32, i32, i32, i32),
+) {
+    let (w, h) = dims;
+    let (col, alpha) = col_alpha;
+    let (cl, ct, cr, cb) = clip;
     let sz = size_px.clamp(8, 48) as usize;
     let a_clamped = alpha.clamp(0.0, 1.0);
-    if a_clamped <= 0.004 {
+    if a_clamped <= 0.004 || cl >= cr || ct >= cb {
         return;
     }
+    let min_x = cl.max(0);
+    let max_x = cr.min(w as i32);
+    let min_y = ct.max(0);
+    let max_y = cb.min(h as i32);
     ICON_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if map.len() > 256 {
@@ -82,13 +109,13 @@ pub(super) fn draw_icon(
         let y0 = center.1 - (sz as i32) / 2;
         for py in 0..sz {
             let dy = y0 + py as i32;
-            if dy < 0 || dy >= h as i32 {
+            if dy < min_y || dy >= max_y {
                 continue;
             }
             let row = py * sz;
             for px in 0..sz {
                 let dx = x0 + px as i32;
-                if dx < 0 || dx >= w as i32 {
+                if dx < min_x || dx >= max_x {
                     continue;
                 }
                 let m = mask[row + px];

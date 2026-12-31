@@ -1,49 +1,56 @@
 use super::icons::{draw_icon, IconId};
 use super::layout::{scale, BoxRc, EdgeLayoutPreset, PaletteKind};
 use crate::render::{blend_px, sd_round_rect};
-use crate::theme::{lerp_rgb, CustomColors};
+use crate::theme::{lerp_rgb, CustomColors, VizMode};
 
-pub(super) const BG_TOP: (u8, u8, u8) = (9, 9, 11);
-pub(super) const RAIL_BG: (u8, u8, u8) = (12, 12, 15);
-pub(super) const CARD_BG: (u8, u8, u8) = (16, 16, 19);
-pub(super) const CARD_INSET: (u8, u8, u8) = (13, 13, 16);
-pub(super) const PILL_BG: (u8, u8, u8) = (23, 23, 27);
-pub(super) const PILL_HOVER: (u8, u8, u8) = (33, 33, 39);
-pub(super) const PILL_DISABLED: (u8, u8, u8) = (18, 18, 21);
-pub(super) const SOFT_ACTIVE: (u8, u8, u8) = (35, 35, 42);
-pub(super) const BORDER: (u8, u8, u8) = (34, 34, 39);
-pub(super) const BORDER_DIM: (u8, u8, u8) = (27, 27, 32);
-pub(super) const BORDER_SOFT_COL: (u8, u8, u8) = (46, 46, 54);
-pub(super) const BORDER_STRONG: (u8, u8, u8) = (56, 56, 64);
-pub(super) const BORDER_RIM: (u8, u8, u8) = (86, 86, 98);
-pub(super) const ACCENT: (u8, u8, u8) = (244, 244, 245);
-pub(super) const AMBER: (u8, u8, u8) = (229, 192, 123);
-pub(super) const GREEN: (u8, u8, u8) = (52, 211, 153);
-pub(super) const TEXT_PRI: (u8, u8, u8) = (240, 240, 244);
-pub(super) const TEXT_LINK: (u8, u8, u8) = (196, 200, 214);
-pub(super) const TEXT_MUTED: (u8, u8, u8) = (142, 142, 152);
-pub(super) const TEXT_DISABLED: (u8, u8, u8) = (90, 90, 100);
-pub(super) const TEXT_DARK: (u8, u8, u8) = (9, 9, 11);
-pub(super) const EXIT_BG: (u8, u8, u8) = (29, 16, 18);
-pub(super) const EXIT_BG_HOVER: (u8, u8, u8) = (52, 23, 27);
-pub(super) const EXIT_BORDER: (u8, u8, u8) = (118, 56, 62);
-pub(super) const EXIT_BORDER_HOVER: (u8, u8, u8) = (240, 113, 120);
-pub(super) const EXIT_TEXT: (u8, u8, u8) = (245, 168, 173);
+// Studer / Nagra / Braun mastering console palette («Пульт»)
+pub(super) const BG_TOP: (u8, u8, u8) = (21, 23, 21);        // #151715 chassis
+pub(super) const BAR_BG: (u8, u8, u8) = (26, 29, 25);        // #1A1D19 header & tab strip
+pub(super) const BAY_BG: (u8, u8, u8) = (28, 32, 27);        // #1C201B inspector & recessed controls
+pub(super) const ELEV_BG: (u8, u8, u8) = (37, 42, 36);       // #252A24 active row / hover fill
+pub(super) const PILL_DISABLED: (u8, u8, u8) = (24, 27, 23); // #181B17 disabled control
+pub(super) const PREVIEW_BG: (u8, u8, u8) = (16, 18, 16);    // #101210 preview well
+pub(super) const BORDER: (u8, u8, u8) = (44, 49, 43);        // #2C312B hairline rules
+pub(super) const BORDER_SOFT_COL: (u8, u8, u8) = (58, 64, 56); // #3A4038 inner separators
+pub(super) const BORDER_CTRL: (u8, u8, u8) = (95, 103, 92);  // #5F675C control outline (WCAG 1.4.11)
+pub(super) const BORDER_FRAME: (u8, u8, u8) = (72, 79, 70);  // #484F46 outer frame
+pub(super) const BORDER_RIM: (u8, u8, u8) = (128, 136, 124); // #80887C hover/focus rim
+pub(super) const ACCENT: (u8, u8, u8) = (217, 155, 56);      // #D99B38 calibrated brass
+pub(super) const ACCENT_HOV: (u8, u8, u8) = (229, 173, 78);  // #E5AD4E lit brass
+pub(super) const AMBER: (u8, u8, u8) = (226, 185, 85);       // #E2B955 warn / focus
+pub(super) const GREEN: (u8, u8, u8) = (120, 194, 141);      // #78C28D VU OK
+pub(super) const VU_HOT: (u8, u8, u8) = (224, 109, 92);      // #E06D5C VU peak zone
+pub(super) const VU_OFF: (u8, u8, u8) = (40, 45, 39);        // #282D27 VU unlit segment
+pub(super) const TEXT_PRI: (u8, u8, u8) = (232, 223, 206);   // #E8DFCE warm ivory
+pub(super) const TEXT_MUTED: (u8, u8, u8) = (163, 168, 156); // #A3A89C muted label
+pub(super) const TEXT_DISABLED: (u8, u8, u8) = (127, 134, 121); // #7F8679 dim/disabled
+pub(super) const TEXT_DARK: (u8, u8, u8) = (20, 19, 15);     // #14130F ink on brass
+pub(super) const SW_OFF_BG: (u8, u8, u8) = (34, 38, 33);     // #222621 switch off track
+pub(super) const SW_OFF_KNOB: (u8, u8, u8) = (183, 189, 176);// #B7BDB0 switch off knob
+pub(super) const SL_TRACK_BG: (u8, u8, u8) = (36, 41, 35);   // #242923 slider rail
+pub(super) const SL_TRACK_BD: (u8, u8, u8) = (61, 68, 59);   // #3D443B slider rail border
+pub(super) const SL_TICK: (u8, u8, u8) = (71, 79, 69);       // #474F45 calibration ticks
+pub(super) const EXIT_BG: (u8, u8, u8) = (40, 25, 22);       // subtle idle danger tint
+pub(super) const EXIT_BG_HOVER: (u8, u8, u8) = (59, 32, 28); // #3B201C hover close/danger
+pub(super) const EXIT_FILL: (u8, u8, u8) = (143, 57, 50);    // #8F3932 hold-to-exit sweep
+pub(super) const EXIT_BORDER: (u8, u8, u8) = (110, 61, 54);  // #6E3D36
+pub(super) const EXIT_BORDER_HOVER: (u8, u8, u8) = (138, 74, 65); // #8A4A41
+pub(super) const EXIT_TEXT: (u8, u8, u8) = (240, 161, 149);  // #F0A195
 
-pub(super) struct EdgePreviewParams {
-    pub(super) layout: EdgeLayoutPreset,
+pub(super) struct InspectorPreviewSpec {
+    pub(super) mode: VizMode,
+    pub(super) form: super::layout::WindowForm,
+    pub(super) edge_layout: EdgeLayoutPreset,
     pub(super) palette: PaletteKind,
     pub(super) custom: CustomColors,
-    pub(super) intensity_pct: u8,
-    pub(super) height_px: u8,
+    pub(super) opacity_pct: u8,
+    pub(super) edge_intensity_pct: u8,
+    pub(super) edge_height_px: u8,
     pub(super) show_subs: bool,
-    pub(super) dpi: i32,
-}
-
-pub(super) struct CardPreviewSpec {
-    pub(super) palette: PaletteKind,
-    pub(super) custom: CustomColors,
     pub(super) docked: bool,
+    pub(super) phase: f32,
+    pub(super) amp: f32,
+    pub(super) pulse: f32,
     pub(super) dpi: i32,
 }
 
@@ -61,15 +68,45 @@ pub(super) fn fill_round(
     let hw = rc.w() as f32 * 0.5;
     let hh = rc.h() as f32 * 0.5;
     let r = radius.min(hw).min(hh);
+    let has_bd = border != fill;
     for y in (rc.t - 1)..=(rc.b + 1) {
         let fy = y as f32 + 0.5;
         for x in (rc.l - 1)..=(rc.r + 1) {
             let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
             if d < 1.0 {
                 blend_px(buf, w, h, x, y, fill, (0.75 - d).clamp(0.0, 1.0));
-                if d.abs() < 1.0 {
-                    blend_px(buf, w, h, x, y, border, (1.0 - d.abs()).clamp(0.0, 1.0) * 0.85);
+                if has_bd && d.abs() < 1.0 {
+                    blend_px(buf, w, h, x, y, border, (1.0 - d.abs()).clamp(0.0, 1.0) * 0.9);
                 }
+            }
+        }
+    }
+}
+
+pub(super) fn fill_round_alpha(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    rc: BoxRc,
+    fill: (u8, u8, u8),
+    alpha: f32,
+    radius: f32,
+) {
+    let (w, h) = dims;
+    let cx = (rc.l + rc.r) as f32 * 0.5;
+    let cy = (rc.t + rc.b) as f32 * 0.5;
+    let hw = rc.w() as f32 * 0.5;
+    let hh = rc.h() as f32 * 0.5;
+    let r = radius.min(hw).min(hh);
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.004 {
+        return;
+    }
+    for y in rc.t..=rc.b {
+        let fy = y as f32 + 0.5;
+        for x in rc.l..=rc.r {
+            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
+            if d < 0.85 {
+                blend_px(buf, w, h, x, y, fill, (0.75 - d).clamp(0.0, 1.0) * a);
             }
         }
     }
@@ -85,6 +122,7 @@ pub(super) fn fill_circle(
     border: (u8, u8, u8),
 ) {
     let (cx, cy) = center;
+    let has_bd = border != fill;
     for y in ((cy - r - 2.0).floor() as i32)..=((cy + r + 2.0).ceil() as i32) {
         for x in ((cx - r - 2.0).floor() as i32)..=((cx + r + 2.0).ceil() as i32) {
             let dx = x as f32 + 0.5 - cx;
@@ -92,63 +130,12 @@ pub(super) fn fill_circle(
             let d = (dx * dx + dy * dy).sqrt() - r;
             if d < 1.0 {
                 blend_px(buf, w, h, x, y, fill, (0.75 - d).clamp(0.0, 1.0));
-                if d.abs() < 1.1 {
+                if has_bd && d.abs() < 1.1 {
                     blend_px(buf, w, h, x, y, border, (1.0 - d.abs() / 1.1).clamp(0.0, 1.0));
                 }
             }
         }
     }
-}
-
-pub(super) fn fill_gradient_bar(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    rc: BoxRc,
-    pal: PaletteKind,
-    custom: CustomColors,
-    radius: f32,
-) {
-    let cx = (rc.l + rc.r) as f32 * 0.5;
-    let cy = (rc.t + rc.b) as f32 * 0.5;
-    let hw = rc.w() as f32 * 0.5;
-    let hh = rc.h() as f32 * 0.5;
-    let r = radius.min(hw).min(hh);
-    for y in rc.t..=rc.b {
-        let fy = y as f32 + 0.5;
-        for x in rc.l..=rc.r {
-            let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
-            if d < 0.8 {
-                let t = ((x - rc.l) as f32 / rc.w() as f32).clamp(0.0, 1.0);
-                let col = pal.sample_color_with_custom(custom, t, 0.72, 0.5);
-                blend_px(buf, w, h, x, y, col, (0.75 - d).clamp(0.0, 1.0));
-            }
-        }
-    }
-}
-
-pub(super) fn draw_toggle_anim(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    rc: BoxRc,
-    anim: f32,
-    dpi: i32,
-) {
-    let tw = scale(34, dpi);
-    let th = scale(18, dpi);
-    let top = rc.t + (rc.h() - th) / 2;
-    let pill = BoxRc { l: rc.r - tw, t: top, r: rc.r, b: top + th };
-    let a = anim.clamp(0.0, 1.0);
-    let fill = lerp_rgb(PILL_HOVER, ACCENT, a);
-    let border = lerp_rgb(BORDER_STRONG, ACCENT, a);
-    fill_round(buf, w, h, pill, fill, border, th as f32 * 0.5);
-    let kr = th as f32 * 0.5 - scale(3, dpi) as f32;
-    let x0 = pill.l as f32 + th as f32 * 0.5;
-    let x1 = pill.r as f32 - th as f32 * 0.5;
-    let kcx = x0 + (x1 - x0) * a;
-    let kcol = lerp_rgb(TEXT_MUTED, TEXT_DARK, a);
-    fill_circle(buf, w, h, (kcx, (pill.t + pill.b) as f32 * 0.5), kr, kcol, kcol);
 }
 
 pub(super) fn fill_rect_solid(
@@ -170,43 +157,235 @@ pub(super) fn fill_rect_solid(
     }
 }
 
-pub(super) fn draw_top_sheen(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    x0: i32,
-    x1: i32,
-    y: i32,
-    alpha: f32,
-) {
-    let span = (x1 - x0).max(1) as f32;
-    for x in x0..=x1 {
-        let u = (x - x0) as f32 / span;
-        let a = (u * std::f32::consts::PI).sin() * alpha;
-        if a > 0.01 {
-            blend_px(buf, w, h, x, y, ACCENT, a);
-        }
+pub(super) fn draw_hrule(buf: &mut [u32], w: usize, h: usize, x0: i32, x1: i32, y: i32, col: (u8, u8, u8)) {
+    let lx = x0.max(0);
+    let rx = x1.min(w as i32);
+    for x in lx..rx {
+        blend_px(buf, w, h, x, y, col, 0.96);
     }
 }
 
-pub(super) fn draw_corner_ticks(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, dpi: i32) {
-    let ins = scale(5, dpi);
-    let len = scale(7, dpi);
-    let col = BORDER_RIM;
-    let a = 0.72;
-    let (l, t, r, b) = (rc.l + ins, rc.t + ins, rc.r - ins, rc.b - ins);
-    if r - l < len * 2 || b - t < len * 2 {
-        return;
+pub(super) fn draw_vrule(buf: &mut [u32], w: usize, h: usize, x: i32, y0: i32, y1: i32, col: (u8, u8, u8)) {
+    let ty = y0.max(0);
+    let by = y1.min(h as i32);
+    for y in ty..by {
+        blend_px(buf, w, h, x, y, col, 0.96);
     }
-    for i in 0..=len {
-        blend_px(buf, w, h, l + i, t, col, a);
-        blend_px(buf, w, h, l, t + i, col, a);
-        blend_px(buf, w, h, r - i, t, col, a);
-        blend_px(buf, w, h, r, t + i, col, a);
-        blend_px(buf, w, h, l + i, b, col, a);
-        blend_px(buf, w, h, l, b - i, col, a);
-        blend_px(buf, w, h, r - i, b, col, a);
-        blend_px(buf, w, h, r, b - i, col, a);
+}
+
+/// Tactile square-rounded console toggle switch with press-stretch detent.
+pub(super) fn draw_toggle_pult(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    rc: BoxRc,
+    anim: f32,
+    pressed: bool,
+    dpi: i32,
+) {
+    let (w, h) = dims;
+    let tw = scale(36, dpi);
+    let th = scale(19, dpi);
+    let top = rc.t + (rc.h() - th) / 2;
+    let pill = BoxRc { l: rc.r - tw, t: top, r: rc.r, b: top + th };
+    let a = anim.clamp(0.0, 1.0);
+    let fill = lerp_rgb(SW_OFF_BG, ACCENT, a);
+    let border = lerp_rgb(BORDER_CTRL, ACCENT, a);
+    fill_round(buf, w, h, pill, fill, border, scale(4, dpi) as f32);
+
+    let pad = scale(3, dpi);
+    let base_kw = scale(12, dpi);
+    let kw = if pressed { base_kw + scale(3, dpi) } else { base_kw };
+    let travel = (tw - pad * 2 - kw).max(0) as f32;
+    let kl = pill.l + pad + (travel * a).round() as i32;
+    let kt = pill.t + pad;
+    let kb = pill.b - pad;
+    let kcol = lerp_rgb(SW_OFF_KNOB, TEXT_DARK, a);
+    fill_round(
+        buf,
+        w,
+        h,
+        BoxRc { l: kl, t: kt, r: kl + kw, b: kb },
+        kcol,
+        kcol,
+        scale(2, dpi) as f32,
+    );
+}
+
+/// Precision horizontal fader slider with calibrated detent ticks and rectangular thumb.
+pub(super) fn draw_slider_pult(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    rc: BoxRc,
+    frac: f32,
+    active: bool,
+    dpi: i32,
+) {
+    let (w, h) = dims;
+    let f = frac.clamp(0.0, 1.0);
+    let ins = scale(5, dpi);
+    let th = scale(4, dpi).max(3);
+    let cy = (rc.t + rc.b) / 2 - scale(2, dpi);
+    let track = BoxRc {
+        l: rc.l + ins,
+        t: cy - th / 2,
+        r: (rc.r - ins).max(rc.l + ins + 8),
+        b: cy + (th - th / 2),
+    };
+    fill_round(buf, w, h, track, SL_TRACK_BG, SL_TRACK_BD, scale(2, dpi) as f32);
+    let kx = (track.l as f32 + f * track.w() as f32).round() as i32;
+    if kx > track.l + 1 {
+        fill_round(
+            buf,
+            w,
+            h,
+            BoxRc { l: track.l, t: track.t, r: kx.min(track.r), b: track.b },
+            ACCENT,
+            ACCENT,
+            scale(2, dpi) as f32,
+        );
+    }
+    // 5 calibration ticks directly beneath the fader rail
+    let tick_t = track.b + scale(4, dpi);
+    let tick_b = tick_t + scale(4, dpi);
+    if tick_b <= rc.b + scale(2, dpi) {
+        for i in 0..5 {
+            let tx = track.l + (track.w() * i) / 4;
+            draw_vrule(buf, w, h, tx, tick_t, tick_b, SL_TICK);
+        }
+    }
+    let kw = if active { scale(12, dpi) } else { scale(10, dpi) };
+    let kh = if active { scale(18, dpi) } else { scale(15, dpi) };
+    let thumb = BoxRc {
+        l: kx - kw / 2,
+        t: cy - kh / 2,
+        r: kx + (kw - kw / 2),
+        b: cy + (kh - kh / 2),
+    };
+    let tcol = if active { ACCENT_HOV } else { TEXT_PRI };
+    fill_round(buf, w, h, thumb, tcol, BG_TOP, scale(2, dpi) as f32);
+}
+
+/// Gliding segmented control chassis and active brass plate. Returns the clipped plate rect.
+pub(super) fn draw_seg_bar(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    outer: BoxRc,
+    count: usize,
+    anim_idx: f32,
+    dpi: i32,
+) -> BoxRc {
+    let (w, h) = dims;
+    let n = count.max(1);
+    fill_round(buf, w, h, outer, BAY_BG, BORDER_CTRL, scale(5, dpi) as f32);
+    let pad = scale(2, dpi);
+    let inner_w = (outer.w() - pad * 2).max(1) as f32;
+    let seg_w = inner_w / n as f32;
+    let idx_c = anim_idx.clamp(0.0, (n - 1) as f32);
+    let pl = (outer.l as f32 + pad as f32 + seg_w * idx_c).round() as i32;
+    let pr = (pl as f32 + seg_w).round().min((outer.r - pad) as f32) as i32;
+    let plate = BoxRc { l: pl, t: outer.t + pad, r: pr.max(pl + 4), b: outer.b - pad };
+    fill_round(buf, w, h, plate, ACCENT, ACCENT, scale(3, dpi) as f32);
+    plate
+}
+
+/// Animated 4-bar brass logo mark in the console header.
+pub(super) fn draw_brand_mark(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    origin: (i32, i32),
+    phase: f32,
+    playing: bool,
+    pulse: f32,
+    dpi: i32,
+) {
+    let (w, h) = dims;
+    let (x0, y0) = origin;
+    let bw = scale(3, dpi).max(2);
+    let gap = scale(2, dpi).max(1);
+    let max_h = scale(14, dpi).max(10);
+    let base: [f32; 4] = [0.46, 0.96, 0.66, 0.82];
+    for (i, &bf) in base.iter().enumerate() {
+        let mod_v = if playing {
+            0.48 + 0.52 * (phase * 3.5 + i as f32 * 1.1).sin().abs()
+        } else {
+            0.65
+        };
+        let f = (bf * mod_v * (0.88 + pulse * 0.25)).clamp(0.22, 1.0);
+        let bh = ((max_h as f32 * f).round() as i32).max(2);
+        let bl = x0 + i as i32 * (bw + gap);
+        fill_round(
+            buf,
+            w,
+            h,
+            BoxRc { l: bl, t: y0 + max_h - bh, r: bl + bw, b: y0 + max_h },
+            ACCENT,
+            ACCENT,
+            1.0,
+        );
+    }
+}
+
+/// 16-segment calibrated stereo VU rail with peak hold tick.
+pub(super) fn draw_vu_rail(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    rc: BoxRc,
+    level: f32,
+    peak: f32,
+    dpi: i32,
+) {
+    let (w, h) = dims;
+    let n = 16usize;
+    let gap = scale(2, dpi).max(1);
+    let seg_w = ((rc.w() - gap * (n as i32 - 1)) / n as i32).max(2);
+    let lit = (level.clamp(0.0, 1.0) * n as f32).round() as usize;
+    let pk = (peak.clamp(0.0, 1.0) * n as f32).round() as isize - 1;
+    for i in 0..n {
+        let sx = rc.l + i as i32 * (seg_w + gap);
+        let srect = BoxRc { l: sx, t: rc.t, r: sx + seg_w, b: rc.b };
+        let col = if pk == i as isize && peak > 0.08 {
+            TEXT_PRI
+        } else if i < lit {
+            if i >= 13 {
+                VU_HOT
+            } else if i >= 9 {
+                ACCENT
+            } else {
+                GREEN
+            }
+        } else {
+            VU_OFF
+        };
+        fill_rect_solid(buf, w, h, srect, col, 1.0);
+    }
+}
+
+pub(super) fn draw_hold_exit_btn(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    rc: BoxRc,
+    hold_t: f32,
+    hovered: bool,
+    dpi: i32,
+) {
+    let (w, h) = dims;
+    let base_bg = if hovered { EXIT_BG_HOVER } else { EXIT_BG };
+    let bd = if hovered || hold_t > 0.02 { EXIT_BORDER_HOVER } else { EXIT_BORDER };
+    fill_round(buf, w, h, rc, base_bg, bd, scale(5, dpi) as f32);
+    let t = hold_t.clamp(0.0, 1.0);
+    if t > 0.01 {
+        let fw = ((rc.w() - 2) as f32 * t).round() as i32;
+        if fw > 1 {
+            fill_round(
+                buf,
+                w,
+                h,
+                BoxRc { l: rc.l + 1, t: rc.t + 1, r: (rc.l + 1 + fw).min(rc.r - 1), b: rc.b - 1 },
+                EXIT_FILL,
+                EXIT_FILL,
+                scale(4, dpi) as f32,
+            );
+        }
     }
 }
 
@@ -233,257 +412,163 @@ pub(super) fn draw_mini_spectrum(
     }
 }
 
-pub(super) fn draw_edge_preview(
+fn draw_live_viz_bars(
     buf: &mut [u32],
-    w: usize,
-    h: usize,
+    dims: (usize, usize),
     rc: BoxRc,
-    p: EdgePreviewParams,
+    spec: &InspectorPreviewSpec,
 ) {
-    let EdgePreviewParams {
-        layout,
-        palette: pal,
-        custom,
-        intensity_pct,
-        height_px,
-        show_subs,
-        dpi,
-    } = p;
-    fill_round(buf, w, h, rc, BG_TOP, BORDER, scale(8, dpi) as f32);
-    let h_frac = ((height_px as f32 - 12.0) / 44.0).clamp(0.0, 1.0);
-    let max_rib_h = ((rc.h() as f32 * (0.38 + h_frac * 0.48)).round() as i32)
-        .clamp(scale(14, dpi), rc.h() - scale(4, dpi));
-    let rib_t = (rc.b - 1 - max_rib_h).max(rc.t + 2);
-    let gain = (intensity_pct as f32 / 100.0).clamp(0.2, 1.6);
-    let dyn_k = 0.42 + 0.58 * gain;
-    let alpha_k = 0.46 + 0.54 * (gain / (0.64 + 0.36 * gain));
-    for x in (rc.l + 2)..(rc.r - 2) {
-        let u = (x - rc.l) as f32 / rc.w().max(1) as f32;
-        let sym = (u - 0.5).abs() * 2.0;
-        let dome = (1.0 - sym * sym * 0.55).max(0.28);
-        let wave = 1.0 / (1.0 + ((sym - 0.62) * 5.2).powi(2));
-        let raw_e = (0.22 + (0.95 * dome + 0.62 * wave) * dyn_k).max(0.0);
-        let inten = raw_e / (1.0 + raw_e);
-        let col_h = ((max_rib_h as f32 * (0.50 + inten * 0.50)).round() as i32).max(scale(6, dpi));
-        let col_t = (rc.b - 1 - col_h).max(rc.t + 2);
-        let col = pal.sample_color_with_custom(custom, u, 0.78, 0.5);
-        for y in col_t..(rc.b - 1) {
-            let tf = ((y - col_t) as f32 / col_h.max(1) as f32).clamp(0.0, 1.0);
-            let fall = 0.5 * tf * (1.0 + tf);
-            let alpha = (fall * inten * alpha_k * 1.08).clamp(0.0, 0.90);
-            blend_px(buf, w, h, x, y, col, alpha);
-        }
-    }
-    if show_subs {
-        let sub_w = (rc.w() as f32 * 0.34).round() as i32;
-        let sub_l = rc.l + (rc.w() - sub_w) / 2;
-        let sub_t = (rib_t - scale(10, dpi)).max(rc.t + scale(4, dpi));
-        fill_round(
+    let (w, h) = dims;
+    let n = 16usize;
+    let gap = scale(2, spec.dpi).max(1);
+    let bw = ((rc.w() - gap * (n as i32 - 1)) / n as i32).max(2);
+    let total = bw * n as i32 + gap * (n as i32 - 1);
+    let x0 = rc.l + (rc.w() - total) / 2;
+    let opacity = (spec.opacity_pct as f32 / 100.0).clamp(0.35, 1.0);
+    for i in 0..n {
+        let u = i as f32 / (n - 1) as f32;
+        let env = 0.65 + 0.35 * (u * std::f32::consts::PI).sin();
+        let wave = match spec.mode {
+            VizMode::Mirror => 0.28 + 0.52 * (spec.phase * 3.1 + u * 8.0).sin().abs(),
+            VizMode::Radial => 0.30 + 0.55 * ((spec.phase * 2.6 + (u - 0.5).abs() * 6.0).cos().abs()),
+            VizMode::Particles => 0.18 + 0.68 * ((spec.phase * 4.0 + i as f32 * 1.7).sin().abs().powi(2)),
+            VizMode::Ferrofluid => 0.35 + 0.48 * (0.5 + 0.5 * (spec.phase * 2.4 + u * 5.5).sin()),
+            VizMode::Bars => 0.24 + 0.62 * (spec.phase * 2.8 + i as f32 * 0.48).sin().abs(),
+        };
+        let bh = ((rc.h() as f32 * (wave * env * spec.amp)).round() as i32)
+            .clamp(scale(3, spec.dpi), rc.h());
+        let bl = x0 + i as i32 * (bw + gap);
+        let col = spec.palette.sample_color_with_custom(spec.custom, u, 0.80, 0.5);
+        fill_round_alpha(
             buf,
-            w,
-            h,
-            BoxRc { l: sub_l, t: sub_t, r: sub_l + sub_w, b: sub_t + scale(4, dpi) },
-            TEXT_PRI,
-            TEXT_PRI,
-            2.0,
+            (w, h),
+            BoxRc { l: bl, t: rc.b - bh, r: bl + bw, b: rc.b },
+            col,
+            opacity,
+            1.5,
         );
-        let s2_w = (sub_w as f32 * 0.65).round() as i32;
-        let s2_l = rc.l + (rc.w() - s2_w) / 2;
-        if sub_t + scale(7, dpi) < rib_t {
+    }
+}
+
+pub(super) fn draw_inspector_preview(
+    buf: &mut [u32],
+    dims: (usize, usize),
+    rc: BoxRc,
+    spec: &InspectorPreviewSpec,
+) {
+    let (w, h) = dims;
+    let dpi = spec.dpi;
+    let frame_bd = lerp_rgb(BORDER_SOFT_COL, ACCENT, spec.pulse.clamp(0.0, 1.0));
+    fill_round(buf, w, h, rc, PREVIEW_BG, frame_bd, scale(6, dpi) as f32);
+    let opacity = (spec.opacity_pct as f32 / 100.0).clamp(0.35, 1.0);
+
+    match spec.form {
+        super::layout::WindowForm::EdgeAura => {
+            let h_frac = ((spec.edge_height_px as f32 - 12.0) / 44.0).clamp(0.0, 1.0);
+            let max_rib_h = ((rc.h() as f32 * (0.34 + h_frac * 0.48)).round() as i32)
+                .clamp(scale(16, dpi), rc.h() - scale(14, dpi));
+            let gain = (spec.edge_intensity_pct as f32 / 100.0).clamp(0.2, 1.6);
+            let dyn_k = (0.50 + 0.50 * gain) * (0.85 + spec.pulse * 0.35);
+            for x in (rc.l + 2)..(rc.r - 2) {
+                let u = (x - rc.l) as f32 / rc.w().max(1) as f32;
+                let dome = 0.42 + 0.58 * (u * std::f32::consts::PI).sin();
+                let wave = 0.68 + 0.32 * (spec.phase * 3.1 + u * 8.0).sin();
+                let col_h = ((max_rib_h as f32 * dome * wave * dyn_k).round() as i32)
+                    .clamp(scale(6, dpi), rc.h() - scale(6, dpi));
+                let col_t = (rc.b - 2 - col_h).max(rc.t + 2);
+                let col = spec.palette.sample_color_with_custom(spec.custom, u, 0.80, 0.5);
+                for y in col_t..(rc.b - 2) {
+                    let tf = ((y - col_t) as f32 / col_h.max(1) as f32).clamp(0.0, 1.0);
+                    let alpha = (tf * tf * 0.68 * gain * opacity).clamp(0.0, 0.90);
+                    blend_px(buf, w, h, x, y, col, alpha);
+                }
+            }
+            // Subtle simulated taskbar hairline
+            draw_hrule(buf, w, h, rc.l + 2, rc.r - 2, rc.b - 2, BORDER_SOFT_COL);
+            if spec.show_subs {
+                let sub_w = (rc.w() as f32 * 0.48).round() as i32;
+                let sub_l = rc.l + (rc.w() - sub_w) / 2;
+                let sub_t = (rc.b - max_rib_h - scale(14, dpi)).max(rc.t + scale(12, dpi));
+                fill_round_alpha(
+                    buf,
+                    (w, h),
+                    BoxRc { l: sub_l, t: sub_t, r: sub_l + sub_w, b: sub_t + scale(4, dpi) },
+                    TEXT_PRI,
+                    0.82 * opacity,
+                    2.0,
+                );
+            }
+            let cap_w = scale(96, dpi);
+            let cap_h = scale(18, dpi);
+            let cx0 = match spec.edge_layout {
+                EdgeLayoutPreset::Left => rc.l + scale(12, dpi),
+                EdgeLayoutPreset::Center => rc.l + (rc.w() - cap_w) / 2,
+                EdgeLayoutPreset::Right => rc.r - cap_w - scale(12, dpi),
+            };
+            let cy = rc.b - scale(19, dpi);
+            let p_col = spec.palette.colors_with_custom(spec.custom);
+            let cap_bd = lerp_rgb(BORDER_CTRL, p_col.accent, 0.65);
             fill_round(
                 buf,
                 w,
                 h,
-                BoxRc { l: s2_l, t: sub_t + scale(6, dpi), r: s2_l + s2_w, b: sub_t + scale(8, dpi) },
-                TEXT_MUTED,
-                TEXT_MUTED,
-                1.0,
+                BoxRc { l: cx0, t: cy - cap_h / 2, r: cx0 + cap_w, b: cy + cap_h / 2 },
+                (18, 20, 18),
+                cap_bd,
+                cap_h as f32 * 0.5,
             );
-        }
-    }
-    let cap_w = scale(86, dpi);
-    let cap_h = scale(18, dpi);
-    let cx0 = match layout {
-        EdgeLayoutPreset::Left => rc.l + scale(14, dpi),
-        EdgeLayoutPreset::Center => rc.l + (rc.w() - cap_w) / 2,
-        EdgeLayoutPreset::Right => rc.r - cap_w - scale(14, dpi),
-    };
-    let cy = (rib_t + rc.b - 1 + scale(4, dpi)) / 2;
-    let cap_rc = BoxRc { l: cx0, t: cy - cap_h / 2, r: cx0 + cap_w, b: cy + cap_h / 2 };
-    let title_w = (cap_w as f32 * 0.86).round() as i32;
-    let title_l = match layout {
-        EdgeLayoutPreset::Left => cap_rc.l,
-        EdgeLayoutPreset::Center => cap_rc.l + (cap_w - title_w) / 2,
-        EdgeLayoutPreset::Right => cap_rc.r - title_w,
-    };
-    if cap_rc.t - scale(7, dpi) >= rc.t + 2 {
-        fill_round(
-            buf,
-            w,
-            h,
-            BoxRc { l: title_l, t: cap_rc.t - scale(7, dpi), r: title_l + title_w, b: cap_rc.t - scale(4, dpi) },
-            TEXT_PRI,
-            TEXT_PRI,
-            1.5,
-        );
-    }
-    let p_col = pal.colors_with_custom(custom);
-    let cap_fill = lerp_rgb(lerp_rgb((12, 13, 18), p_col.bg, 0.72), p_col.stop_b, 0.16);
-    let cap_bord = lerp_rgb(p_col.border, p_col.accent, 0.45);
-    fill_round(buf, w, h, cap_rc, cap_fill, cap_bord, (cap_h / 2) as f32);
-    let play_fill = lerp_rgb(cap_fill, p_col.accent, 0.36);
-    let play_bord = lerp_rgb(p_col.accent, (255, 255, 255), 0.30);
-    let btn_fill = lerp_rgb(cap_fill, p_col.accent, 0.12);
-    let specs: [(i32, i32, (u8, u8, u8)); 5] = [
-        (7, 10, TEXT_MUTED),
-        (21, 13, ACCENT),
-        (38, 10, TEXT_MUTED),
-        (55, 10, TEXT_MUTED),
-        (69, 10, TEXT_MUTED),
-    ];
-    for (ox, sw, col) in specs {
-        let sh = if col == ACCENT { scale(12, dpi) } else { scale(9, dpi) };
-        let pill = BoxRc { l: cx0 + scale(ox, dpi), t: cy - sh / 2, r: cx0 + scale(ox + sw, dpi), b: cy + sh / 2 };
-        let fill = if col == ACCENT { play_fill } else { btn_fill };
-        let bord = if col == ACCENT { play_bord } else { fill };
-        fill_round(buf, w, h, pill, fill, bord, (sh / 2) as f32);
-    }
-    let div_x = cx0 + scale(51, dpi);
-    let div_col = lerp_rgb(p_col.accent, (255, 255, 255), 0.38);
-    for dy in -scale(4, dpi)..=scale(4, dpi) {
-        blend_px(buf, w, h, div_x, cy + dy, div_col, 0.28);
-    }
-}
-
-pub(super) fn draw_card_preview(
-    buf: &mut [u32],
-    dims: (usize, usize),
-    rc: BoxRc,
-    spec: CardPreviewSpec,
-) {
-    let (w, h) = dims;
-    let dpi = spec.dpi;
-    if rc.h() < scale(36, dpi) || rc.w() < scale(80, dpi) {
-        return;
-    }
-    fill_round(buf, w, h, rc, BG_TOP, BORDER, scale(8, dpi) as f32);
-    let pw = (rc.w() as f32 * 0.44).round().clamp(scale(110, dpi) as f32, scale(210, dpi) as f32) as i32;
-    let ph = (rc.h() as f32 * 0.68).round().clamp(scale(42, dpi) as f32, scale(96, dpi) as f32) as i32;
-    let px = rc.l + (rc.w() - pw) / 2;
-    let py = rc.t + (rc.h() - ph) / 2;
-    let card = BoxRc { l: px, t: py, r: px + pw, b: py + ph };
-    if spec.docked {
-        let pbox = BoxRc {
-            l: (px - scale(38, dpi)).max(rc.l + scale(8, dpi)),
-            t: py + scale(6, dpi),
-            r: px - scale(4, dpi),
-            b: py + ph - scale(6, dpi),
-        };
-        if pbox.r > pbox.l + scale(12, dpi) {
-            fill_round(buf, w, h, pbox, PILL_BG, BORDER_STRONG, scale(5, dpi) as f32);
-            for y in (pbox.t + scale(6, dpi))..(pbox.b - scale(6, dpi)) {
-                blend_px(buf, w, h, pbox.r + 2, y, AMBER, 0.85);
+            for i in 0..5 {
+                let dot_x = (cx0 + scale(14 + i * 17, dpi)) as f32;
+                let is_play = i == 1;
+                let col = if is_play { p_col.stop_c } else { TEXT_MUTED };
+                let r = if is_play { scale(4, dpi) as f32 } else { scale(2, dpi) as f32 + 0.5 };
+                fill_circle(buf, w, h, (dot_x, cy as f32), r, col, col);
             }
         }
-    }
-    fill_round(buf, w, h, card, CARD_BG, BORDER_RIM, scale(8, dpi) as f32);
-    fill_round(
-        buf,
-        w,
-        h,
-        BoxRc { l: card.l + scale(10, dpi), t: card.t + scale(9, dpi), r: card.l + pw / 2, b: card.t + scale(13, dpi) },
-        TEXT_PRI,
-        TEXT_PRI,
-        2.0,
-    );
-    for i in 0..3 {
-        let cx = (card.r - scale(12 + i * 10, dpi)) as f32;
-        let cy = (card.t + scale(11, dpi)) as f32;
-        fill_circle(buf, w, h, (cx, cy), scale(2, dpi) as f32 + 0.5, PILL_HOVER, BORDER_STRONG);
-    }
-    let spec_rc = BoxRc {
-        l: card.l + scale(12, dpi),
-        t: card.t + scale(22, dpi),
-        r: card.r - scale(12, dpi),
-        b: card.b - scale(10, dpi),
-    };
-    if spec_rc.b > spec_rc.t + 6 {
-        draw_mini_spectrum(buf, w, h, spec_rc, spec.palette, spec.custom, dpi);
-    }
-    let pb_y = card.b - scale(5, dpi);
-    let pb_l = card.l + scale(12, dpi);
-    let pb_r = card.r - scale(12, dpi);
-    let pb_mid = pb_l + ((pb_r - pb_l) * 3) / 5;
-    for x in pb_l..pb_r {
-        let col = if x < pb_mid { ACCENT } else { BORDER_STRONG };
-        blend_px(buf, w, h, x, pb_y, col, if x < pb_mid { 0.85 } else { 0.55 });
-    }
-}
-
-pub(super) fn draw_island_preview(
-    buf: &mut [u32],
-    w: usize,
-    h: usize,
-    rc: BoxRc,
-    pal: PaletteKind,
-    custom: CustomColors,
-    dpi: i32,
-) {
-    if rc.h() < scale(36, dpi) || rc.w() < scale(80, dpi) {
-        return;
-    }
-    fill_round(buf, w, h, rc, BG_TOP, BORDER, scale(8, dpi) as f32);
-    for x in (rc.l + scale(14, dpi))..(rc.r - scale(14, dpi)) {
-        blend_px(buf, w, h, x, rc.t + scale(6, dpi), BORDER_STRONG, 0.45);
-    }
-    let pill_w = (rc.w() as f32 * 0.42).round().clamp(scale(116, dpi) as f32, scale(200, dpi) as f32) as i32;
-    let pill_h = scale(26, dpi).min((rc.h() / 2).max(scale(18, dpi)));
-    let px = rc.l + (rc.w() - pill_w) / 2;
-    let py = rc.t + scale(14, dpi);
-    let pill = BoxRc { l: px, t: py, r: px + pill_w, b: py + pill_h };
-    fill_round(buf, w, h, pill, CARD_BG, BORDER_RIM, pill_h as f32 * 0.5);
-    fill_circle(
-        buf,
-        w,
-        h,
-        ((pill.l + scale(13, dpi)) as f32, (pill.t + pill.b) as f32 * 0.5),
-        scale(3, dpi) as f32,
-        pal.sample_color_with_custom(custom, 0.65, 0.85, 0.5),
-        ACCENT,
-    );
-    fill_round(
-        buf,
-        w,
-        h,
-        BoxRc { l: pill.l + scale(22, dpi), t: (pill.t + pill.b) / 2 - 2, r: pill.r - scale(48, dpi), b: (pill.t + pill.b) / 2 + 2 },
-        TEXT_PRI,
-        TEXT_PRI,
-        2.0,
-    );
-    let spec = BoxRc {
-        l: pill.r - scale(42, dpi),
-        t: pill.t + scale(6, dpi),
-        r: pill.r - scale(10, dpi),
-        b: pill.b - scale(6, dpi),
-    };
-    if spec.r > spec.l + 8 && spec.b > spec.t + 4 {
-        draw_mini_spectrum(buf, w, h, spec, pal, custom, dpi);
-    }
-    let exp_w = (pill_w as f32 * 1.45).round().min(rc.w() as f32 - scale(28, dpi) as f32) as i32;
-    let exp_t = pill.b + scale(8, dpi);
-    let exp_b = (rc.b - scale(10, dpi)).min(exp_t + scale(66, dpi));
-    if exp_b - exp_t >= scale(24, dpi) {
-        let ex = rc.l + (rc.w() - exp_w) / 2;
-        let exp_rc = BoxRc { l: ex, t: exp_t, r: ex + exp_w, b: exp_b };
-        fill_round(buf, w, h, exp_rc, CARD_INSET, BORDER_SOFT_COL, scale(10, dpi) as f32);
-        let spec2 = BoxRc {
-            l: exp_rc.l + scale(18, dpi),
-            t: exp_rc.t + scale(10, dpi),
-            r: exp_rc.r - scale(18, dpi),
-            b: exp_rc.b - scale(10, dpi),
-        };
-        if spec2.b > spec2.t + 6 {
-            draw_mini_spectrum(buf, w, h, spec2, pal, custom, dpi);
+        super::layout::WindowForm::DynamicIsland => {
+            let pw = (rc.w() - scale(48, dpi)).max(scale(96, dpi));
+            let ph = scale(22, dpi);
+            let px = rc.l + (rc.w() - pw) / 2;
+            let py = rc.t + scale(12, dpi);
+            fill_round(buf, w, h, BoxRc { l: px, t: py, r: px + pw, b: py + ph }, BAR_BG, BORDER_RIM, ph as f32 * 0.5);
+            fill_circle(
+                buf,
+                w,
+                h,
+                ((px + scale(12, dpi)) as f32, (py + ph / 2) as f32),
+                scale(3, dpi) as f32 + 0.5,
+                spec.palette.sample_color_with_custom(spec.custom, 0.55, 0.85, 0.5),
+                ACCENT,
+            );
+            fill_round_alpha(
+                buf,
+                (w, h),
+                BoxRc { l: px + scale(22, dpi), t: py + ph / 2 - 2, r: px + pw - scale(20, dpi), b: py + ph / 2 + 2 },
+                TEXT_PRI,
+                0.85,
+                2.0,
+            );
+            let vz = BoxRc { l: rc.l + scale(18, dpi), t: py + ph + scale(10, dpi), r: rc.r - scale(18, dpi), b: rc.b - scale(12, dpi) };
+            if vz.h() > 10 {
+                draw_live_viz_bars(buf, (w, h), vz, spec);
+            }
+        }
+        super::layout::WindowForm::Card => {
+            let cw = rc.w() - scale(36, dpi);
+            let ch = rc.h() - scale(24, dpi);
+            let cx = rc.l + scale(18, dpi);
+            let cy = rc.t + scale(12, dpi);
+            if spec.docked {
+                let dr = BoxRc { l: rc.l + scale(6, dpi), t: cy + scale(8, dpi), r: cx - scale(4, dpi), b: cy + ch - scale(8, dpi) };
+                if dr.w() >= 4 {
+                    fill_round(buf, w, h, dr, ELEV_BG, ACCENT, scale(2, dpi) as f32);
+                }
+            }
+            fill_round(buf, w, h, BoxRc { l: cx, t: cy, r: cx + cw, b: cy + ch }, BG_TOP, BORDER_RIM, scale(6, dpi) as f32);
+            let vz = BoxRc { l: cx + scale(10, dpi), t: cy + scale(14, dpi), r: cx + cw - scale(10, dpi), b: cy + ch - scale(10, dpi) };
+            if vz.h() > 10 {
+                draw_live_viz_bars(buf, (w, h), vz, spec);
+            }
         }
     }
 }
@@ -495,20 +580,20 @@ pub(super) fn draw_focus_ring(buf: &mut [u32], w: usize, h: usize, rc: BoxRc, dp
     let cy = (fr.t + fr.b) as f32 * 0.5;
     let hw = fr.w() as f32 * 0.5;
     let hh = fr.h() as f32 * 0.5;
-    let r = (scale(8, dpi) as f32).min(hw).min(hh);
+    let r = (scale(6, dpi) as f32).min(hw).min(hh);
     for y in (fr.t - 1)..=(fr.b + 1) {
         let fy = y as f32 + 0.5;
         for x in (fr.l - 1)..=(fr.r + 1) {
             let d = sd_round_rect(x as f32 + 0.5, fy, cx, cy, hw, hh, r);
             if d.abs() < 1.25 {
-                blend_px(buf, w, h, x, y, AMBER, (1.0 - d.abs() / 1.25).clamp(0.0, 1.0) * 0.9);
+                blend_px(buf, w, h, x, y, ACCENT_HOV, (1.0 - d.abs() / 1.25).clamp(0.0, 1.0) * 0.92);
             }
         }
     }
 }
 
 pub(super) fn draw_check_mark(buf: &mut [u32], w: usize, h: usize, box_rc: BoxRc, color: (u8, u8, u8)) {
-    let sz = (box_rc.w().min(box_rc.h()) - 2).clamp(10, 18);
+    let sz = (box_rc.w().min(box_rc.h()) - 2).clamp(10, 16);
     draw_icon(
         buf,
         (w, h),
